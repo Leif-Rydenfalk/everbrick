@@ -1,0 +1,4 @@
+import {World,THEMES,vaultOf,region,heightAt,SEA,ID} from '../js/world.js';
+const w=new World(null); const cpu=()=>process.cpuUsage().user/1000;let t=cpu(),n=0; for(let i=-6;i<6;i++)for(let j=-6;j<6;j++){w.ensure(i,j);n++} console.log('gen ms/chunk',((cpu()-t)/n).toFixed(2));
+w.group={add(){},remove(){}}; t=cpu(); let tri=0;for(let i=-5;i<5;i++)for(let j=-5;j<5;j++){const c=w.chunk(i,j);w.buildMesh(c);tri+=c.mesh.geometry.index.count/3} console.log('mesh ms',((cpu()-t)/100).toFixed(2),'tri/chunk',tri/100);
+for(let i=-1;i<2;i++)for(let j=-1;j<2;j++){const r=region(i,j),v=vaultOf(r);const c=w.ensure(v.sx>>4,v.z>>4);let clear=true;for(let y=v.y;y<heightAt(v.sx,v.z);y++)if(w.get(v.sx,y,v.z))clear=false;let k={};for(let a=-7;a<7;a++)for(let b=-7;b<7;b++){const l=w.lot(Math.floor(r.x/32)+a,Math.floor(r.z/32)+b);k[l.kind]=(k[l.kind]||0)+1}console.log(THEMES[r.t].k,Math.round(r.x),Math.round(r.z),'h',heightAt(v.sx,v.z),'shaft',clear,JSON.stringify(k))}
