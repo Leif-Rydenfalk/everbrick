@@ -39,7 +39,8 @@ export function blocked(world, x, y, z, rad, h) {
   for (let cy = Math.floor(y / H); cy <= Math.floor((y + h) / H); cy++) for (let cx = Math.floor(x - rad); cx <= Math.floor(x + rad); cx++) for (let cz = Math.floor(z - rad); cz <= Math.floor(z + rad); cz++) if (world.solid(cx, cy, cz)) return true; return false;
 }
 export function walk(o, dt, world) {        // upright movers: people
-  const R = o.r || .55, HT = o.h || 3; o.wall = 0;
+  if (world.chunk && !world.chunk(Math.floor(o.pos.x) >> 4, Math.floor(o.pos.z) >> 4)) { o.vel.set(0, 0, 0); return; } // the ground here has not arrived yet: wait for it
+  const R = typeof o.r === 'number' ? o.r : .55, HT = o.h || 3; o.wall = 0;
   for (const ax of ['x', 'z']) { let d = o.vel[ax] * dt; const n = Math.ceil(Math.abs(d) / .4) || 0; for (let i = 0; i < n; i++) { const q = o.pos[ax]; o.pos[ax] += d / n; if (blocked(world, o.pos.x, o.pos.y + .02, o.pos.z, R, HT)) { if ((o.ground || o.swim) && !blocked(world, o.pos.x, o.pos.y + H + .02, o.pos.z, R, HT)) { o.pos.y += H; o.lift = (o.lift || 0) - H; } else { o.pos[ax] = q; o.vel[ax] = 0; o.wall = 1; break; } } } }
   let d = o.vel.y * dt; const n = Math.ceil(Math.abs(d) / .5) || 1; o.ground = false;
   for (let i = 0; i < n; i++) { o.pos.y += d / n; if (blocked(world, o.pos.x, o.pos.y, o.pos.z, R, HT)) { if (d <= 0) { o.pos.y = (Math.floor(o.pos.y / H) + 1) * H; o.ground = true; o.fell = -o.vel.y; } else o.pos.y -= d / n; o.vel.y = 0; break; } }
