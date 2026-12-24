@@ -1,4 +1,4 @@
-# Clutchlands
+# Everbrick
 
 An open world made of loose bricks, in the browser. Original kits, places, folk and story.
 

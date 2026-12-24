@@ -1,4 +1,4 @@
-// Clutchlands: the running world. Loose bricks, shots, explosions, residents, traffic, raiders, wardens.
+// Everbrick: the running world. Loose bricks, shots, explosions, residents, traffic, raiders, wardens.
 import * as THREE from 'three';
 import { H, PL, clamp } from './util.js';
 import { hash, hashi, rng, lerp, angDiff } from './util.js';

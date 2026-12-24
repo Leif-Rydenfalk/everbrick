@@ -1,4 +1,4 @@
-// Nubs: the folk of the Clutchlands. Pebble heads, barrel bodies, mitts that float free of the body.
+// Nubs: the folk of Everbrick. Pebble heads, barrel bodies, mitts that float free of the body.
 import * as THREE from 'three';
 import { Soup } from './parts.js';
 import { partMat } from './render.js';
