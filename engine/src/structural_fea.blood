@@ -1,0 +1,3761 @@
+namespace everbrick
+
+// ============================================================================
+// Everbrick Real 3D Structural FEA & Interlocking LEGO Stud-Clutch Fracture
+// Solver (`structural_fea.blood`) — Pure Blood 0.0.23 (`caps: []`)
+// ============================================================================
+//
+// Engineering-grade 6-DOF Rigid-Brick Direct Stiffness FEA + Progressive
+// Brittle Fracture & Cohesive Rigid-Chunk Extraction for LEGO Masonry:
+//   - True interlocking LEGO grid geometry (stud pitch 8.0 mm, plate 3.2 mm,
+//     full brick 9.6 mm = 3 plates, real ABS brick mass 2.5 g / 2x4 brick)
+//   - Typed structural & unilateral contacts:
+//       * FEA_BOND_STUD          : Vertical stud-clutch (1.8 N/stud tension,
+//                                  2.4 N/stud shear, 450 N/stud compression,
+//                                  exact stud-group section modulus M_max)
+//       * FEA_BOND_WALL_FRICTION : Unilateral compression-only side contact +
+//                                  Coulomb friction (zero artificial tension!)
+//       * FEA_BOND_TECHNIC_PIN   : Horizontal tensile + shear Technic linkage
+//       * FEA_BOND_ARCH_WEDGE    : Inclined Roman voussoir/keystone thrust
+//   - Scaled 6-DOF Block-SSOR Preconditioned Conjugate Gradient (`K * q = F`)
+//     with exact 6x6 Cholesky blocks & active-set unilateral contact updates
+//   - Controlled crack-tip progressive fracture + immediate Support-Graph BFS
+//     so disconnected sections detach as cohesive rigid multi-brick chunks
+//     (ZERO sand crumble!) with exact M, COM, 3x3 compound inertia tensor I,
+//     and physically derived fracture/pivot angular velocity
+//   - Guaranteed Invariant: `floating_unanchored_static_bricks == 0`
+//   - Clean native Blood API + thin flat-buffer `@export("eb_fea_*")` wrappers
+
+// ----------------------------------------------------------------------------
+// Real-World LEGO & Structural Physics Constants
+// ----------------------------------------------------------------------------
+
+/// Horizontal LEGO stud pitch in meters (8.0 mm).
+pub const FEA_STUD_PITCH_M: f64 = 0.008
+/// Vertical LEGO plate height in meters (3.2 mm).
+pub const FEA_PLATE_H_M: f64 = 0.0032
+/// Vertical standard LEGO brick height in meters (3 plates = 9.6 mm).
+pub const FEA_BRICK_H_M: f64 = 0.0096
+/// Real LEGO ABS brick mass per 1x1x1-plate stud unit (kg).
+/// A standard 2x4 LEGO 3001 brick (24 stud-plates) weighs 2.50 g (0.0025 kg).
+pub const FEA_MASS_PER_STUD_PLATE_KG: f64 = 0.00010416666666666667
+/// Standard Earth gravity (m/s^2).
+pub const FEA_GRAVITY_M_S2: f64 = 9.81
+
+/// Real LEGO stud-clutch vertical tensile pull-out capacity per stud (N/stud).
+pub const FEA_STUD_TENSILE_N: f64 = 1.8
+/// Real LEGO stud-clutch lateral shear capacity per stud (N/stud).
+pub const FEA_STUD_SHEAR_N: f64 = 2.4
+/// Real ABS brick compressive yield capacity per stud (N/stud).
+pub const FEA_STUD_COMPRESS_N: f64 = 450.0
+/// Stud-prying peel factor under bending moment (tilting peels rim at ~50% pull-out).
+pub const FEA_STUD_PEEL_FACTOR: f64 = 0.50
+/// ABS-to-ABS static friction coefficient (Coulomb friction under compression).
+pub const FEA_ABS_FRICTION_MU: f64 = 0.45
+/// Compressive clamping lever fraction stabilizing overturning moments.
+pub const FEA_CLAMP_ARM_FRAC: f64 = 0.35
+
+/// Elastic axial stiffness per LEGO stud (N/m).
+pub const FEA_STUD_KN: f64 = 200000.0
+/// Elastic shear stiffness per LEGO stud (N/m).
+pub const FEA_STUD_KS: f64 = 150000.0
+
+/// Technic friction-pin tensile capacity (N/pin).
+pub const FEA_PIN_TENSILE_N: f64 = 14.0
+/// Technic friction-pin shear capacity (N/pin).
+pub const FEA_PIN_SHEAR_N: f64 = 22.0
+/// Technic friction-pin bending capacity (N*m/pin).
+pub const FEA_PIN_BEND_NM: f64 = 0.25
+
+// Bond type identifiers
+pub const FEA_BOND_STUD: u32 = 0u32
+pub const FEA_BOND_WALL_FRICTION: u32 = 1u32
+pub const FEA_BOND_TECHNIC_PIN: u32 = 2u32
+pub const FEA_BOND_ARCH_WEDGE: u32 = 3u32
+
+// Brick kind identifiers
+pub const FEA_BRICK_STANDARD: u32 = 0u32
+pub const FEA_BRICK_TILE: u32 = 1u32
+pub const FEA_BRICK_TECHNIC: u32 = 2u32
+pub const FEA_BRICK_VOUSSOIR: u32 = 3u32
+pub const FEA_BRICK_KEYSTONE: u32 = 4u32
+
+// Flat FFI buffer strides
+pub const FEA_BRICK_I32_STRIDE: u64 = 8u64
+pub const FEA_BOND_I32_STRIDE: u64 = 8u64
+pub const FEA_BOND_F64_STRIDE: u64 = 8u64
+pub const FEA_CHUNK_F64_STRIDE: u64 = 20u64
+pub const FEA_STATE_I32_STRIDE: u64 = 4u64
+pub const FEA_REPORT_F64_LEN: u64 = 16u64
+
+// ----------------------------------------------------------------------------
+// Core Math Helpers (<= 24 bytes -> zero-overhead @derive(Copy))
+// ----------------------------------------------------------------------------
+
+/// 3D vector in SI meters / Newtons / radians.
+@derive(Copy)
+pub struct FeaVec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@inline(always)
+pub fn fea_v3(x: f64, y: f64, z: f64) -> FeaVec3 {
+    FeaVec3 { x, y, z }
+}
+
+@inline(always)
+pub fn fea_v3_zero() -> FeaVec3 {
+    FeaVec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+@inline(always)
+priv fn fea_abs(v: f64) -> f64 {
+    std.f64.abs(v)
+}
+
+@inline(always)
+priv fn fea_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn fea_imin(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn fea_imax(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn fea_v3_add(a: FeaVec3, b: FeaVec3) -> FeaVec3 {
+    FeaVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@inline(always)
+priv fn fea_v3_sub(a: FeaVec3, b: FeaVec3) -> FeaVec3 {
+    FeaVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@inline(always)
+priv fn fea_v3_scale(a: FeaVec3, s: f64) -> FeaVec3 {
+    FeaVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+@inline(always)
+priv fn fea_v3_cross(a: FeaVec3, b: FeaVec3) -> FeaVec3 {
+    FeaVec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+@inline(always)
+priv fn fea_v3_len(a: FeaVec3) -> f64 {
+    std.f64.sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+}
+
+@inline(always)
+priv fn fea_v3_norm(a: FeaVec3) -> FeaVec3 {
+    let l: f64 = fea_v3_len(a)
+    if l > 1.0e-12 {
+        let inv: f64 = 1.0 / l
+        FeaVec3 { x: a.x * inv, y: a.y * inv, z: a.z * inv }
+    } else {
+        FeaVec3 { x: 0.0, y: 1.0, z: 0.0 }
+    }
+}
+
+@inline(always)
+priv fn fea_v3_finite(a: FeaVec3) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z)
+}
+
+/// Build two orthonormal tangent axes `(t1, t2)` perpendicular to unit normal `n`.
+priv fn fea_orthonormal_basis(n: FeaVec3) -> (FeaVec3, FeaVec3) {
+    let up: FeaVec3 = if fea_abs(n.y) < 0.9 {
+        fea_v3(0.0, 1.0, 0.0)
+    } else {
+        fea_v3(1.0, 0.0, 0.0)
+    }
+    let t1: FeaVec3 = fea_v3_norm(fea_v3_cross(up, n))
+    let t2: FeaVec3 = fea_v3_norm(fea_v3_cross(n, t1))
+    (t1, t2)
+}
+
+/// Invert a symmetric 3x3 inertia matrix `(xx, yy, zz, xy, xz, yz)`.
+priv fn fea_invert_sym3(
+    xx: f64, yy: f64, zz: f64,
+    xy: f64, xz: f64, yz: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let c00: f64 = yy * zz - yz * yz
+    let c11: f64 = xx * zz - xz * xz
+    let c22: f64 = xx * yy - xy * xy
+    let c01: f64 = xz * yz - xy * zz
+    let c02: f64 = xy * yz - xz * yy
+    let c12: f64 = xy * xz - xx * yz
+    let det: f64 = xx * c00 + xy * c01 + xz * c02
+    if fea_abs(det) > 1.0e-24 && std.f64.is_finite(det) {
+        let inv: f64 = 1.0 / det
+        (c00 * inv, c11 * inv, c22 * inv, c01 * inv, c02 * inv, c12 * inv)
+    } else {
+        let ix: f64 = if xx > 1.0e-18 { 1.0 / xx } else { 0.0 }
+        let iy: f64 = if yy > 1.0e-18 { 1.0 / yy } else { 0.0 }
+        let iz: f64 = if zz > 1.0e-18 { 1.0 / zz } else { 0.0 }
+        (ix, iy, iz, 0.0, 0.0, 0.0)
+    }
+}
+
+/// Multiply symmetric 3x3 matrix by vector `v`.
+@inline(always)
+priv fn fea_sym3_mul(
+    xx: f64, yy: f64, zz: f64,
+    xy: f64, xz: f64, yz: f64,
+    v: FeaVec3,
+) -> FeaVec3 {
+    FeaVec3 {
+        x: xx * v.x + xy * v.y + xz * v.z,
+        y: xy * v.x + yy * v.y + yz * v.z,
+        z: xz * v.x + yz * v.y + zz * v.z,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Core Structural FEA Data Structures (Zero Large-Struct Implicit Copies!)
+// ----------------------------------------------------------------------------
+
+/// A single LEGO brick node on the integer stud/plate grid.
+pub struct FeaBrick {
+    /// Grid origin in studs (gx, gz) and plates (gy).
+    pub gx: i32
+    pub gy: i32
+    pub gz: i32
+    /// Brick extents in studs (sx, sz) and plates (sy; standard brick = 3).
+    pub sx: i32
+    pub sy: i32
+    pub sz: i32
+    /// World-space center of mass in meters.
+    pub cx: f64
+    pub cy: f64
+    pub cz: f64
+    /// World-space cuboid dimensions in meters.
+    pub wx: f64
+    pub wy: f64
+    pub wz: f64
+    /// Brick mass in kg.
+    pub mass: f64
+    /// Brick kind (`FEA_BRICK_*`).
+    pub kind: u32
+    /// Ground foundation anchor flag.
+    pub is_grounded: bool
+    /// Ground anchor strength multiplier (1.0 = baseplate stud clutch; >=10.0 = deep pier).
+    pub anchor_strength_mult: f64
+    /// Whether this brick is currently active (false if removed).
+    pub active: bool
+    /// Whether this brick is currently statically anchored to ground.
+    pub is_static: bool
+    /// Island / chunk ID assigned by `fea_extract_islands` (-1 if inactive).
+    pub island_id: i32
+    /// External static force load in Newtons (in addition to gravity).
+    pub ext_fx: f64
+    pub ext_fy: f64
+    pub ext_fz: f64
+    /// External static torque load in N*m.
+    pub ext_tx: f64
+    pub ext_ty: f64
+    pub ext_tz: f64
+    /// Accumulated impulse from impact events (N*s) for detached chunk momentum transfer.
+    pub imp_jx: f64
+    pub imp_jy: f64
+    pub imp_jz: f64
+}
+
+/// A typed structural or unilateral contact bond between two bricks `a` and `b`.
+pub struct FeaBond {
+    /// Connected brick indices (`a`, `b`).
+    pub a: i32
+    pub b: i32
+    /// Bond type (`FEA_BOND_*`).
+    pub btype: u32
+    /// Number of overlapping studs (for `STUD`), pin count (for `TECHNIC_PIN`), or contact area units.
+    pub n_studs: i32
+    /// Overlap footprint along X and Z (studs) or tangential spans for section modulus.
+    pub ox: i32
+    pub oz: i32
+    /// Exact overlap centroid in meters.
+    pub ex: f64
+    pub ey: f64
+    pub ez: f64
+    /// Unit normal from `a` toward `b` and orthonormal tangent axes `t1`, `t2`.
+    pub nx: f64
+    pub ny: f64
+    pub nz: f64
+    pub t1x: f64
+    pub t1y: f64
+    pub t1z: f64
+    pub t2x: f64
+    pub t2y: f64
+    pub t2z: f64
+    /// Precomputed translational & scaled rotational stiffnesses (N/m in scaled L0 space).
+    pub kn: f64
+    pub ks: f64
+    pub krn_s: f64
+    pub kr1_s: f64
+    pub kr2_s: f64
+    /// Real physical capacities (N and N*m).
+    pub cap_tens: f64
+    pub cap_comp: f64
+    pub cap_shear: f64
+    pub cap_m1: f64
+    pub cap_m2: f64
+    pub cap_mn: f64
+    /// Whether the bond is structurally intact (`false` once fractured or brick removed).
+    pub intact: bool
+    /// For unilateral contacts (`WALL_FRICTION`, `ARCH_WEDGE`): true when currently closed in compression.
+    pub contact_closed: bool
+    /// Last computed internal forces (N: `fn > 0` tension, `fn < 0` compression) & moments (N*m).
+    pub force_n: f64
+    pub force_t1: f64
+    pub force_t2: f64
+    pub moment_n: f64
+    pub moment_t1: f64
+    pub moment_t2: f64
+    /// Last computed dimensionless stress ratio (`>= 1.0` exceeds yield).
+    pub stress_ratio: f64
+    /// Fracture pass index on which this bond broke (`0` if intact).
+    pub broken_pass: u32
+}
+
+/// Exact compound rigid-body mass, center of mass, and symmetric 3x3 inertia tensor.
+pub struct FeaMassProps {
+    pub brick_count: u32
+    pub mass: f64
+    pub com: FeaVec3
+    pub ixx: f64
+    pub iyy: f64
+    pub izz: f64
+    pub ixy: f64
+    pub ixz: f64
+    pub iyz: f64
+    pub inv_xx: f64
+    pub inv_yy: f64
+    pub inv_zz: f64
+    pub inv_xy: f64
+    pub inv_xz: f64
+    pub inv_yz: f64
+}
+
+/// An extracted structural island — either a stationary grounded ruin or a detached rigid chunk.
+pub struct FeaIsland {
+    pub island_id: i32
+    pub island_grounded: bool
+    pub bricks: Vec<i32>
+    pub props: FeaMassProps
+    /// Exact initial linear velocity (m/s) transferred from impact + fracture hinge release.
+    pub vel: FeaVec3
+    /// Exact initial angular tip velocity (rad/s) from fracture/overturning torque.
+    pub ang_vel: FeaVec3
+    /// Centroid of the final fracture hinge seam that severed this chunk (m).
+    pub hinge_pos: FeaVec3
+    /// Overturning fracture torque vector about the hinge/COM (N*m).
+    pub fracture_torque: FeaVec3
+}
+
+/// Summary metrics produced by `fea_solve_statics` and `fea_apply_impact_impulse`.
+pub struct FeaSolveReport {
+    pub active_bricks: u32
+    pub total_bonds: u32
+    pub intact_bonds: u32
+    pub broken_bonds_this_call: u32
+    pub total_broken_bonds: u32
+    pub sheared_anchors: u32
+    pub fracture_passes: u32
+    pub total_pcg_iters: u32
+    pub final_residual: f64
+    pub max_stress_ratio: f64
+    pub peak_stress_bond: i32
+    pub grounded_bricks: u32
+    pub detached_bricks: u32
+    pub grounded_islands: u32
+    pub detached_chunks: u32
+    pub multi_brick_detached_bricks: u32
+    pub avg_detached_chunk_size: f64
+    pub largest_detached_chunk: u32
+    pub floating_unanchored_static_bricks: u32
+    pub nan_inf_count: u32
+}
+
+/// Complete 3D LEGO structural statics & fracture world.
+pub struct FeaWorld {
+    pub bricks: Vec<FeaBrick>
+    pub bonds: Vec<FeaBond>
+    pub gravity: f64
+    /// Global stud-clutch strength multiplier (default 1.0 = exact 1.8 N tension / 2.4 N shear).
+    pub clutch_mult: f64
+    /// Whether `fea_auto_link_studs` also emits unilateral horizontal wall-friction contacts.
+    pub link_wall_friction: bool
+    /// Whether ground anchors can shear off under severe impact impulses.
+    pub breakable_ground_anchors: bool
+    /// Maximum PCG iterations per linear solve.
+    pub max_pcg_iters: u32
+    /// Relative force residual tolerance for PCG convergence.
+    pub pcg_tol: f64
+    /// Block-SSOR relaxation factor omega in (0.5, 1.8).
+    pub ssor_omega: f64
+    /// Maximum progressive fracture passes per solve call.
+    pub max_fracture_passes: u32
+    /// Crack-tip fracture band fraction of peak stress (default 0.85 -> jagged fault lines, zero sand).
+    pub crack_band_frac: f64
+    /// Cached scaled 6-DOF displacement vector `q` (length `6 * bricks.len()`) for warm-starting.
+    pub q_cache: Vec<f64>
+    /// Last solve pass counter.
+    pub pass_counter: u32
+    /// Last solve summary report.
+    pub last_report: FeaSolveReport
+}
+
+priv fn fea_empty_report() -> FeaSolveReport {
+    FeaSolveReport {
+        active_bricks: 0u32,
+        total_bonds: 0u32,
+        intact_bonds: 0u32,
+        broken_bonds_this_call: 0u32,
+        total_broken_bonds: 0u32,
+        sheared_anchors: 0u32,
+        fracture_passes: 0u32,
+        total_pcg_iters: 0u32,
+        final_residual: 0.0,
+        max_stress_ratio: 0.0,
+        peak_stress_bond: -1,
+        grounded_bricks: 0u32,
+        detached_bricks: 0u32,
+        grounded_islands: 0u32,
+        detached_chunks: 0u32,
+        multi_brick_detached_bricks: 0u32,
+        avg_detached_chunk_size: 0.0,
+        largest_detached_chunk: 0u32,
+        floating_unanchored_static_bricks: 0u32,
+        nan_inf_count: 0u32,
+    }
+}
+
+priv fn fea_clone_report(r: FeaSolveReport) -> FeaSolveReport {
+    FeaSolveReport {
+        active_bricks: r.active_bricks,
+        total_bonds: r.total_bonds,
+        intact_bonds: r.intact_bonds,
+        broken_bonds_this_call: r.broken_bonds_this_call,
+        total_broken_bonds: r.total_broken_bonds,
+        sheared_anchors: r.sheared_anchors,
+        fracture_passes: r.fracture_passes,
+        total_pcg_iters: r.total_pcg_iters,
+        final_residual: r.final_residual,
+        max_stress_ratio: r.max_stress_ratio,
+        peak_stress_bond: r.peak_stress_bond,
+        grounded_bricks: r.grounded_bricks,
+        detached_bricks: r.detached_bricks,
+        grounded_islands: r.grounded_islands,
+        detached_chunks: r.detached_chunks,
+        multi_brick_detached_bricks: r.multi_brick_detached_bricks,
+        avg_detached_chunk_size: r.avg_detached_chunk_size,
+        largest_detached_chunk: r.largest_detached_chunk,
+        floating_unanchored_static_bricks: r.floating_unanchored_static_bricks,
+        nan_inf_count: r.nan_inf_count,
+    }
+}
+
+/// Create a new empty 3D LEGO structural FEA world with real-world SI defaults.
+pub fn fea_world_new() -> FeaWorld {
+    FeaWorld {
+        bricks: [],
+        bonds: [],
+        gravity: FEA_GRAVITY_M_S2,
+        clutch_mult: 1.0,
+        link_wall_friction: true,
+        breakable_ground_anchors: true,
+        max_pcg_iters: 450u32,
+        pcg_tol: 1.0e-5,
+        ssor_omega: 1.15,
+        max_fracture_passes: 48u32,
+        crack_band_frac: 0.86,
+        q_cache: [],
+        pass_counter: 0u32,
+        last_report: fea_empty_report(),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Brick & Bond Construction + O(N) Spatial-Hash Auto-Linker
+// ----------------------------------------------------------------------------
+
+/// Compute exact real-world LEGO ABS brick mass in kg from grid extents `(sx, sy, sz)`.
+@inline(always)
+pub fn fea_default_brick_mass(sx: i32, sy: i32, sz: i32) -> f64 {
+    let vol_sp: f64 = (fea_imax(1, sx) * fea_imax(1, sy) * fea_imax(1, sz)).to_f64()
+    vol_sp * FEA_MASS_PER_STUD_PLATE_KG
+}
+
+/// Add a brick on the stud/plate grid `(gx, gy, gz)` with size `(sx, sy, sz)`.
+/// If `mass <= 0.0`, real ABS LEGO brick mass is computed automatically.
+pub fn fea_add_brick(
+    mut w: FeaWorld,
+    gx: i32,
+    gy: i32,
+    gz: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    mass: f64,
+    is_grounded: bool,
+    kind: u32,
+) -> i32 {
+    let csx: i32 = fea_imax(1, sx)
+    let csy: i32 = fea_imax(1, sy)
+    let csz: i32 = fea_imax(1, sz)
+    let wx: f64 = csx.to_f64() * FEA_STUD_PITCH_M
+    let wy: f64 = csy.to_f64() * FEA_PLATE_H_M
+    let wz: f64 = csz.to_f64() * FEA_STUD_PITCH_M
+    let cx: f64 = (gx.to_f64() + 0.5 * csx.to_f64()) * FEA_STUD_PITCH_M
+    let cy: f64 = (gy.to_f64() + 0.5 * csy.to_f64()) * FEA_PLATE_H_M
+    let cz: f64 = (gz.to_f64() + 0.5 * csz.to_f64()) * FEA_STUD_PITCH_M
+    let m: f64 = if mass > 0.0 { mass } else { fea_default_brick_mass(csx, csy, csz) }
+    let idx: i32 = w.bricks.len().to_i32()
+    let brick: FeaBrick = FeaBrick {
+        gx,
+        gy,
+        gz,
+        sx: csx,
+        sy: csy,
+        sz: csz,
+        cx,
+        cy,
+        cz,
+        wx,
+        wy,
+        wz,
+        mass: m,
+        kind,
+        is_grounded,
+        anchor_strength_mult: 1.0,
+        active: true,
+        is_static: is_grounded,
+        island_id: -1,
+        ext_fx: 0.0,
+        ext_fy: 0.0,
+        ext_fz: 0.0,
+        ext_tx: 0.0,
+        ext_ty: 0.0,
+        ext_tz: 0.0,
+        imp_jx: 0.0,
+        imp_jy: 0.0,
+        imp_jz: 0.0,
+    }
+    w.bricks.push(move brick)
+    for _k in 0i32..6i32 {
+        w.q_cache.push(0.0)
+    }
+    idx
+}
+
+/// Convenience helper adding a standard full-height (3-plate) LEGO brick with real ABS mass.
+pub fn fea_add_lego_brick(
+    mut w: FeaWorld,
+    gx: i32,
+    course_y: i32,
+    gz: i32,
+    sx: i32,
+    sz: i32,
+    is_grounded: bool,
+) -> i32 {
+    fea_add_brick(mut w, gx, course_y * 3, gz, sx, 3, sz, 0.0, is_grounded, FEA_BRICK_STANDARD)
+}
+
+/// Convenience helper adding a full-height (3-plate) LEGO masonry block with explicit density multiplier.
+pub fn fea_add_masonry_brick(
+    mut w: FeaWorld,
+    gx: i32,
+    course_y: i32,
+    gz: i32,
+    sx: i32,
+    sz: i32,
+    density_mult: f64,
+    is_grounded: bool,
+) -> i32 {
+    let m: f64 = fea_default_brick_mass(sx, 3, sz) * fea_max(0.1, density_mult)
+    fea_add_brick(mut w, gx, course_y * 3, gz, sx, 3, sz, m, is_grounded, FEA_BRICK_STANDARD)
+}
+
+/// Remove a brick (e.g., removing an arch keystone) and sever all bonds connected to it.
+pub fn fea_remove_brick(mut w: FeaWorld, brick_id: i32) -> bool {
+    if brick_id < 0 || brick_id.to_u64() >= w.bricks.len() {
+        return false
+    }
+    let bi: u64 = brick_id.to_u64()
+    if !w.bricks[bi].active {
+        return false
+    }
+    w.bricks[bi].active = false
+    w.bricks[bi].is_grounded = false
+    w.bricks[bi].is_static = false
+    w.bricks[bi].island_id = -1
+    let nb: i32 = w.bonds.len().to_i32()
+    for ei in 0i32..nb {
+        let eu: u64 = ei.to_u64()
+        if w.bonds[eu].a == brick_id || w.bonds[eu].b == brick_id {
+            w.bonds[eu].intact = false
+            w.bonds[eu].contact_closed = false
+        }
+    }
+    true
+}
+
+/// Apply a static external force (N) and torque (N*m) to a brick.
+pub fn fea_set_brick_load(
+    mut w: FeaWorld,
+    brick_id: i32,
+    fx: f64,
+    fy: f64,
+    fz: f64,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+) {
+    if brick_id < 0 || brick_id.to_u64() >= w.bricks.len() {
+        return
+    }
+    let bi: u64 = brick_id.to_u64()
+    w.bricks[bi].ext_fx = fx
+    w.bricks[bi].ext_fy = fy
+    w.bricks[bi].ext_fz = fz
+    w.bricks[bi].ext_tx = tx
+    w.bricks[bi].ext_ty = ty
+    w.bricks[bi].ext_tz = tz
+}
+
+/// Clear all external static loads and cached impact impulses across all bricks.
+pub fn fea_clear_external_loads(mut w: FeaWorld) {
+    let n: i32 = w.bricks.len().to_i32()
+    for i in 0i32..n {
+        let u: u64 = i.to_u64()
+        w.bricks[u].ext_fx = 0.0
+        w.bricks[u].ext_fy = 0.0
+        w.bricks[u].ext_fz = 0.0
+        w.bricks[u].ext_tx = 0.0
+        w.bricks[u].ext_ty = 0.0
+        w.bricks[u].ext_tz = 0.0
+        w.bricks[u].imp_jx = 0.0
+        w.bricks[u].imp_jy = 0.0
+        w.bricks[u].imp_jz = 0.0
+    }
+}
+
+/// Compute exact bolt-group section modulus `Z` (in meters) for `count` studs along lever axis
+/// and `rows` parallel stud rows perpendicular to the lever axis.
+@inline(always)
+priv fn fea_stud_section_modulus(count: i32, rows: i32) -> f64 {
+    let c: f64 = fea_imax(1, count).to_f64()
+    let r: f64 = fea_imax(1, rows).to_f64()
+    if count <= 1 {
+        r * 0.5 * FEA_STUD_PITCH_M
+    } else {
+        r * (c * (c + 1.0) / 6.0) * FEA_STUD_PITCH_M
+    }
+}
+
+/// Compute dimensionless second moment of area `I_geom / s^2` for a stud group.
+@inline(always)
+priv fn fea_stud_inertia_norm(count: i32, rows: i32) -> f64 {
+    let c: f64 = fea_imax(1, count).to_f64()
+    let r: f64 = fea_imax(1, rows).to_f64()
+    let n: f64 = c * r
+    r * (c * (c * c - 1.0) / 12.0) + n * 0.1225
+}
+
+/// Construct a vertical LEGO stud-clutch bond between lower brick `a` and upper brick `b`.
+priv fn fea_make_stud_bond(
+    a: i32,
+    b: i32,
+    ox: i32,
+    oz: i32,
+    ex: f64,
+    ey: f64,
+    ez: f64,
+    clutch_mult: f64,
+) -> FeaBond {
+    let ns: i32 = fea_imax(1, ox * oz)
+    let nsf: f64 = ns.to_f64()
+    let cm: f64 = fea_max(0.05, clutch_mult)
+    // Axis frame: n = +Y, t1 = +X, t2 = +Z.
+    // Moment about t1 (+X) stretches studs separated along Z (`oz` studs, `ox` rows).
+    // Moment about t2 (+Z) stretches studs separated along X (`ox` studs, `oz` rows).
+    let ix_norm: f64 = fea_stud_inertia_norm(ox, oz)
+    let iz_norm: f64 = fea_stud_inertia_norm(oz, ox)
+    let kn: f64 = nsf * FEA_STUD_KN
+    let ks: f64 = nsf * FEA_STUD_KS
+    // Scaled rotational stiffnesses `k_r / L0^2` (same units as kn, ks -> well-conditioned!).
+    let kr1_s: f64 = FEA_STUD_KN * iz_norm
+    let kr2_s: f64 = FEA_STUD_KN * ix_norm
+    let krn_s: f64 = FEA_STUD_KS * (ix_norm + iz_norm)
+
+    let zx: f64 = fea_stud_section_modulus(ox, oz)
+    let zz: f64 = fea_stud_section_modulus(oz, ox)
+    let cap_tens: f64 = nsf * FEA_STUD_TENSILE_N * cm
+    let cap_comp: f64 = nsf * FEA_STUD_COMPRESS_N * cm
+    let cap_shear: f64 = nsf * FEA_STUD_SHEAR_N * cm
+    let cap_m1: f64 = FEA_STUD_PEEL_FACTOR * FEA_STUD_TENSILE_N * zz * cm
+    let cap_m2: f64 = FEA_STUD_PEEL_FACTOR * FEA_STUD_TENSILE_N * zx * cm
+    let rx_half: f64 = 0.5 * (ox - 1).to_f64() * FEA_STUD_PITCH_M
+    let rz_half: f64 = 0.5 * (oz - 1).to_f64() * FEA_STUD_PITCH_M
+    let r_polar: f64 = std.f64.sqrt(rx_half * rx_half + rz_half * rz_half + (0.3 * FEA_STUD_PITCH_M) * (0.3 * FEA_STUD_PITCH_M))
+    let cap_mn: f64 = nsf * FEA_STUD_SHEAR_N * 0.5 * r_polar * cm
+
+    FeaBond {
+        a,
+        b,
+        btype: FEA_BOND_STUD,
+        n_studs: ns,
+        ox,
+        oz,
+        ex,
+        ey,
+        ez,
+        nx: 0.0,
+        ny: 1.0,
+        nz: 0.0,
+        t1x: 1.0,
+        t1y: 0.0,
+        t1z: 0.0,
+        t2x: 0.0,
+        t2y: 0.0,
+        t2z: 1.0,
+        kn,
+        ks,
+        krn_s,
+        kr1_s,
+        kr2_s,
+        cap_tens,
+        cap_comp,
+        cap_shear,
+        cap_m1,
+        cap_m2,
+        cap_mn,
+        intact: true,
+        contact_closed: true,
+        force_n: 0.0,
+        force_t1: 0.0,
+        force_t2: 0.0,
+        moment_n: 0.0,
+        moment_t1: 0.0,
+        moment_t2: 0.0,
+        stress_ratio: 0.0,
+        broken_pass: 0u32,
+    }
+}
+
+/// Construct a horizontal wall-friction unilateral compression contact or inclined arch wedge contact.
+priv fn fea_make_contact_bond(
+    a: i32,
+    b: i32,
+    btype: u32,
+    area_units: i32,
+    ox: i32,
+    oz: i32,
+    ex: f64,
+    ey: f64,
+    ez: f64,
+    n_dir: FeaVec3,
+    clutch_mult: f64,
+) -> FeaBond {
+    let n: FeaVec3 = fea_v3_norm(n_dir)
+    let (t1, t2) = fea_orthonormal_basis(n)
+    let au: f64 = fea_imax(1, area_units).to_f64()
+    let cm: f64 = fea_max(0.05, clutch_mult)
+    let area_eq: f64 = fea_max(0.5, au / 3.0)
+    let kn: f64 = area_eq * FEA_STUD_KN
+    let ks: f64 = if btype == FEA_BOND_ARCH_WEDGE { 0.45 * kn } else { 0.25 * kn }
+    let kr_s: f64 = 0.08 * kn
+    let cap_comp: f64 = area_eq * FEA_STUD_COMPRESS_N * cm
+
+    FeaBond {
+        a,
+        b,
+        btype,
+        n_studs: fea_imax(1, area_units),
+        ox,
+        oz,
+        ex,
+        ey,
+        ez,
+        nx: n.x,
+        ny: n.y,
+        nz: n.z,
+        t1x: t1.x,
+        t1y: t1.y,
+        t1z: t1.z,
+        t2x: t2.x,
+        t2y: t2.y,
+        t2z: t2.z,
+        kn,
+        ks,
+        krn_s: kr_s,
+        kr1_s: kr_s,
+        kr2_s: kr_s,
+        cap_tens: 0.01,
+        cap_comp,
+        cap_shear: area_eq * FEA_STUD_SHEAR_N * cm,
+        cap_m1: area_eq * 0.05 * cm,
+        cap_m2: area_eq * 0.05 * cm,
+        cap_mn: area_eq * 0.05 * cm,
+        intact: true,
+        contact_closed: true,
+        force_n: 0.0,
+        force_t1: 0.0,
+        force_t2: 0.0,
+        moment_n: 0.0,
+        moment_t1: 0.0,
+        moment_t2: 0.0,
+        stress_ratio: 0.0,
+        broken_pass: 0u32,
+    }
+}
+
+/// Construct a horizontal structural Technic-pin bond (resists tension, compression, shear, bending).
+pub fn fea_add_technic_pin_bond(
+    mut w: FeaWorld,
+    a: i32,
+    b: i32,
+    n_pins: i32,
+    ex: f64,
+    ey: f64,
+    ez: f64,
+    n_dir: FeaVec3,
+) -> i32 {
+    let n: FeaVec3 = fea_v3_norm(n_dir)
+    let (t1, t2) = fea_orthonormal_basis(n)
+    let np: i32 = fea_imax(1, n_pins)
+    let npf: f64 = np.to_f64()
+    let cm: f64 = fea_max(0.05, w.clutch_mult)
+    let kn: f64 = npf * FEA_STUD_KN * 1.5
+    let ks: f64 = npf * FEA_STUD_KS * 1.8
+    let kr_s: f64 = npf * FEA_STUD_KN * 0.45
+    let idx: i32 = w.bonds.len().to_i32()
+    let bnd: FeaBond = FeaBond {
+        a,
+        b,
+        btype: FEA_BOND_TECHNIC_PIN,
+        n_studs: np,
+        ox: np,
+        oz: 1,
+        ex,
+        ey,
+        ez,
+        nx: n.x,
+        ny: n.y,
+        nz: n.z,
+        t1x: t1.x,
+        t1y: t1.y,
+        t1z: t1.z,
+        t2x: t2.x,
+        t2y: t2.y,
+        t2z: t2.z,
+        kn,
+        ks,
+        krn_s: kr_s * 0.5,
+        kr1_s: kr_s,
+        kr2_s: kr_s,
+        cap_tens: npf * FEA_PIN_TENSILE_N * cm,
+        cap_comp: npf * FEA_STUD_COMPRESS_N * cm,
+        cap_shear: npf * FEA_PIN_SHEAR_N * cm,
+        cap_m1: npf * FEA_PIN_BEND_NM * cm,
+        cap_m2: npf * FEA_PIN_BEND_NM * cm,
+        cap_mn: npf * FEA_PIN_BEND_NM * 0.5 * cm,
+        intact: true,
+        contact_closed: true,
+        force_n: 0.0,
+        force_t1: 0.0,
+        force_t2: 0.0,
+        moment_n: 0.0,
+        moment_t1: 0.0,
+        moment_t2: 0.0,
+        stress_ratio: 0.0,
+        broken_pass: 0u32,
+    }
+    w.bonds.push(move bnd)
+    idx
+}
+
+/// Explicitly add an inclined Roman arch wedge compression contact bond between `a` and `b`.
+pub fn fea_add_arch_wedge_bond(
+    mut w: FeaWorld,
+    a: i32,
+    b: i32,
+    area_units: i32,
+    ex: f64,
+    ey: f64,
+    ez: f64,
+    n_dir: FeaVec3,
+) -> i32 {
+    let idx: i32 = w.bonds.len().to_i32()
+    let bnd: FeaBond = fea_make_contact_bond(
+        a, b, FEA_BOND_ARCH_WEDGE, area_units, area_units, 1, ex, ey, ez, n_dir, w.clutch_mult,
+    )
+    w.bonds.push(move bnd)
+    idx
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn fea_cell_hash(cx: i32, cy: i32, cz: i32, mask: u32) -> u64 {
+    let ux: u32 = cx.cast_unsigned()
+    let uy: u32 = cy.cast_unsigned()
+    let uz: u32 = cz.cast_unsigned()
+    let h: u32 = (ux * 73856093u32) ^ (uy * 19349663u32) ^ (uz * 83492791u32)
+    ((h ^ (h >> 16u32)) & mask).to_u64()
+}
+
+/// Automatically detect and link all touching vertical stud-clutch bonds, horizontal
+/// wall-friction contacts, Technic-pin links, and Roman arch wedge contacts in O(N) time
+/// using a coarse integer spatial hash.
+pub fn fea_auto_link_studs(mut w: FeaWorld) -> u32 {
+    w.bonds.clear()
+    let n: i32 = w.bricks.len().to_i32()
+    if n <= 1 {
+        return 0u32
+    }
+
+    let bsz: u32 = 1024u32
+    while bsz < (n.to_u32() * 4u32) && bsz < 65536u32 {
+        bsz = bsz * 2u32
+    }
+    let mask: u32 = bsz - 1u32
+    let head: Vec<i32> = Vec.filled(bsz.to_u64(), -1)
+    let entry_brick: Vec<i32> = Vec.with_capacity((n * 4).to_u64())
+    let entry_next: Vec<i32> = Vec.with_capacity((n * 4).to_u64())
+
+    for i in 0i32..n {
+        let iu: u64 = i.to_u64()
+        if !w.bricks[iu].active {
+            continue
+        }
+        let gx: i32 = w.bricks[iu].gx
+        let gy: i32 = w.bricks[iu].gy
+        let gz: i32 = w.bricks[iu].gz
+        let sx: i32 = w.bricks[iu].sx
+        let sy: i32 = w.bricks[iu].sy
+        let sz: i32 = w.bricks[iu].sz
+        let cx0: i32 = gx >> 2
+        let cx1: i32 = (gx + sx - 1) >> 2
+        let cy0: i32 = gy / 3
+        let cy1: i32 = (gy + sy - 1) / 3
+        let cz0: i32 = gz >> 2
+        let cz1: i32 = (gz + sz - 1) >> 2
+        for cy in cy0..=cy1 {
+            for cz in cz0..=cz1 {
+                for cx in cx0..=cx1 {
+                    let h: u64 = fea_cell_hash(cx, cy, cz, mask)
+                    let slot: i32 = entry_brick.len().to_i32()
+                    entry_brick.push(i)
+                    entry_next.push(head[h])
+                    head[h] = slot
+                }
+            }
+        }
+    }
+
+    let seen_stamp: Vec<i32> = Vec.filled(n.to_u64(), -1)
+    let wedge_sin: f64 = 0.4694715627858908 // sin(28 deg)
+    let wedge_cos: f64 = 0.8829475928589269 // cos(28 deg)
+
+    for i in 0i32..n {
+        let iu: u64 = i.to_u64()
+        if !w.bricks[iu].active {
+            continue
+        }
+        let agx: i32 = w.bricks[iu].gx
+        let agy: i32 = w.bricks[iu].gy
+        let agz: i32 = w.bricks[iu].gz
+        let asx: i32 = w.bricks[iu].sx
+        let asy: i32 = w.bricks[iu].sy
+        let asz: i32 = w.bricks[iu].sz
+
+        let cx0: i32 = (agx - 1) >> 2
+        let cx1: i32 = (agx + asx) >> 2
+        let cy0: i32 = (agy - 3) / 3
+        let cy1: i32 = (agy + asy) / 3
+        let cz0: i32 = (agz - 1) >> 2
+        let cz1: i32 = (agz + asz) >> 2
+
+        for cy in cy0..=cy1 {
+            for cz in cz0..=cz1 {
+                for cx in cx0..=cx1 {
+                    let h: u64 = fea_cell_hash(cx, cy, cz, mask)
+                    let cur: i32 = head[h]
+                    while cur >= 0 {
+                        let cu: u64 = cur.to_u64()
+                        let j: i32 = entry_brick[cu]
+                        cur = entry_next[cu]
+                        if j <= i {
+                            continue
+                        }
+                        let ju: u64 = j.to_u64()
+                        if seen_stamp[ju] == i {
+                            continue
+                        }
+                        seen_stamp[ju] = i
+                        if !w.bricks[ju].active {
+                            continue
+                        }
+
+                        let bgx: i32 = w.bricks[ju].gx
+                        let bgy: i32 = w.bricks[ju].gy
+                        let bgz: i32 = w.bricks[ju].gz
+                        let bsx: i32 = w.bricks[ju].sx
+                        let bsy: i32 = w.bricks[ju].sy
+                        let bsz: i32 = w.bricks[ju].sz
+
+                        let x0: i32 = fea_imax(agx, bgx)
+                        let x1: i32 = fea_imin(agx + asx, bgx + bsx)
+                        let ox: i32 = x1 - x0
+                        let y0: i32 = fea_imax(agy, bgy)
+                        let y1: i32 = fea_imin(agy + asy, bgy + bsy)
+                        let oy: i32 = y1 - y0
+                        let z0: i32 = fea_imax(agz, bgz)
+                        let z1: i32 = fea_imin(agz + asz, bgz + bsz)
+                        let oz: i32 = z1 - z0
+
+                        // 1. Vertical stud-clutch bond (flush Y contact + overlapping XZ studs).
+                        if ox > 0 && oz > 0 && (agy + asy == bgy || bgy + bsy == agy) {
+                            let lower: i32 = if agy < bgy { i } else { j }
+                            let upper: i32 = if agy < bgy { j } else { i }
+                            let lu: u64 = lower.to_u64()
+                            if w.bricks[lu].kind != FEA_BRICK_TILE {
+                                let touch_y: i32 = w.bricks[lu].gy + w.bricks[lu].sy
+                                let ex: f64 = 0.5 * (x0 + x1).to_f64() * FEA_STUD_PITCH_M
+                                let ey: f64 = touch_y.to_f64() * FEA_PLATE_H_M
+                                let ez: f64 = 0.5 * (z0 + z1).to_f64() * FEA_STUD_PITCH_M
+                                let bnd: FeaBond = fea_make_stud_bond(
+                                    lower, upper, ox, oz, ex, ey, ez, w.clutch_mult,
+                                )
+                                w.bonds.push(move bnd)
+                            }
+                            continue
+                        }
+
+                        // 2. Horizontal X-face flush contact (wall friction, Technic pin, or arch keystone wedge).
+                        if oy > 0 && oz > 0 && (agx + asx == bgx || bgx + bsx == agx) {
+                            let left_id: i32 = if agx < bgx { i } else { j }
+                            let right_id: i32 = if agx < bgx { j } else { i }
+                            let lu: u64 = left_id.to_u64()
+                            let ru: u64 = right_id.to_u64()
+                            let lk: u32 = w.bricks[lu].kind
+                            let rk: u32 = w.bricks[ru].kind
+                            let ex: f64 = (w.bricks[lu].gx + w.bricks[lu].sx).to_f64() * FEA_STUD_PITCH_M
+                            let ey: f64 = 0.5 * (y0 + y1).to_f64() * FEA_PLATE_H_M
+                            let ez: f64 = 0.5 * (z0 + z1).to_f64() * FEA_STUD_PITCH_M
+
+                            if lk == FEA_BRICK_TECHNIC && rk == FEA_BRICK_TECHNIC {
+                                let _p: i32 = fea_add_technic_pin_bond(
+                                    mut w, left_id, right_id, oz, ex, ey, ez, fea_v3(1.0, 0.0, 0.0),
+                                )
+                            } else if lk == FEA_BRICK_KEYSTONE || rk == FEA_BRICK_KEYSTONE {
+                                if rk == FEA_BRICK_KEYSTONE {
+                                    let nd: FeaVec3 = fea_v3(wedge_cos, wedge_sin, 0.0)
+                                    let bnd: FeaBond = fea_make_contact_bond(
+                                        left_id, right_id, FEA_BOND_ARCH_WEDGE, oy * oz, oy, oz,
+                                        ex, ey, ez, nd, w.clutch_mult,
+                                    )
+                                    w.bonds.push(move bnd)
+                                } else {
+                                    let nd: FeaVec3 = fea_v3(-wedge_cos, wedge_sin, 0.0)
+                                    let bnd: FeaBond = fea_make_contact_bond(
+                                        right_id, left_id, FEA_BOND_ARCH_WEDGE, oy * oz, oy, oz,
+                                        ex, ey, ez, nd, w.clutch_mult,
+                                    )
+                                    w.bonds.push(move bnd)
+                                }
+                            } else if w.link_wall_friction {
+                                let bnd: FeaBond = fea_make_contact_bond(
+                                    left_id, right_id, FEA_BOND_WALL_FRICTION, oy * oz, oy, oz,
+                                    ex, ey, ez, fea_v3(1.0, 0.0, 0.0), w.clutch_mult,
+                                )
+                                w.bonds.push(move bnd)
+                            }
+                            continue
+                        }
+
+                        // 3. Horizontal Z-face flush contact (wall friction, Technic pin, or arch wedge).
+                        if oy > 0 && ox > 0 && (agz + asz == bgz || bgz + bsz == agz) {
+                            let back_id: i32 = if agz < bgz { i } else { j }
+                            let front_id: i32 = if agz < bgz { j } else { i }
+                            let bu: u64 = back_id.to_u64()
+                            let fu: u64 = front_id.to_u64()
+                            let bk: u32 = w.bricks[bu].kind
+                            let fk: u32 = w.bricks[fu].kind
+                            let ex: f64 = 0.5 * (x0 + x1).to_f64() * FEA_STUD_PITCH_M
+                            let ey: f64 = 0.5 * (y0 + y1).to_f64() * FEA_PLATE_H_M
+                            let ez: f64 = (w.bricks[bu].gz + w.bricks[bu].sz).to_f64() * FEA_STUD_PITCH_M
+
+                            if bk == FEA_BRICK_TECHNIC && fk == FEA_BRICK_TECHNIC {
+                                let _p: i32 = fea_add_technic_pin_bond(
+                                    mut w, back_id, front_id, ox, ex, ey, ez, fea_v3(0.0, 0.0, 1.0),
+                                )
+                            } else if bk == FEA_BRICK_KEYSTONE || fk == FEA_BRICK_KEYSTONE {
+                                if fk == FEA_BRICK_KEYSTONE {
+                                    let nd: FeaVec3 = fea_v3(0.0, wedge_sin, wedge_cos)
+                                    let bnd: FeaBond = fea_make_contact_bond(
+                                        back_id, front_id, FEA_BOND_ARCH_WEDGE, oy * ox, ox, oy,
+                                        ex, ey, ez, nd, w.clutch_mult,
+                                    )
+                                    w.bonds.push(move bnd)
+                                } else {
+                                    let nd: FeaVec3 = fea_v3(0.0, wedge_sin, -wedge_cos)
+                                    let bnd: FeaBond = fea_make_contact_bond(
+                                        front_id, back_id, FEA_BOND_ARCH_WEDGE, oy * ox, ox, oy,
+                                        ex, ey, ez, nd, w.clutch_mult,
+                                    )
+                                    w.bonds.push(move bnd)
+                                }
+                            } else if w.link_wall_friction {
+                                let bnd: FeaBond = fea_make_contact_bond(
+                                    back_id, front_id, FEA_BOND_WALL_FRICTION, oy * ox, ox, oy,
+                                    ex, ey, ez, fea_v3(0.0, 0.0, 1.0), w.clutch_mult,
+                                )
+                                w.bonds.push(move bnd)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    w.bonds.len().to_u32()
+}
+
+// ----------------------------------------------------------------------------
+// Support-Graph BFS (Zero Floating Static Bricks Guarantee!)
+// ----------------------------------------------------------------------------
+
+@inline(always)
+priv fn fea_bond_supports_ground(b: FeaBond) -> bool {
+    if !b.intact {
+        return false
+    }
+    if b.btype == FEA_BOND_STUD || b.btype == FEA_BOND_TECHNIC_PIN {
+        return true
+    }
+    if b.btype == FEA_BOND_ARCH_WEDGE && b.contact_closed {
+        return true
+    }
+    false
+}
+
+@inline(always)
+priv fn fea_bond_in_stiffness(b: FeaBond) -> bool {
+    if !b.intact {
+        return false
+    }
+    if b.btype == FEA_BOND_WALL_FRICTION || b.btype == FEA_BOND_ARCH_WEDGE {
+        return b.contact_closed
+    }
+    true
+}
+
+@inline(always)
+priv fn fea_bond_cohesive_in_chunk(b: FeaBond) -> bool {
+    b.intact && (b.btype == FEA_BOND_STUD || b.btype == FEA_BOND_TECHNIC_PIN)
+}
+
+/// Compute `supported[i] = 1` iff active brick `i` is reachable from at least one grounded brick
+/// through intact structural support bonds. Returns count of supported bricks.
+priv fn fea_compute_support_mask(w: FeaWorld, mut supported: [u8]) -> u32 {
+    let n: i32 = w.bricks.len().to_i32()
+    let nb: i32 = w.bonds.len().to_i32()
+    for i in 0i32..n {
+        supported[i.to_u64()] = 0u8
+    }
+    if n == 0 {
+        return 0u32
+    }
+
+    let deg: Vec<i32> = Vec.filled(n.to_u64(), 0)
+    for e in 0i32..nb {
+        let eu: u64 = e.to_u64()
+        if !fea_bond_supports_ground(w.bonds[eu]) {
+            continue
+        }
+        let au: u64 = w.bonds[eu].a.to_u64()
+        let bu: u64 = w.bonds[eu].b.to_u64()
+        if w.bricks[au].active && w.bricks[bu].active {
+            deg[au] += 1
+            deg[bu] += 1
+        }
+    }
+    let head: Vec<i32> = Vec.filled((n + 1).to_u64(), 0)
+    let acc: i32 = 0
+    for i in 0i32..n {
+        head[i.to_u64()] = acc
+        acc += deg[i.to_u64()]
+    }
+    head[n.to_u64()] = acc
+    let nbr: Vec<i32> = Vec.filled(acc.to_u64(), 0)
+    let cur: Vec<i32> = Vec.filled(n.to_u64(), 0)
+    for i in 0i32..n {
+        cur[i.to_u64()] = head[i.to_u64()]
+    }
+    for e in 0i32..nb {
+        let eu: u64 = e.to_u64()
+        if !fea_bond_supports_ground(w.bonds[eu]) {
+            continue
+        }
+        let ba_id: i32 = w.bonds[eu].a
+        let bb_id: i32 = w.bonds[eu].b
+        let au: u64 = ba_id.to_u64()
+        let bu: u64 = bb_id.to_u64()
+        if w.bricks[au].active && w.bricks[bu].active {
+            nbr[cur[au].to_u64()] = bb_id
+            cur[au] += 1
+            nbr[cur[bu].to_u64()] = ba_id
+            cur[bu] += 1
+        }
+    }
+
+    let queue: Vec<i32> = Vec.with_capacity(n.to_u64())
+    for i in 0i32..n {
+        let u: u64 = i.to_u64()
+        if w.bricks[u].active && w.bricks[u].is_grounded {
+            supported[u] = 1u8
+            queue.push(i)
+        }
+    }
+    let qh: u64 = 0u64
+    while qh < queue.len() {
+        let u_id: i32 = queue[qh]
+        qh += 1u64
+        let s0: i32 = head[u_id.to_u64()]
+        let s1: i32 = head[(u_id + 1).to_u64()]
+        for k in s0..s1 {
+            let v_id: i32 = nbr[k.to_u64()]
+            let vu: u64 = v_id.to_u64()
+            if supported[vu] == 0u8 {
+                supported[vu] = 1u8
+                queue.push(v_id)
+            }
+        }
+    }
+    queue.len().to_u32()
+}
+
+/// Independent post-pass auditor proving `floating_unanchored_static_bricks == 0`.
+pub fn fea_audit_floating_static(w: FeaWorld) -> u32 {
+    let n: i32 = w.bricks.len().to_i32()
+    if n == 0 {
+        return 0u32
+    }
+    let sup: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    let _cnt: u32 = fea_compute_support_mask(w, mut sup.items.slice_mut(0u64, n.to_u64()))
+    let floating: u32 = 0u32
+    for i in 0i32..n {
+        let u: u64 = i.to_u64()
+        if w.bricks[u].active && w.bricks[u].is_static && sup[u] == 0u8 {
+            floating += 1u32
+        }
+    }
+    floating
+}
+
+// ----------------------------------------------------------------------------
+// 6x6 Cholesky Block Solver & Scaled 6-DOF Direct Stiffness Block-SSOR PCG
+// ----------------------------------------------------------------------------
+
+/// In-place 6x6 Cholesky factorization storing lower-triangular `L` in `mat[base..base+36]`
+/// with reciprocal diagonal `1.0 / L[r, r]` for zero-division triangular solves.
+priv fn fea_chol6_factor(mut mat: [f64], base: u64) {
+    for i in 0i32..6i32 {
+        let iu: u64 = i.to_u64()
+        for j in 0i32..=i {
+            let ju: u64 = j.to_u64()
+            let sum: f64 = mat[base + iu * 6u64 + ju]
+            for k in 0i32..j {
+                let ku: u64 = k.to_u64()
+                sum -= mat[base + iu * 6u64 + ku] * mat[base + ju * 6u64 + ku]
+            }
+            if i == j {
+                let diag: f64 = if sum > 1.0e-12 && std.f64.is_finite(sum) { sum } else { 1.0e-12 }
+                mat[base + iu * 6u64 + iu] = 1.0 / std.f64.sqrt(diag)
+            } else {
+                mat[base + iu * 6u64 + ju] = sum * mat[base + ju * 6u64 + ju]
+            }
+        }
+    }
+}
+
+/// Solve `L * L^T * x = rhs` for a 6-vector using precomputed factor `L` with reciprocal diagonals.
+@inline(always)
+priv fn fea_chol6_solve(
+    lmat: [f64],
+    base: u64,
+    r0: f64, r1: f64, r2: f64, r3: f64, r4: f64, r5: f64,
+    mut out: [f64],
+    out_base: u64,
+) {
+    let y0: f64 = r0 * lmat[base]
+    let y1: f64 = (r1 - lmat[base + 6u64] * y0) * lmat[base + 7u64]
+    let y2: f64 = (r2 - lmat[base + 12u64] * y0 - lmat[base + 13u64] * y1) * lmat[base + 14u64]
+    let y3: f64 = (r3 - lmat[base + 18u64] * y0 - lmat[base + 19u64] * y1 - lmat[base + 20u64] * y2) * lmat[base + 21u64]
+    let y4: f64 = (r4 - lmat[base + 24u64] * y0 - lmat[base + 25u64] * y1 - lmat[base + 26u64] * y2 - lmat[base + 27u64] * y3) * lmat[base + 28u64]
+    let y5: f64 = (r5 - lmat[base + 30u64] * y0 - lmat[base + 31u64] * y1 - lmat[base + 32u64] * y2 - lmat[base + 33u64] * y3 - lmat[base + 34u64] * y4) * lmat[base + 35u64]
+
+    let x5: f64 = y5 * lmat[base + 35u64]
+    let x4: f64 = (y4 - lmat[base + 34u64] * x5) * lmat[base + 28u64]
+    let x3: f64 = (y3 - lmat[base + 27u64] * x4 - lmat[base + 33u64] * x5) * lmat[base + 21u64]
+    let x2: f64 = (y2 - lmat[base + 20u64] * x3 - lmat[base + 26u64] * x4 - lmat[base + 32u64] * x5) * lmat[base + 14u64]
+    let x1: f64 = (y1 - lmat[base + 13u64] * x2 - lmat[base + 19u64] * x3 - lmat[base + 25u64] * x4 - lmat[base + 31u64] * x5) * lmat[base + 7u64]
+    let x0: f64 = (y0 - lmat[base + 6u64] * x1 - lmat[base + 12u64] * x2 - lmat[base + 18u64] * x3 - lmat[base + 24u64] * x4 - lmat[base + 30u64] * x5) * lmat[base]
+
+    out[out_base] = x0
+    out[out_base + 1u64] = x1
+    out[out_base + 2u64] = x2
+    out[out_base + 3u64] = x3
+    out[out_base + 4u64] = x4
+    out[out_base + 5u64] = x5
+}
+
+/// Add a bond's exact 6x6 diagonal Hessian contribution to `dmat[base..base+36]` (borrows `b`, zero copy!).
+priv fn fea_accum_diag6(mut dmat: [f64], base: u64, b: FeaBond, rx: f64, ry: f64, rz: f64) {
+    let dk: f64 = b.kn - b.ks
+    let ku00: f64 = b.ks + dk * b.nx * b.nx
+    let ku11: f64 = b.ks + dk * b.ny * b.ny
+    let ku22: f64 = b.ks + dk * b.nz * b.nz
+    let ku01: f64 = dk * b.nx * b.ny
+    let ku02: f64 = dk * b.nx * b.nz
+    let ku12: f64 = dk * b.ny * b.nz
+
+    let kt00: f64 = b.krn_s * b.nx * b.nx + b.kr1_s * b.t1x * b.t1x + b.kr2_s * b.t2x * b.t2x
+    let kt11: f64 = b.krn_s * b.ny * b.ny + b.kr1_s * b.t1y * b.t1y + b.kr2_s * b.t2y * b.t2y
+    let kt22: f64 = b.krn_s * b.nz * b.nz + b.kr1_s * b.t1z * b.t1z + b.kr2_s * b.t2z * b.t2z
+    let kt01: f64 = b.krn_s * b.nx * b.ny + b.kr1_s * b.t1x * b.t1y + b.kr2_s * b.t2x * b.t2y
+    let kt02: f64 = b.krn_s * b.nx * b.nz + b.kr1_s * b.t1x * b.t1z + b.kr2_s * b.t2x * b.t2z
+    let kt12: f64 = b.krn_s * b.ny * b.nz + b.kr1_s * b.t1y * b.t1z + b.kr2_s * b.t2y * b.t2z
+
+    let b00: f64 = ku01 * rz - ku02 * ry
+    let b01: f64 = -ku00 * rz + ku02 * rx
+    let b02: f64 = ku00 * ry - ku01 * rx
+    let b10: f64 = ku11 * rz - ku12 * ry
+    let b11: f64 = -ku01 * rz + ku12 * rx
+    let b12: f64 = ku01 * ry - ku11 * rx
+    let b20: f64 = ku12 * rz - ku22 * ry
+    let b21: f64 = -ku02 * rz + ku22 * rx
+    let b22: f64 = ku02 * ry - ku12 * rx
+
+    dmat[base + 0u64] += ku00
+    dmat[base + 6u64] += ku01
+    dmat[base + 7u64] += ku11
+    dmat[base + 12u64] += ku02
+    dmat[base + 13u64] += ku12
+    dmat[base + 14u64] += ku22
+
+    dmat[base + 18u64] += -b00
+    dmat[base + 19u64] += -b10
+    dmat[base + 20u64] += -b20
+    dmat[base + 24u64] += -b01
+    dmat[base + 25u64] += -b11
+    dmat[base + 26u64] += -b21
+    dmat[base + 30u64] += -b02
+    dmat[base + 31u64] += -b12
+    dmat[base + 32u64] += -b22
+
+    dmat[base + 21u64] += rz * b10 - ry * b20 + kt00
+    dmat[base + 27u64] += -rz * b00 + rx * b20 + kt01
+    dmat[base + 28u64] += -rz * b01 + rx * b21 + kt11
+    dmat[base + 33u64] += ry * b00 - rx * b10 + kt02
+    dmat[base + 34u64] += ry * b01 - rx * b11 + kt12
+    dmat[base + 35u64] += ry * b02 - rx * b12 + kt22
+}
+
+/// Precomputed active bond record (zero-copy borrow inside SpMV & Block-SSOR sweeps).
+/// `axis_kind`: 0 = general 3D frame, 1 = +Y vertical stud, 2 = +X horizontal, 3 = +Z horizontal.
+priv struct FeaActiveBond {
+    pub a: i32
+    pub b: i32
+    pub a_free: bool
+    pub b_free: bool
+    pub axis_kind: u8
+    pub rax: f64
+    pub ray: f64
+    pub raz: f64
+    pub rbx: f64
+    pub rby: f64
+    pub rbz: f64
+    pub nx: f64
+    pub ny: f64
+    pub nz: f64
+    pub t1x: f64
+    pub t1y: f64
+    pub t1z: f64
+    pub t2x: f64
+    pub t2y: f64
+    pub t2z: f64
+    pub kn: f64
+    pub ks: f64
+    pub krn_s: f64
+    pub kr1_s: f64
+    pub kr2_s: f64
+}
+
+/// Zero-copy borrowed bond contribution to `y = K * x` with axis-aligned fast paths.
+@inline(always)
+priv fn fea_spmv_bond(e: FeaActiveBond, x: [f64], mut y: [f64]) {
+    let du_x: f64 = 0.0
+    let du_y: f64 = 0.0
+    let du_z: f64 = 0.0
+    let dt_x: f64 = 0.0
+    let dt_y: f64 = 0.0
+    let dt_z: f64 = 0.0
+
+    if e.b_free {
+        let bo: u64 = (e.b * 6).to_u64()
+        let tx: f64 = x[bo + 3u64]
+        let ty: f64 = x[bo + 4u64]
+        let tz: f64 = x[bo + 5u64]
+        du_x += x[bo] + (ty * e.rbz - tz * e.rby)
+        du_y += x[bo + 1u64] + (tz * e.rbx - tx * e.rbz)
+        du_z += x[bo + 2u64] + (tx * e.rby - ty * e.rbx)
+        dt_x += tx
+        dt_y += ty
+        dt_z += tz
+    }
+    if e.a_free {
+        let ao: u64 = (e.a * 6).to_u64()
+        let tx: f64 = x[ao + 3u64]
+        let ty: f64 = x[ao + 4u64]
+        let tz: f64 = x[ao + 5u64]
+        du_x -= x[ao] + (ty * e.raz - tz * e.ray)
+        du_y -= x[ao + 1u64] + (tz * e.rax - tx * e.raz)
+        du_z -= x[ao + 2u64] + (tx * e.ray - ty * e.rax)
+        dt_x -= tx
+        dt_y -= ty
+        dt_z -= tz
+    }
+
+    let fx: f64 = 0.0
+    let fy: f64 = 0.0
+    let fz: f64 = 0.0
+    let mx: f64 = 0.0
+    let my: f64 = 0.0
+    let mz: f64 = 0.0
+
+    if e.axis_kind == 1u8 {
+        // +Y vertical stud bond: n=(0,1,0), t1=(1,0,0), t2=(0,0,1)
+        fx = e.ks * du_x
+        fy = e.kn * du_y
+        fz = e.ks * du_z
+        mx = e.kr1_s * dt_x
+        my = e.krn_s * dt_y
+        mz = e.kr2_s * dt_z
+    } else if e.axis_kind == 2u8 {
+        // +X horizontal wall bond: n=(1,0,0), kr1=kr2=krn
+        fx = e.kn * du_x
+        fy = e.ks * du_y
+        fz = e.ks * du_z
+        mx = e.krn_s * dt_x
+        my = e.kr1_s * dt_y
+        mz = e.kr1_s * dt_z
+    } else if e.axis_kind == 3u8 {
+        // +Z horizontal wall bond: n=(0,0,1), kr1=kr2=krn
+        fx = e.ks * du_x
+        fy = e.ks * du_y
+        fz = e.kn * du_z
+        mx = e.kr1_s * dt_x
+        my = e.kr1_s * dt_y
+        mz = e.krn_s * dt_z
+    } else {
+        let dun: f64 = du_x * e.nx + du_y * e.ny + du_z * e.nz
+        let dkn: f64 = (e.kn - e.ks) * dun
+        fx = e.ks * du_x + dkn * e.nx
+        fy = e.ks * du_y + dkn * e.ny
+        fz = e.ks * du_z + dkn * e.nz
+
+        let dtn: f64 = (dt_x * e.nx + dt_y * e.ny + dt_z * e.nz) * e.krn_s
+        let dt1: f64 = (dt_x * e.t1x + dt_y * e.t1y + dt_z * e.t1z) * e.kr1_s
+        let dt2: f64 = (dt_x * e.t2x + dt_y * e.t2y + dt_z * e.t2z) * e.kr2_s
+        mx = dtn * e.nx + dt1 * e.t1x + dt2 * e.t2x
+        my = dtn * e.ny + dt1 * e.t1y + dt2 * e.t2y
+        mz = dtn * e.nz + dt1 * e.t1z + dt2 * e.t2z
+    }
+
+    if e.a_free {
+        let ao: u64 = (e.a * 6).to_u64()
+        y[ao] -= fx
+        y[ao + 1u64] -= fy
+        y[ao + 2u64] -= fz
+        y[ao + 3u64] -= (e.ray * fz - e.raz * fy) + mx
+        y[ao + 4u64] -= (e.raz * fx - e.rax * fz) + my
+        y[ao + 5u64] -= (e.rax * fy - e.ray * fx) + mz
+    }
+    if e.b_free {
+        let bo: u64 = (e.b * 6).to_u64()
+        y[bo] += fx
+        y[bo + 1u64] += fy
+        y[bo + 2u64] += fz
+        y[bo + 3u64] += (e.rby * fz - e.rbz * fy) + mx
+        y[bo + 4u64] += (e.rbz * fx - e.rbx * fz) + my
+        y[bo + 5u64] += (e.rbx * fy - e.rby * fx) + mz
+    }
+}
+
+/// Matrix-vector product `y = K * x` over all active elastic bonds (scaled L0 coordinates).
+priv fn fea_spmv(
+    abonds: [FeaActiveBond],
+    x: [f64],
+    mut y: [f64],
+    dof_len: u64,
+) {
+    for k in 0i32..dof_len.to_i32() {
+        y[k.to_u64()] = 0.0
+    }
+    let m: i32 = abonds.len().to_i32()
+    for ei in 0i32..m {
+        fea_spmv_bond(abonds[ei.to_u64()], x, mut y)
+    }
+}
+
+/// Zero-copy borrowed off-diagonal SSOR coupling `-omega * K_ij * vec[j]` with axis-aligned fast paths.
+@inline(always)
+priv fn fea_ssor_offdiag_bond(
+    e: FeaActiveBond,
+    is_a: u8,
+    jo: u64,
+    omega: f64,
+    vec: [f64],
+    mut acc: [f64],
+) {
+    let rix: f64 = if is_a == 1u8 { e.rax } else { e.rbx }
+    let riy: f64 = if is_a == 1u8 { e.ray } else { e.rby }
+    let riz: f64 = if is_a == 1u8 { e.raz } else { e.rbz }
+    let rjx: f64 = if is_a == 1u8 { e.rbx } else { e.rax }
+    let rjy: f64 = if is_a == 1u8 { e.rby } else { e.ray }
+    let rjz: f64 = if is_a == 1u8 { e.rbz } else { e.raz }
+
+    let tx: f64 = vec[jo + 3u64]
+    let ty: f64 = vec[jo + 4u64]
+    let tz: f64 = vec[jo + 5u64]
+    let dux: f64 = vec[jo] + (ty * rjz - tz * rjy)
+    let duy: f64 = vec[jo + 1u64] + (tz * rjx - tx * rjz)
+    let duz: f64 = vec[jo + 2u64] + (tx * rjy - ty * rjx)
+
+    let fx: f64 = 0.0
+    let fy: f64 = 0.0
+    let fz: f64 = 0.0
+    let mx: f64 = 0.0
+    let my: f64 = 0.0
+    let mz: f64 = 0.0
+
+    if e.axis_kind == 1u8 {
+        fx = e.ks * dux
+        fy = e.kn * duy
+        fz = e.ks * duz
+        mx = e.kr1_s * tx
+        my = e.krn_s * ty
+        mz = e.kr2_s * tz
+    } else if e.axis_kind == 2u8 {
+        fx = e.kn * dux
+        fy = e.ks * duy
+        fz = e.ks * duz
+        mx = e.krn_s * tx
+        my = e.kr1_s * ty
+        mz = e.kr1_s * tz
+    } else if e.axis_kind == 3u8 {
+        fx = e.ks * dux
+        fy = e.ks * duy
+        fz = e.kn * duz
+        mx = e.kr1_s * tx
+        my = e.kr1_s * ty
+        mz = e.krn_s * tz
+    } else {
+        let dun: f64 = dux * e.nx + duy * e.ny + duz * e.nz
+        let dkn: f64 = (e.kn - e.ks) * dun
+        fx = e.ks * dux + dkn * e.nx
+        fy = e.ks * duy + dkn * e.ny
+        fz = e.ks * duz + dkn * e.nz
+
+        let dtn: f64 = (tx * e.nx + ty * e.ny + tz * e.nz) * e.krn_s
+        let dt1: f64 = (tx * e.t1x + ty * e.t1y + tz * e.t1z) * e.kr1_s
+        let dt2: f64 = (tx * e.t2x + ty * e.t2y + tz * e.t2z) * e.kr2_s
+        mx = dtn * e.nx + dt1 * e.t1x + dt2 * e.t2x
+        my = dtn * e.ny + dt1 * e.t1y + dt2 * e.t2y
+        mz = dtn * e.nz + dt1 * e.t1z + dt2 * e.t2z
+    }
+
+    acc[0u64] += omega * fx
+    acc[1u64] += omega * fy
+    acc[2u64] += omega * fz
+    acc[3u64] += omega * ((riy * fz - riz * fy) + mx)
+    acc[4u64] += omega * ((riz * fx - rix * fz) + my)
+    acc[5u64] += omega * ((rix * fy - riy * fx) + mz)
+}
+
+/// Apply symmetric 6x6 Block-SSOR preconditioner `z = M_SSOR^{-1} * r` using split lower/upper CSR.
+priv fn fea_apply_block_ssor(
+    n_bricks: i32,
+    is_free: [u8],
+    abonds: [FeaActiveBond],
+    lo_head: [i32],
+    lo_bond: [i32],
+    lo_other: [i32],
+    lo_is_a: [u8],
+    hi_head: [i32],
+    hi_bond: [i32],
+    hi_other: [i32],
+    hi_is_a: [u8],
+    chol: [f64],
+    omega: f64,
+    r: [f64],
+    mut w_buf: [f64],
+    mut v_buf: [f64],
+    mut z: [f64],
+) {
+    let acc: [f64; 6] = [0.0; 6]
+
+    // 1. Forward sweep: (D + omega * L) * w = r, saving v = D * w = r - omega * L * w
+    for i in 0i32..n_bricks {
+        let iu: u64 = i.to_u64()
+        let io: u64 = (i * 6).to_u64()
+        if is_free[iu] == 0u8 {
+            w_buf[io] = 0.0
+            w_buf[io + 1u64] = 0.0
+            w_buf[io + 2u64] = 0.0
+            w_buf[io + 3u64] = 0.0
+            w_buf[io + 4u64] = 0.0
+            w_buf[io + 5u64] = 0.0
+            v_buf[io] = 0.0
+            v_buf[io + 1u64] = 0.0
+            v_buf[io + 2u64] = 0.0
+            v_buf[io + 3u64] = 0.0
+            v_buf[io + 4u64] = 0.0
+            v_buf[io + 5u64] = 0.0
+            continue
+        }
+        acc[0u64] = r[io]
+        acc[1u64] = r[io + 1u64]
+        acc[2u64] = r[io + 2u64]
+        acc[3u64] = r[io + 3u64]
+        acc[4u64] = r[io + 4u64]
+        acc[5u64] = r[io + 5u64]
+
+        let s0: i32 = lo_head[iu]
+        let s1: i32 = lo_head[iu + 1u64]
+        for k in s0..s1 {
+            let ku: u64 = k.to_u64()
+            fea_ssor_offdiag_bond(
+                abonds[lo_bond[ku].to_u64()],
+                lo_is_a[ku],
+                (lo_other[ku] * 6).to_u64(),
+                omega,
+                w_buf,
+                mut acc,
+            )
+        }
+
+        v_buf[io] = acc[0u64]
+        v_buf[io + 1u64] = acc[1u64]
+        v_buf[io + 2u64] = acc[2u64]
+        v_buf[io + 3u64] = acc[3u64]
+        v_buf[io + 4u64] = acc[4u64]
+        v_buf[io + 5u64] = acc[5u64]
+        fea_chol6_solve(chol, iu * 36u64, acc[0u64], acc[1u64], acc[2u64], acc[3u64], acc[4u64], acc[5u64], mut w_buf, io)
+    }
+
+    // 2. Backward sweep: (D + omega * L^T) * z = v
+    let i: i32 = n_bricks - 1
+    while i >= 0 {
+        let iu: u64 = i.to_u64()
+        let io: u64 = (i * 6).to_u64()
+        if is_free[iu] == 0u8 {
+            z[io] = 0.0
+            z[io + 1u64] = 0.0
+            z[io + 2u64] = 0.0
+            z[io + 3u64] = 0.0
+            z[io + 4u64] = 0.0
+            z[io + 5u64] = 0.0
+            i -= 1
+            continue
+        }
+        acc[0u64] = v_buf[io]
+        acc[1u64] = v_buf[io + 1u64]
+        acc[2u64] = v_buf[io + 2u64]
+        acc[3u64] = v_buf[io + 3u64]
+        acc[4u64] = v_buf[io + 4u64]
+        acc[5u64] = v_buf[io + 5u64]
+
+        let s0: i32 = hi_head[iu]
+        let s1: i32 = hi_head[iu + 1u64]
+        for k in s0..s1 {
+            let ku: u64 = k.to_u64()
+            fea_ssor_offdiag_bond(
+                abonds[hi_bond[ku].to_u64()],
+                hi_is_a[ku],
+                (hi_other[ku] * 6).to_u64(),
+                omega,
+                z,
+                mut acc,
+            )
+        }
+
+        fea_chol6_solve(chol, iu * 36u64, acc[0u64], acc[1u64], acc[2u64], acc[3u64], acc[4u64], acc[5u64], mut z, io)
+        i -= 1
+    }
+}
+
+/// Solve 6-DOF static equilibrium `K * q = F_ext` on the ground-supported subgraph using
+/// scaled Block-SSOR PCG + unilateral active-set horizontal contact updates.
+priv fn fea_solve_linear_equilibrium(
+    mut w: FeaWorld,
+    supported: [u8],
+    impact_fx: [f64],
+    impact_fy: [f64],
+    impact_fz: [f64],
+) -> (u32, f64) {
+    let n: i32 = w.bricks.len().to_i32()
+    let nb: i32 = w.bonds.len().to_i32()
+    if n == 0 {
+        return (0u32, 0.0)
+    }
+    let dof_len: u64 = (n * 6).to_u64()
+    if w.q_cache.len() != dof_len {
+        w.q_cache = Vec.filled(dof_len, 0.0)
+    }
+
+    let is_free: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    let free_count: u32 = 0u32
+    let inv_l0: f64 = 1.0 / FEA_STUD_PITCH_M
+    let rhs: Vec<f64> = Vec.filled(dof_len, 0.0)
+
+    for i in 0i32..n {
+        let iu: u64 = i.to_u64()
+        let io: u64 = (i * 6).to_u64()
+        if w.bricks[iu].active && supported[iu] == 1u8 && !w.bricks[iu].is_grounded {
+            is_free[iu] = 1u8
+            free_count += 1u32
+            rhs[io] = w.bricks[iu].ext_fx + impact_fx[iu]
+            rhs[io + 1u64] = -w.bricks[iu].mass * w.gravity + w.bricks[iu].ext_fy + impact_fy[iu]
+            rhs[io + 2u64] = w.bricks[iu].ext_fz + impact_fz[iu]
+            rhs[io + 3u64] = w.bricks[iu].ext_tx * inv_l0
+            rhs[io + 4u64] = w.bricks[iu].ext_ty * inv_l0
+            rhs[io + 5u64] = w.bricks[iu].ext_tz * inv_l0
+        } else {
+            w.q_cache[io] = 0.0
+            w.q_cache[io + 1u64] = 0.0
+            w.q_cache[io + 2u64] = 0.0
+            w.q_cache[io + 3u64] = 0.0
+            w.q_cache[io + 4u64] = 0.0
+            w.q_cache[io + 5u64] = 0.0
+        }
+    }
+    if free_count == 0u32 {
+        return (0u32, 0.0)
+    }
+
+    let rhs_norm_sq: f64 = 0.0
+    for k in 0i32..dof_len.to_i32() {
+        let v: f64 = rhs[k.to_u64()]
+        rhs_norm_sq += v * v
+    }
+    let rhs_norm: f64 = std.f64.sqrt(rhs_norm_sq)
+    if rhs_norm < 1.0e-18 {
+        for k in 0i32..dof_len.to_i32() {
+            w.q_cache[k.to_u64()] = 0.0
+        }
+        return (0u32, 0.0)
+    }
+
+    let r_vec: Vec<f64> = Vec.filled(dof_len, 0.0)
+    let z_vec: Vec<f64> = Vec.filled(dof_len, 0.0)
+    let p_vec: Vec<f64> = Vec.filled(dof_len, 0.0)
+    let ap_vec: Vec<f64> = Vec.filled(dof_len, 0.0)
+    let w_buf: Vec<f64> = Vec.filled(dof_len, 0.0)
+    let v_buf: Vec<f64> = Vec.filled(dof_len, 0.0)
+    let chol: Vec<f64> = Vec.filled((n * 36).to_u64(), 0.0)
+    let lo_deg: Vec<i32> = Vec.filled(n.to_u64(), 0)
+    let hi_deg: Vec<i32> = Vec.filled(n.to_u64(), 0)
+    let lo_head: Vec<i32> = Vec.filled((n + 1).to_u64(), 0)
+    let hi_head: Vec<i32> = Vec.filled((n + 1).to_u64(), 0)
+    let lo_cur: Vec<i32> = Vec.filled(n.to_u64(), 0)
+    let hi_cur: Vec<i32> = Vec.filled(n.to_u64(), 0)
+
+    let total_iters: u32 = 0u32
+    let last_rel_res: f64 = 0.0
+
+    for active_pass in 0i32..3i32 {
+        let abonds: Vec<FeaActiveBond> = Vec.with_capacity(nb.to_u64())
+        for i in 0i32..n {
+            let iu: u64 = i.to_u64()
+            lo_deg[iu] = 0
+            hi_deg[iu] = 0
+        }
+        for k in 0i32..(n * 36) {
+            chol[k.to_u64()] = 0.0
+        }
+
+        for ei in 0i32..nb {
+            let eu: u64 = ei.to_u64()
+            if !fea_bond_in_stiffness(w.bonds[eu]) {
+                continue
+            }
+            let ba_id: i32 = w.bonds[eu].a
+            let bb_id: i32 = w.bonds[eu].b
+            let au: u64 = ba_id.to_u64()
+            let bu: u64 = bb_id.to_u64()
+            if supported[au] == 0u8 || supported[bu] == 0u8 {
+                continue
+            }
+            let af: bool = is_free[au] == 1u8
+            let bf: bool = is_free[bu] == 1u8
+            if !af && !bf {
+                continue
+            }
+            let ex: f64 = w.bonds[eu].ex
+            let ey: f64 = w.bonds[eu].ey
+            let ez: f64 = w.bonds[eu].ez
+            let rax: f64 = (ex - w.bricks[au].cx) * inv_l0
+            let ray: f64 = (ey - w.bricks[au].cy) * inv_l0
+            let raz: f64 = (ez - w.bricks[au].cz) * inv_l0
+            let rbx: f64 = (ex - w.bricks[bu].cx) * inv_l0
+            let rby: f64 = (ey - w.bricks[bu].cy) * inv_l0
+            let rbz: f64 = (ez - w.bricks[bu].cz) * inv_l0
+
+            if af {
+                fea_accum_diag6(mut chol.items.slice_mut(0u64, (n * 36).to_u64()), au * 36u64, w.bonds[eu], rax, ray, raz)
+            }
+            if bf {
+                fea_accum_diag6(mut chol.items.slice_mut(0u64, (n * 36).to_u64()), bu * 36u64, w.bonds[eu], rbx, rby, rbz)
+            }
+            if af && bf {
+                if ba_id < bb_id {
+                    hi_deg[au] += 1
+                    lo_deg[bu] += 1
+                } else {
+                    lo_deg[au] += 1
+                    hi_deg[bu] += 1
+                }
+            }
+
+            let bnx: f64 = w.bonds[eu].nx
+            let bny: f64 = w.bonds[eu].ny
+            let bnz: f64 = w.bonds[eu].nz
+            let bt: u32 = w.bonds[eu].btype
+            let ak: u8 = if bt == FEA_BOND_STUD && bny == 1.0 && bnx == 0.0 && bnz == 0.0 {
+                1u8
+            } else if bt == FEA_BOND_WALL_FRICTION && bnx == 1.0 && bny == 0.0 && bnz == 0.0 {
+                2u8
+            } else if bt == FEA_BOND_WALL_FRICTION && bnz == 1.0 && bnx == 0.0 && bny == 0.0 {
+                3u8
+            } else {
+                0u8
+            }
+
+            let ab: FeaActiveBond = FeaActiveBond {
+                a: ba_id,
+                b: bb_id,
+                a_free: af,
+                b_free: bf,
+                axis_kind: ak,
+                rax,
+                ray,
+                raz,
+                rbx,
+                rby,
+                rbz,
+                nx: bnx,
+                ny: bny,
+                nz: bnz,
+                t1x: w.bonds[eu].t1x,
+                t1y: w.bonds[eu].t1y,
+                t1z: w.bonds[eu].t1z,
+                t2x: w.bonds[eu].t2x,
+                t2y: w.bonds[eu].t2y,
+                t2z: w.bonds[eu].t2z,
+                kn: w.bonds[eu].kn,
+                ks: w.bonds[eu].ks,
+                krn_s: w.bonds[eu].krn_s,
+                kr1_s: w.bonds[eu].kr1_s,
+                kr2_s: w.bonds[eu].kr2_s,
+            }
+            abonds.push(move ab)
+        }
+
+        for i in 0i32..n {
+            let iu: u64 = i.to_u64()
+            if is_free[iu] == 1u8 {
+                let base: u64 = iu * 36u64
+                for d in 0i32..6i32 {
+                    let du: u64 = d.to_u64()
+                    chol[base + du * 6u64 + du] += 1.0e-6
+                }
+                fea_chol6_factor(mut chol.items.slice_mut(0u64, (n * 36).to_u64()), base)
+            }
+        }
+
+        let lo_acc: i32 = 0
+        let hi_acc: i32 = 0
+        for i in 0i32..n {
+            let iu: u64 = i.to_u64()
+            lo_head[iu] = lo_acc
+            lo_cur[iu] = lo_acc
+            lo_acc += lo_deg[iu]
+            hi_head[iu] = hi_acc
+            hi_cur[iu] = hi_acc
+            hi_acc += hi_deg[iu]
+        }
+        lo_head[n.to_u64()] = lo_acc
+        hi_head[n.to_u64()] = hi_acc
+        let lo_bond: Vec<i32> = Vec.filled(lo_acc.to_u64(), 0)
+        let lo_other: Vec<i32> = Vec.filled(lo_acc.to_u64(), 0)
+        let lo_is_a: Vec<u8> = Vec.filled(lo_acc.to_u64(), 0u8)
+        let hi_bond: Vec<i32> = Vec.filled(hi_acc.to_u64(), 0)
+        let hi_other: Vec<i32> = Vec.filled(hi_acc.to_u64(), 0)
+        let hi_is_a: Vec<u8> = Vec.filled(hi_acc.to_u64(), 0u8)
+
+        let ab_len: i32 = abonds.len().to_i32()
+        for ei in 0i32..ab_len {
+            let eu: u64 = ei.to_u64()
+            if abonds[eu].a_free && abonds[eu].b_free {
+                let ea: i32 = abonds[eu].a
+                let eb: i32 = abonds[eu].b
+                let au: u64 = ea.to_u64()
+                let bu: u64 = eb.to_u64()
+                if ea < eb {
+                    let ph: u64 = hi_cur[au].to_u64()
+                    hi_bond[ph] = ei
+                    hi_other[ph] = eb
+                    hi_is_a[ph] = 1u8
+                    hi_cur[au] += 1
+
+                    let pl: u64 = lo_cur[bu].to_u64()
+                    lo_bond[pl] = ei
+                    lo_other[pl] = ea
+                    lo_is_a[pl] = 0u8
+                    lo_cur[bu] += 1
+                } else {
+                    let pl: u64 = lo_cur[au].to_u64()
+                    lo_bond[pl] = ei
+                    lo_other[pl] = eb
+                    lo_is_a[pl] = 1u8
+                    lo_cur[au] += 1
+
+                    let ph: u64 = hi_cur[bu].to_u64()
+                    hi_bond[ph] = ei
+                    hi_other[ph] = ea
+                    hi_is_a[ph] = 0u8
+                    hi_cur[bu] += 1
+                }
+            }
+        }
+
+        fea_spmv(
+            abonds.view_of(),
+            w.q_cache.view_of(),
+            mut ap_vec.items.slice_mut(0u64, dof_len),
+            dof_len,
+        )
+        let r_sq: f64 = 0.0
+        for k in 0i32..dof_len.to_i32() {
+            let ku: u64 = k.to_u64()
+            let rv: f64 = rhs[ku] - ap_vec[ku]
+            r_vec[ku] = rv
+            r_sq += rv * rv
+        }
+
+        if r_sq > rhs_norm_sq * 1.05 {
+            r_sq = rhs_norm_sq
+            for k in 0i32..dof_len.to_i32() {
+                let ku: u64 = k.to_u64()
+                w.q_cache[ku] = 0.0
+                r_vec[ku] = rhs[ku]
+            }
+        }
+
+        let tol_abs_sq: f64 = (w.pcg_tol * rhs_norm) * (w.pcg_tol * rhs_norm)
+        last_rel_res = std.f64.sqrt(r_sq) / rhs_norm
+
+        if r_sq > tol_abs_sq {
+            fea_apply_block_ssor(
+                n,
+                is_free.view_of(),
+                abonds.view_of(),
+                lo_head.view_of(),
+                lo_bond.view_of(),
+                lo_other.view_of(),
+                lo_is_a.view_of(),
+                hi_head.view_of(),
+                hi_bond.view_of(),
+                hi_other.view_of(),
+                hi_is_a.view_of(),
+                chol.view_of(),
+                w.ssor_omega,
+                r_vec.view_of(),
+                mut w_buf.items.slice_mut(0u64, dof_len),
+                mut v_buf.items.slice_mut(0u64, dof_len),
+                mut z_vec.items.slice_mut(0u64, dof_len),
+            )
+            let rz_old: f64 = 0.0
+            for k in 0i32..dof_len.to_i32() {
+                let ku: u64 = k.to_u64()
+                p_vec[ku] = z_vec[ku]
+                rz_old += r_vec[ku] * z_vec[ku]
+            }
+
+            let iter_cap: i32 = w.max_pcg_iters.to_i32()
+            for _it in 0i32..iter_cap {
+                if rz_old <= 1.0e-30 || !std.f64.is_finite(rz_old) {
+                    break
+                }
+                fea_spmv(
+                    abonds.view_of(),
+                    p_vec.view_of(),
+                    mut ap_vec.items.slice_mut(0u64, dof_len),
+                    dof_len,
+                )
+                let pap: f64 = 0.0
+                for k in 0i32..dof_len.to_i32() {
+                    let ku: u64 = k.to_u64()
+                    pap += p_vec[ku] * ap_vec[ku]
+                }
+                if pap <= 1.0e-30 || !std.f64.is_finite(pap) {
+                    break
+                }
+                let alpha: f64 = rz_old / pap
+                let new_r_sq: f64 = 0.0
+                for k in 0i32..dof_len.to_i32() {
+                    let ku: u64 = k.to_u64()
+                    w.q_cache[ku] += alpha * p_vec[ku]
+                    let rv: f64 = r_vec[ku] - alpha * ap_vec[ku]
+                    r_vec[ku] = rv
+                    new_r_sq += rv * rv
+                }
+                total_iters += 1u32
+                last_rel_res = std.f64.sqrt(new_r_sq) / rhs_norm
+                if new_r_sq <= tol_abs_sq {
+                    break
+                }
+
+                fea_apply_block_ssor(
+                    n,
+                    is_free.view_of(),
+                    abonds.view_of(),
+                    lo_head.view_of(),
+                    lo_bond.view_of(),
+                    lo_other.view_of(),
+                    lo_is_a.view_of(),
+                    hi_head.view_of(),
+                    hi_bond.view_of(),
+                    hi_other.view_of(),
+                    hi_is_a.view_of(),
+                    chol.view_of(),
+                    w.ssor_omega,
+                    r_vec.view_of(),
+                    mut w_buf.items.slice_mut(0u64, dof_len),
+                    mut v_buf.items.slice_mut(0u64, dof_len),
+                    mut z_vec.items.slice_mut(0u64, dof_len),
+                )
+                let rz_new: f64 = 0.0
+                for k in 0i32..dof_len.to_i32() {
+                    let ku: u64 = k.to_u64()
+                    rz_new += r_vec[ku] * z_vec[ku]
+                }
+                let beta: f64 = if rz_old > 1.0e-30 { rz_new / rz_old } else { 0.0 }
+                for k in 0i32..dof_len.to_i32() {
+                    let ku: u64 = k.to_u64()
+                    p_vec[ku] = z_vec[ku] + beta * p_vec[ku]
+                }
+                rz_old = rz_new
+            }
+        }
+
+        if active_pass >= 2 {
+            break
+        }
+        let contact_changed: u32 = 0u32
+        for ei in 0i32..nb {
+            let eu: u64 = ei.to_u64()
+            if !w.bonds[eu].intact {
+                continue
+            }
+            let bt: u32 = w.bonds[eu].btype
+            if bt != FEA_BOND_WALL_FRICTION && bt != FEA_BOND_ARCH_WEDGE {
+                continue
+            }
+            let ba_id: i32 = w.bonds[eu].a
+            let bb_id: i32 = w.bonds[eu].b
+            let au: u64 = ba_id.to_u64()
+            let bu: u64 = bb_id.to_u64()
+            if supported[au] == 0u8 || supported[bu] == 0u8 {
+                continue
+            }
+            let ao: u64 = (ba_id * 6).to_u64()
+            let bo: u64 = (bb_id * 6).to_u64()
+            let ex: f64 = w.bonds[eu].ex
+            let ey: f64 = w.bonds[eu].ey
+            let ez: f64 = w.bonds[eu].ez
+            let rax: f64 = (ex - w.bricks[au].cx) * inv_l0
+            let ray: f64 = (ey - w.bricks[au].cy) * inv_l0
+            let raz: f64 = (ez - w.bricks[au].cz) * inv_l0
+            let rbx: f64 = (ex - w.bricks[bu].cx) * inv_l0
+            let rby: f64 = (ey - w.bricks[bu].cy) * inv_l0
+            let rbz: f64 = (ez - w.bricks[bu].cz) * inv_l0
+
+            let tbx: f64 = w.q_cache[bo + 3u64]
+            let tby: f64 = w.q_cache[bo + 4u64]
+            let tbz: f64 = w.q_cache[bo + 5u64]
+            let tax: f64 = w.q_cache[ao + 3u64]
+            let tay: f64 = w.q_cache[ao + 4u64]
+            let taz: f64 = w.q_cache[ao + 5u64]
+
+            let dux: f64 = (w.q_cache[bo] + (tby * rbz - tbz * rby)) - (w.q_cache[ao] + (tay * raz - taz * ray))
+            let duy: f64 = (w.q_cache[bo + 1u64] + (tbz * rbx - tbx * rbz)) - (w.q_cache[ao + 1u64] + (taz * rax - tax * raz))
+            let duz: f64 = (w.q_cache[bo + 2u64] + (tbx * rby - tby * rbx)) - (w.q_cache[ao + 2u64] + (tax * ray - tay * rax))
+            let dun: f64 = dux * w.bonds[eu].nx + duy * w.bonds[eu].ny + duz * w.bonds[eu].nz
+            let fn_est: f64 = w.bonds[eu].kn * dun
+
+            if w.bonds[eu].contact_closed && fn_est > 1.0e-4 {
+                w.bonds[eu].contact_closed = false
+                contact_changed += 1u32
+            } else if !w.bonds[eu].contact_closed && fn_est < -1.0e-4 {
+                w.bonds[eu].contact_closed = true
+                contact_changed += 1u32
+            }
+        }
+        if contact_changed == 0u32 {
+            break
+        }
+    }
+
+    (total_iters, last_rel_res)
+}
+
+// ----------------------------------------------------------------------------
+// Internal Bond Forces, Moments & LEGO Stud-Clutch Yield Surface Evaluation
+// ----------------------------------------------------------------------------
+
+/// Evaluate exact axial force, shear forces, bending moments, and dimensionless yield stress ratio
+/// across every bond from the solved 6-DOF displacement field `q_cache`.
+priv fn fea_evaluate_bond_stresses(mut w: FeaWorld, supported: [u8]) -> (f64, i32) {
+    let nb: i32 = w.bonds.len().to_i32()
+    let l0: f64 = FEA_STUD_PITCH_M
+    let inv_l0: f64 = 1.0 / l0
+    let max_stress: f64 = 0.0
+    let peak_bond: i32 = -1
+
+    for ei in 0i32..nb {
+        let eu: u64 = ei.to_u64()
+        if !w.bonds[eu].intact {
+            w.bonds[eu].force_n = 0.0
+            w.bonds[eu].force_t1 = 0.0
+            w.bonds[eu].force_t2 = 0.0
+            w.bonds[eu].moment_n = 0.0
+            w.bonds[eu].moment_t1 = 0.0
+            w.bonds[eu].moment_t2 = 0.0
+            w.bonds[eu].stress_ratio = 0.0
+            continue
+        }
+        let ba_id: i32 = w.bonds[eu].a
+        let bb_id: i32 = w.bonds[eu].b
+        let au: u64 = ba_id.to_u64()
+        let bu: u64 = bb_id.to_u64()
+        if supported[au] == 0u8 || supported[bu] == 0u8 || !fea_bond_in_stiffness(w.bonds[eu]) {
+            w.bonds[eu].force_n = 0.0
+            w.bonds[eu].force_t1 = 0.0
+            w.bonds[eu].force_t2 = 0.0
+            w.bonds[eu].moment_n = 0.0
+            w.bonds[eu].moment_t1 = 0.0
+            w.bonds[eu].moment_t2 = 0.0
+            w.bonds[eu].stress_ratio = 0.0
+            continue
+        }
+
+        let ao: u64 = (ba_id * 6).to_u64()
+        let bo: u64 = (bb_id * 6).to_u64()
+        let ex: f64 = w.bonds[eu].ex
+        let ey: f64 = w.bonds[eu].ey
+        let ez: f64 = w.bonds[eu].ez
+
+        let rax: f64 = (ex - w.bricks[au].cx) * inv_l0
+        let ray: f64 = (ey - w.bricks[au].cy) * inv_l0
+        let raz: f64 = (ez - w.bricks[au].cz) * inv_l0
+        let rbx: f64 = (ex - w.bricks[bu].cx) * inv_l0
+        let rby: f64 = (ey - w.bricks[bu].cy) * inv_l0
+        let rbz: f64 = (ez - w.bricks[bu].cz) * inv_l0
+
+        let tbx: f64 = w.q_cache[bo + 3u64]
+        let tby: f64 = w.q_cache[bo + 4u64]
+        let tbz: f64 = w.q_cache[bo + 5u64]
+        let tax: f64 = w.q_cache[ao + 3u64]
+        let tay: f64 = w.q_cache[ao + 4u64]
+        let taz: f64 = w.q_cache[ao + 5u64]
+
+        let dux: f64 = (w.q_cache[bo] + (tby * rbz - tbz * rby)) - (w.q_cache[ao] + (tay * raz - taz * ray))
+        let duy: f64 = (w.q_cache[bo + 1u64] + (tbz * rbx - tbx * rbz)) - (w.q_cache[ao + 1u64] + (taz * rax - tax * raz))
+        let duz: f64 = (w.q_cache[bo + 2u64] + (tbx * rby - tby * rbx)) - (w.q_cache[ao + 2u64] + (tax * ray - tay * rax))
+
+        let dtx: f64 = tbx - tax
+        let dty: f64 = tby - tay
+        let dtz: f64 = tbz - taz
+
+        let bnx: f64 = w.bonds[eu].nx
+        let bny: f64 = w.bonds[eu].ny
+        let bnz: f64 = w.bonds[eu].nz
+        let bt1x: f64 = w.bonds[eu].t1x
+        let bt1y: f64 = w.bonds[eu].t1y
+        let bt1z: f64 = w.bonds[eu].t1z
+        let bt2x: f64 = w.bonds[eu].t2x
+        let bt2y: f64 = w.bonds[eu].t2y
+        let bt2z: f64 = w.bonds[eu].t2z
+
+        let fn_val: f64 = w.bonds[eu].kn * (dux * bnx + duy * bny + duz * bnz)
+        let ft1: f64 = w.bonds[eu].ks * (dux * bt1x + duy * bt1y + duz * bt1z)
+        let ft2: f64 = w.bonds[eu].ks * (dux * bt2x + duy * bt2y + duz * bt2z)
+
+        let mn_val: f64 = l0 * w.bonds[eu].krn_s * (dtx * bnx + dty * bny + dtz * bnz)
+        let m1_val: f64 = l0 * w.bonds[eu].kr1_s * (dtx * bt1x + dty * bt1y + dtz * bt1z)
+        let m2_val: f64 = l0 * w.bonds[eu].kr2_s * (dtx * bt2x + dty * bt2y + dtz * bt2z)
+
+        w.bonds[eu].force_n = fn_val
+        w.bonds[eu].force_t1 = ft1
+        w.bonds[eu].force_t2 = ft2
+        w.bonds[eu].moment_n = mn_val
+        w.bonds[eu].moment_t1 = m1_val
+        w.bonds[eu].moment_t2 = m2_val
+
+        let comp: f64 = if fn_val < 0.0 { -fn_val } else { 0.0 }
+        let tens: f64 = if fn_val > 0.0 { fn_val } else { 0.0 }
+        let shear: f64 = std.f64.sqrt(ft1 * ft1 + ft2 * ft2)
+
+        let bt: u32 = w.bonds[eu].btype
+        let ratio: f64 = 0.0
+        if bt == FEA_BOND_STUD {
+            let clamp_m1: f64 = comp * FEA_CLAMP_ARM_FRAC * (w.bonds[eu].oz.to_f64() * l0)
+            let clamp_m2: f64 = comp * FEA_CLAMP_ARM_FRAC * (w.bonds[eu].ox.to_f64() * l0)
+            let r_tens: f64 = tens / fea_max(1.0e-9, w.bonds[eu].cap_tens)
+            let r_comp: f64 = comp / fea_max(1.0e-9, w.bonds[eu].cap_comp)
+            let r_m1: f64 = fea_max(0.0, fea_abs(m1_val) - clamp_m1) / fea_max(1.0e-9, w.bonds[eu].cap_m1)
+            let r_m2: f64 = fea_max(0.0, fea_abs(m2_val) - clamp_m2) / fea_max(1.0e-9, w.bonds[eu].cap_m2)
+            let r_bend: f64 = std.f64.sqrt(r_m1 * r_m1 + r_m2 * r_m2)
+            let r_tors: f64 = fea_abs(mn_val) / fea_max(1.0e-9, w.bonds[eu].cap_mn)
+            let eff_shear_cap: f64 = w.bonds[eu].cap_shear + FEA_ABS_FRICTION_MU * comp
+            let r_shear: f64 = shear / fea_max(1.0e-9, eff_shear_cap)
+            let r_comb: f64 = std.f64.sqrt((r_tens + r_bend) * (r_tens + r_bend) + (r_shear + r_tors) * (r_shear + r_tors))
+            ratio = fea_max(r_comp, r_comb)
+        } else if bt == FEA_BOND_TECHNIC_PIN {
+            let r_tens: f64 = tens / fea_max(1.0e-9, w.bonds[eu].cap_tens)
+            let r_comp: f64 = comp / fea_max(1.0e-9, w.bonds[eu].cap_comp)
+            let r_m1: f64 = fea_abs(m1_val) / fea_max(1.0e-9, w.bonds[eu].cap_m1)
+            let r_m2: f64 = fea_abs(m2_val) / fea_max(1.0e-9, w.bonds[eu].cap_m2)
+            let r_bend: f64 = std.f64.sqrt(r_m1 * r_m1 + r_m2 * r_m2)
+            let r_shear: f64 = shear / fea_max(1.0e-9, w.bonds[eu].cap_shear)
+            ratio = fea_max(r_comp, std.f64.sqrt((r_tens + r_bend) * (r_tens + r_bend) + r_shear * r_shear))
+        } else {
+            ratio = comp / fea_max(1.0e-9, w.bonds[eu].cap_comp)
+        }
+
+        w.bonds[eu].stress_ratio = ratio
+        if bt == FEA_BOND_STUD || bt == FEA_BOND_TECHNIC_PIN || ratio >= 1.0 {
+            if ratio > max_stress {
+                max_stress = ratio
+                peak_bond = ei
+            }
+        }
+    }
+
+    (max_stress, peak_bond)
+}
+
+// ----------------------------------------------------------------------------
+// Compound Mass, Exact COM & Full 3x3 Inertia Tensor (Steiner Parallel Axis)
+// ----------------------------------------------------------------------------
+
+/// Compute exact total mass `M`, center of mass `COM`, and symmetric 3x3 compound inertia tensor
+/// (and its exact 3x3 inverse) for an arbitrary subset of bricks in `w`.
+pub fn fea_chunk_mass_inertia(w: FeaWorld, brick_ids: [i32]) -> FeaMassProps {
+    let k_len: i32 = brick_ids.len().to_i32()
+    let total_m: f64 = 0.0
+    let mx: f64 = 0.0
+    let my: f64 = 0.0
+    let mz: f64 = 0.0
+    let valid_cnt: u32 = 0u32
+    let n_all: i32 = w.bricks.len().to_i32()
+
+    for k in 0i32..k_len {
+        let id: i32 = brick_ids[k.to_u64()]
+        if id < 0 || id >= n_all {
+            continue
+        }
+        let iu: u64 = id.to_u64()
+        if !w.bricks[iu].active {
+            continue
+        }
+        let m: f64 = w.bricks[iu].mass
+        valid_cnt += 1u32
+        total_m += m
+        mx += m * w.bricks[iu].cx
+        my += m * w.bricks[iu].cy
+        mz += m * w.bricks[iu].cz
+    }
+
+    if valid_cnt == 0u32 || total_m <= 1.0e-18 {
+        return FeaMassProps {
+            brick_count: 0u32,
+            mass: 0.0,
+            com: fea_v3_zero(),
+            ixx: 0.0,
+            iyy: 0.0,
+            izz: 0.0,
+            ixy: 0.0,
+            ixz: 0.0,
+            iyz: 0.0,
+            inv_xx: 0.0,
+            inv_yy: 0.0,
+            inv_zz: 0.0,
+            inv_xy: 0.0,
+            inv_xz: 0.0,
+            inv_yz: 0.0,
+        }
+    }
+
+    let inv_m: f64 = 1.0 / total_m
+    let com: FeaVec3 = fea_v3(mx * inv_m, my * inv_m, mz * inv_m)
+
+    let ixx: f64 = 0.0
+    let iyy: f64 = 0.0
+    let izz: f64 = 0.0
+    let ixy: f64 = 0.0
+    let ixz: f64 = 0.0
+    let iyz: f64 = 0.0
+    let twelfth: f64 = 1.0 / 12.0
+
+    for k in 0i32..k_len {
+        let id: i32 = brick_ids[k.to_u64()]
+        if id < 0 || id >= n_all {
+            continue
+        }
+        let iu: u64 = id.to_u64()
+        if !w.bricks[iu].active {
+            continue
+        }
+        let m: f64 = w.bricks[iu].mass
+        let wx: f64 = w.bricks[iu].wx
+        let wy: f64 = w.bricks[iu].wy
+        let wz: f64 = w.bricks[iu].wz
+        let dx: f64 = w.bricks[iu].cx - com.x
+        let dy: f64 = w.bricks[iu].cy - com.y
+        let dz: f64 = w.bricks[iu].cz - com.z
+        ixx += twelfth * m * (wy * wy + wz * wz) + m * (dy * dy + dz * dz)
+        iyy += twelfth * m * (wx * wx + wz * wz) + m * (dx * dx + dz * dz)
+        izz += twelfth * m * (wx * wx + wy * wy) + m * (dx * dx + dy * dy)
+        ixy -= m * dx * dy
+        ixz -= m * dx * dz
+        iyz -= m * dy * dz
+    }
+
+    let (inv_xx, inv_yy, inv_zz, inv_xy, inv_xz, inv_yz) = fea_invert_sym3(ixx, iyy, izz, ixy, ixz, iyz)
+
+    FeaMassProps {
+        brick_count: valid_cnt,
+        mass: total_m,
+        com,
+        ixx,
+        iyy,
+        izz,
+        ixy,
+        ixz,
+        iyz,
+        inv_xx,
+        inv_yy,
+        inv_zz,
+        inv_xy,
+        inv_xz,
+        inv_yz,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Connected-Components Island Extraction & Fracture Tip Velocity Calculation
+// ----------------------------------------------------------------------------
+
+/// Extract all grounded stationary islands (`island_grounded = true`) and detached cohesive
+/// rigid compound chunks (`island_grounded = false`).
+/// Updates every brick's `is_static` and `island_id`, guarantees ZERO floating static bricks,
+/// and computes exact `M`, `COM`, 3x3 inertia tensor `I`, and initial tip/angular velocity!
+pub fn fea_extract_islands(mut w: FeaWorld) -> Vec<FeaIsland> {
+    let n: i32 = w.bricks.len().to_i32()
+    let nb: i32 = w.bonds.len().to_i32()
+    let islands: Vec<FeaIsland> = []
+    if n == 0 {
+        return islands
+    }
+
+    let supported: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    let _sup_cnt: u32 = fea_compute_support_mask(w, mut supported.items.slice_mut(0u64, n.to_u64()))
+
+    for i in 0i32..n {
+        let iu: u64 = i.to_u64()
+        w.bricks[iu].island_id = -1
+        w.bricks[iu].is_static = w.bricks[iu].active && supported[iu] == 1u8
+    }
+
+    let deg: Vec<i32> = Vec.filled(n.to_u64(), 0)
+    for ei in 0i32..nb {
+        let eu: u64 = ei.to_u64()
+        let au: u64 = w.bonds[eu].a.to_u64()
+        let bu: u64 = w.bonds[eu].b.to_u64()
+        if !w.bricks[au].active || !w.bricks[bu].active {
+            continue
+        }
+        if supported[au] != supported[bu] {
+            continue
+        }
+        let linked: bool = if supported[au] == 1u8 {
+            fea_bond_supports_ground(w.bonds[eu])
+        } else {
+            fea_bond_cohesive_in_chunk(w.bonds[eu])
+        }
+        if linked {
+            deg[au] += 1
+            deg[bu] += 1
+        }
+    }
+
+    let head: Vec<i32> = Vec.filled((n + 1).to_u64(), 0)
+    let acc: i32 = 0
+    for i in 0i32..n {
+        head[i.to_u64()] = acc
+        acc += deg[i.to_u64()]
+    }
+    head[n.to_u64()] = acc
+    let nbr: Vec<i32> = Vec.filled(acc.to_u64(), 0)
+    let cur: Vec<i32> = Vec.filled(n.to_u64(), 0)
+    for i in 0i32..n {
+        cur[i.to_u64()] = head[i.to_u64()]
+    }
+    for ei in 0i32..nb {
+        let eu: u64 = ei.to_u64()
+        let ba_id: i32 = w.bonds[eu].a
+        let bb_id: i32 = w.bonds[eu].b
+        let au: u64 = ba_id.to_u64()
+        let bu: u64 = bb_id.to_u64()
+        if !w.bricks[au].active || !w.bricks[bu].active || supported[au] != supported[bu] {
+            continue
+        }
+        let linked: bool = if supported[au] == 1u8 {
+            fea_bond_supports_ground(w.bonds[eu])
+        } else {
+            fea_bond_cohesive_in_chunk(w.bonds[eu])
+        }
+        if linked {
+            nbr[cur[au].to_u64()] = bb_id
+            cur[au] += 1
+            nbr[cur[bu].to_u64()] = ba_id
+            cur[bu] += 1
+        }
+    }
+
+    let visited: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    let next_island_id: i32 = 0
+
+    for seed in 0i32..n {
+        let su: u64 = seed.to_u64()
+        if !w.bricks[su].active || visited[su] == 1u8 {
+            continue
+        }
+        let is_gnd_island: bool = supported[su] == 1u8
+        let comp: Vec<i32> = []
+        visited[su] = 1u8
+        comp.push(seed)
+        let qh: u64 = 0u64
+        while qh < comp.len() {
+            let u_id: i32 = comp[qh]
+            qh += 1u64
+            w.bricks[u_id.to_u64()].island_id = next_island_id
+            let s0: i32 = head[u_id.to_u64()]
+            let s1: i32 = head[(u_id + 1).to_u64()]
+            for k in s0..s1 {
+                let v_id: i32 = nbr[k.to_u64()]
+                let vu: u64 = v_id.to_u64()
+                if visited[vu] == 0u8 {
+                    visited[vu] = 1u8
+                    comp.push(v_id)
+                }
+            }
+        }
+
+        let props: FeaMassProps = fea_chunk_mass_inertia(w, comp.view_of())
+        let vel: FeaVec3 = fea_v3_zero()
+        let ang_vel: FeaVec3 = fea_v3_zero()
+        let hinge_pos: FeaVec3 = props.com
+        let frac_torque: FeaVec3 = fea_v3_zero()
+
+        if !is_gnd_island && props.mass > 1.0e-18 {
+            let max_pass: u32 = 0u32
+            let h_sum: FeaVec3 = fea_v3_zero()
+            let h_cnt: u32 = 0u32
+
+            for ei in 0i32..nb {
+                let eu: u64 = ei.to_u64()
+                if w.bonds[eu].intact || w.bonds[eu].broken_pass == 0u32 {
+                    continue
+                }
+                let a_in: bool = w.bricks[w.bonds[eu].a.to_u64()].island_id == next_island_id
+                let b_in: bool = w.bricks[w.bonds[eu].b.to_u64()].island_id == next_island_id
+                if a_in == b_in {
+                    continue
+                }
+                if w.bonds[eu].broken_pass > max_pass {
+                    max_pass = w.bonds[eu].broken_pass
+                }
+            }
+            if max_pass > 0u32 {
+                let pass_lo: u32 = if max_pass > 1u32 { max_pass - 1u32 } else { 1u32 }
+                for ei in 0i32..nb {
+                    let eu: u64 = ei.to_u64()
+                    if w.bonds[eu].intact || w.bonds[eu].broken_pass < pass_lo {
+                        continue
+                    }
+                    let a_in: bool = w.bricks[w.bonds[eu].a.to_u64()].island_id == next_island_id
+                    let b_in: bool = w.bricks[w.bonds[eu].b.to_u64()].island_id == next_island_id
+                    if a_in == b_in {
+                        continue
+                    }
+                    h_sum = fea_v3_add(h_sum, fea_v3(w.bonds[eu].ex, w.bonds[eu].ey, w.bonds[eu].ez))
+                    h_cnt += 1u32
+                }
+            }
+            if h_cnt > 0u32 {
+                hinge_pos = fea_v3_scale(h_sum, 1.0 / h_cnt.to_f64())
+            }
+
+            let j_tot: FeaVec3 = fea_v3_zero()
+            let l_imp: FeaVec3 = fea_v3_zero()
+            for ci in 0i32..comp.len().to_i32() {
+                let bu: u64 = comp[ci.to_u64()].to_u64()
+                let jb: FeaVec3 = fea_v3(w.bricks[bu].imp_jx, w.bricks[bu].imp_jy, w.bricks[bu].imp_jz)
+                j_tot = fea_v3_add(j_tot, jb)
+                let rb: FeaVec3 = fea_v3(w.bricks[bu].cx - props.com.x, w.bricks[bu].cy - props.com.y, w.bricks[bu].cz - props.com.z)
+                l_imp = fea_v3_add(l_imp, fea_v3_cross(rb, jb))
+            }
+
+            let r_hinge: FeaVec3 = fea_v3_sub(props.com, hinge_pos)
+            let f_grav: FeaVec3 = fea_v3(0.0, -props.mass * w.gravity, 0.0)
+            let tau_grav: FeaVec3 = fea_v3_cross(r_hinge, f_grav)
+            let tau_ext: FeaVec3 = fea_v3_zero()
+            for ci in 0i32..comp.len().to_i32() {
+                let bu: u64 = comp[ci.to_u64()].to_u64()
+                let r_bh: FeaVec3 = fea_v3(w.bricks[bu].cx - hinge_pos.x, w.bricks[bu].cy - hinge_pos.y, w.bricks[bu].cz - hinge_pos.z)
+                let f_be: FeaVec3 = fea_v3(w.bricks[bu].ext_fx, w.bricks[bu].ext_fy, w.bricks[bu].ext_fz)
+                tau_ext = fea_v3_add(tau_ext, fea_v3_cross(r_bh, f_be))
+            }
+            frac_torque = fea_v3_add(tau_grav, tau_ext)
+
+            let dt_frac: f64 = 0.05
+            let l_tot: FeaVec3 = fea_v3_add(l_imp, fea_v3_scale(frac_torque, dt_frac))
+            ang_vel = fea_sym3_mul(
+                props.inv_xx, props.inv_yy, props.inv_zz,
+                props.inv_xy, props.inv_xz, props.inv_yz,
+                l_tot,
+            )
+            let v_imp: FeaVec3 = fea_v3_scale(j_tot, 1.0 / props.mass)
+            let v_hinge: FeaVec3 = fea_v3_cross(ang_vel, r_hinge)
+            vel = fea_v3_add(v_imp, fea_v3_scale(v_hinge, 0.25))
+        }
+
+        let isl: FeaIsland = FeaIsland {
+            island_id: next_island_id,
+            island_grounded: is_gnd_island,
+            bricks: move comp,
+            props: move props,
+            vel,
+            ang_vel,
+            hinge_pos,
+            fracture_torque: frac_torque,
+        }
+        islands.push(move isl)
+        next_island_id += 1
+    }
+
+    islands
+}
+
+// ----------------------------------------------------------------------------
+// Progressive Crack-Tip Fracture Solver & Physical Impact Impulse Driver
+// ----------------------------------------------------------------------------
+
+priv fn fea_solve_core(
+    mut w: FeaWorld,
+    impact_fx: [f64],
+    impact_fy: [f64],
+    impact_fz: [f64],
+    check_anchor_shear: bool,
+) -> FeaSolveReport {
+    let n: i32 = w.bricks.len().to_i32()
+    let nb: i32 = w.bonds.len().to_i32()
+    if n == 0 {
+        w.last_report = fea_empty_report()
+        return fea_empty_report()
+    }
+
+    let supported: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    let broken_this_call: u32 = 0u32
+    let sheared_anchors: u32 = 0u32
+    let passes_run: u32 = 0u32
+    let total_pcg_iters: u32 = 0u32
+    let final_residual: f64 = 0.0
+    let max_stress: f64 = 0.0
+    let peak_bond: i32 = -1
+
+    // Phase 0 (impact only): evaluate direct baseplate anchor shear-out on grounded bricks struck by impact!
+    if check_anchor_shear && w.breakable_ground_anchors {
+        for i in 0i32..n {
+            let iu: u64 = i.to_u64()
+            if !w.bricks[iu].active || !w.bricks[iu].is_grounded {
+                continue
+            }
+            let f_lat: f64 = std.f64.sqrt(impact_fx[iu] * impact_fx[iu] + impact_fz[iu] * impact_fz[iu])
+            let f_up: f64 = if impact_fy[iu] > 0.0 { impact_fy[iu] } else { 0.0 }
+            if f_lat < 1.0e-9 && f_up < 1.0e-9 {
+                continue
+            }
+            let base_studs: f64 = (w.bricks[iu].sx * w.bricks[iu].sz).to_f64()
+            let amult: f64 = fea_max(0.05, w.bricks[iu].anchor_strength_mult * w.clutch_mult)
+            let cap_s: f64 = base_studs * FEA_STUD_SHEAR_N * amult
+            let cap_t: f64 = base_studs * FEA_STUD_TENSILE_N * amult
+            let r_s: f64 = f_lat / fea_max(1.0e-9, cap_s)
+            let r_t: f64 = f_up / fea_max(1.0e-9, cap_t)
+            if std.f64.sqrt(r_s * r_s + r_t * r_t) > 1.0 {
+                w.bricks[iu].is_grounded = false
+                sheared_anchors += 1u32
+            }
+        }
+    }
+
+    let max_passes: i32 = fea_imax(1, w.max_fracture_passes.to_i32())
+    let active_ifx: Vec<f64> = Vec.filled(n.to_u64(), 0.0)
+    let active_ify: Vec<f64> = Vec.filled(n.to_u64(), 0.0)
+    let active_ifz: Vec<f64> = Vec.filled(n.to_u64(), 0.0)
+    for i in 0i32..n {
+        let iu: u64 = i.to_u64()
+        active_ifx[iu] = impact_fx[iu]
+        active_ify[iu] = impact_fy[iu]
+        active_ifz[iu] = impact_fz[iu]
+    }
+
+    for pass_i in 0i32..max_passes {
+        passes_run += 1u32
+        let sup_cnt: u32 = fea_compute_support_mask(w, mut supported.items.slice_mut(0u64, n.to_u64()))
+        if sup_cnt == 0u32 {
+            max_stress = 0.0
+            peak_bond = -1
+            break
+        }
+
+        if pass_i >= 1 {
+            for i in 0i32..n {
+                let iu: u64 = i.to_u64()
+                active_ifx[iu] = 0.0
+                active_ify[iu] = 0.0
+                active_ifz[iu] = 0.0
+            }
+        }
+
+        let (iters, rel_res) = fea_solve_linear_equilibrium(
+            mut w,
+            supported.view_of(),
+            active_ifx.view_of(),
+            active_ify.view_of(),
+            active_ifz.view_of(),
+        )
+        total_pcg_iters += iters
+        final_residual = rel_res
+
+        let (ms, pb) = fea_evaluate_bond_stresses(mut w, supported.view_of())
+        max_stress = ms
+        peak_bond = pb
+
+        if max_stress <= 1.0 {
+            break
+        }
+
+        w.pass_counter += 1u32
+        let cur_pass_tag: u32 = w.pass_counter
+        let band_thresh: f64 = fea_max(1.0, w.crack_band_frac * max_stress)
+        let broke_now: u32 = 0u32
+
+        for ei in 0i32..nb {
+            let eu: u64 = ei.to_u64()
+            if !w.bonds[eu].intact {
+                continue
+            }
+            if w.bonds[eu].btype == FEA_BOND_WALL_FRICTION && w.bonds[eu].stress_ratio < 1.0 {
+                continue
+            }
+            if w.bonds[eu].stress_ratio >= band_thresh {
+                w.bonds[eu].intact = false
+                w.bonds[eu].contact_closed = false
+                w.bonds[eu].broken_pass = cur_pass_tag
+                broke_now += 1u32
+                broken_this_call += 1u32
+            }
+        }
+        if broke_now == 0u32 {
+            break
+        }
+    }
+
+    let islands: Vec<FeaIsland> = fea_extract_islands(mut w)
+    let floating_static: u32 = fea_audit_floating_static(w)
+
+    let active_bricks: u32 = 0u32
+    let gnd_bricks: u32 = 0u32
+    let det_bricks: u32 = 0u32
+    let nan_inf: u32 = 0u32
+    for i in 0i32..n {
+        let iu: u64 = i.to_u64()
+        if w.bricks[iu].active {
+            active_bricks += 1u32
+            if w.bricks[iu].is_static {
+                gnd_bricks += 1u32
+            } else {
+                det_bricks += 1u32
+            }
+        }
+    }
+    for k in 0i32..w.q_cache.len().to_i32() {
+        if !std.f64.is_finite(w.q_cache[k.to_u64()]) {
+            nan_inf += 1u32
+        }
+    }
+
+    let intact_bonds: u32 = 0u32
+    let total_broken: u32 = 0u32
+    for ei in 0i32..nb {
+        let eu: u64 = ei.to_u64()
+        if w.bonds[eu].intact {
+            intact_bonds += 1u32
+        } else if w.bonds[eu].broken_pass > 0u32 {
+            total_broken += 1u32
+        }
+        if !std.f64.is_finite(w.bonds[eu].stress_ratio) {
+            nan_inf += 1u32
+        }
+    }
+
+    let gnd_islands: u32 = 0u32
+    let det_chunks: u32 = 0u32
+    let multi_det_bricks: u32 = 0u32
+    let largest_det: u32 = 0u32
+    for ii in 0i32..islands.len().to_i32() {
+        let iu: u64 = ii.to_u64()
+        let cnt: u32 = islands[iu].bricks.len().to_u32()
+        if islands[iu].island_grounded {
+            gnd_islands += 1u32
+        } else {
+            det_chunks += 1u32
+            if cnt >= 2u32 {
+                multi_det_bricks += cnt
+            }
+            if cnt > largest_det {
+                largest_det = cnt
+            }
+            if !fea_v3_finite(islands[iu].vel) || !fea_v3_finite(islands[iu].ang_vel) {
+                nan_inf += 1u32
+            }
+        }
+    }
+
+    let avg_chunk: f64 = if det_chunks > 0u32 {
+        det_bricks.to_f64() / det_chunks.to_f64()
+    } else {
+        0.0
+    }
+
+    let rep: FeaSolveReport = FeaSolveReport {
+        active_bricks,
+        total_bonds: nb.to_u32(),
+        intact_bonds,
+        broken_bonds_this_call: broken_this_call,
+        total_broken_bonds: total_broken,
+        sheared_anchors,
+        fracture_passes: passes_run,
+        total_pcg_iters,
+        final_residual,
+        max_stress_ratio: max_stress,
+        peak_stress_bond: peak_bond,
+        grounded_bricks: gnd_bricks,
+        detached_bricks: det_bricks,
+        grounded_islands: gnd_islands,
+        detached_chunks: det_chunks,
+        multi_brick_detached_bricks: multi_det_bricks,
+        avg_detached_chunk_size: avg_chunk,
+        largest_detached_chunk: largest_det,
+        floating_unanchored_static_bricks: floating_static,
+        nan_inf_count: nan_inf,
+    }
+    w.last_report = fea_clone_report(rep)
+    rep
+}
+
+/// Solve 3D structural statics under gravity + configured external loads, propagating progressive
+/// crack-tip fractures until the remaining anchored structure reaches static equilibrium (`max_stress <= 1.0`).
+pub fn fea_solve_statics(mut w: FeaWorld) -> FeaSolveReport {
+    let n: u64 = w.bricks.len()
+    let zero_x: Vec<f64> = Vec.filled(n, 0.0)
+    let zero_y: Vec<f64> = Vec.filled(n, 0.0)
+    let zero_z: Vec<f64> = Vec.filled(n, 0.0)
+    fea_solve_core(mut w, zero_x.view_of(), zero_y.view_of(), zero_z.view_of(), false)
+}
+
+/// Apply a localized 3D physical impact impulse `(jx, jy, jz)` (in N*s) at `(px, py, pz)` (in meters)
+/// with contact radius `radius` (meters) and pulse duration `contact_dt` (seconds, default `0.015`).
+pub fn fea_apply_impact_impulse(
+    mut w: FeaWorld,
+    px: f64,
+    py: f64,
+    pz: f64,
+    jx: f64,
+    jy: f64,
+    jz: f64,
+    radius: f64,
+    contact_dt: f64,
+) -> FeaSolveReport {
+    let n: i32 = w.bricks.len().to_i32()
+    let nu: u64 = n.to_u64()
+    let ifx: Vec<f64> = Vec.filled(nu, 0.0)
+    let ify: Vec<f64> = Vec.filled(nu, 0.0)
+    let ifz: Vec<f64> = Vec.filled(nu, 0.0)
+    if n == 0 {
+        return fea_empty_report()
+    }
+
+    let rad: f64 = fea_max(FEA_STUD_PITCH_M, radius)
+    let dt_c: f64 = if contact_dt > 1.0e-5 { contact_dt } else { 0.015 }
+    let inv_dt: f64 = 1.0 / dt_c
+
+    let weights: Vec<f64> = Vec.filled(nu, 0.0)
+    let w_sum: f64 = 0.0
+    for i in 0i32..n {
+        let iu: u64 = i.to_u64()
+        if !w.bricks[iu].active {
+            continue
+        }
+        let dx: f64 = w.bricks[iu].cx - px
+        let dy: f64 = w.bricks[iu].cy - py
+        let dz: f64 = w.bricks[iu].cz - pz
+        let dist: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist < rad {
+            let t: f64 = 1.0 - dist / rad
+            let wt: f64 = t * t * (3.0 - 2.0 * t)
+            weights[iu] = wt
+            w_sum += wt
+        }
+    }
+
+    if w_sum > 1.0e-12 {
+        let inv_w: f64 = 1.0 / w_sum
+        for i in 0i32..n {
+            let iu: u64 = i.to_u64()
+            let frac: f64 = weights[iu] * inv_w
+            if frac > 0.0 {
+                let d_jx: f64 = jx * frac
+                let d_jy: f64 = jy * frac
+                let d_jz: f64 = jz * frac
+                w.bricks[iu].imp_jx += d_jx
+                w.bricks[iu].imp_jy += d_jy
+                w.bricks[iu].imp_jz += d_jz
+                ifx[iu] = d_jx * inv_dt
+                ify[iu] = d_jy * inv_dt
+                ifz[iu] = d_jz * inv_dt
+            }
+        }
+    }
+
+    fea_solve_core(mut w, ifx.view_of(), ify.view_of(), ifz.view_of(), true)
+}
+
+// ----------------------------------------------------------------------------
+// Flat-Buffer FFI Implementations & Thin `@export("eb_fea_*")` Wrappers
+// (Zero `i64`/`u64` in any `@export` signature — WASM & GPU safe!)
+// ----------------------------------------------------------------------------
+
+priv fn fea_world_from_flat(
+    bricks_buf: [i32],
+    mass_buf: [f64],
+    brick_count: u32,
+) -> FeaWorld {
+    let w: FeaWorld = fea_world_new()
+    let n: i32 = brick_count.to_i32()
+    let max_i: u64 = bricks_buf.len() / FEA_BRICK_I32_STRIDE
+    let max_m: u64 = mass_buf.len()
+    for i in 0i32..n {
+        let iu: u64 = i.to_u64()
+        if iu >= max_i {
+            break
+        }
+        let o: u64 = iu * FEA_BRICK_I32_STRIDE
+        let gx: i32 = bricks_buf[o]
+        let gy: i32 = bricks_buf[o + 1u64]
+        let gz: i32 = bricks_buf[o + 2u64]
+        let sx: i32 = bricks_buf[o + 3u64]
+        let sy: i32 = bricks_buf[o + 4u64]
+        let sz: i32 = bricks_buf[o + 5u64]
+        let gnd: bool = bricks_buf[o + 6u64] != 0
+        let kind: u32 = bricks_buf[o + 7u64].to_u32()
+        let m: f64 = if iu < max_m { mass_buf[iu] } else { 0.0 }
+        let _id: i32 = fea_add_brick(mut w, gx, gy, gz, sx, sy, sz, m, gnd, kind)
+    }
+    w
+}
+
+priv fn fea_write_report_flat(rep: FeaSolveReport, mut out_report: [f64]) {
+    if out_report.len() < FEA_REPORT_F64_LEN {
+        return
+    }
+    out_report[0u64] = rep.max_stress_ratio
+    out_report[1u64] = rep.broken_bonds_this_call.to_f64()
+    out_report[2u64] = rep.total_bonds.to_f64()
+    out_report[3u64] = rep.intact_bonds.to_f64()
+    out_report[4u64] = rep.grounded_bricks.to_f64()
+    out_report[5u64] = rep.detached_bricks.to_f64()
+    out_report[6u64] = rep.grounded_islands.to_f64()
+    out_report[7u64] = rep.detached_chunks.to_f64()
+    out_report[8u64] = rep.avg_detached_chunk_size
+    out_report[9u64] = rep.largest_detached_chunk.to_f64()
+    out_report[10u64] = rep.floating_unanchored_static_bricks.to_f64()
+    out_report[11u64] = rep.total_pcg_iters.to_f64()
+    out_report[12u64] = rep.final_residual
+    out_report[13u64] = rep.sheared_anchors.to_f64()
+    out_report[14u64] = rep.multi_brick_detached_bricks.to_f64()
+    out_report[15u64] = rep.nan_inf_count.to_f64()
+}
+
+priv fn fea_write_chunks_flat(islands: [FeaIsland], mut out_chunks: [f64]) -> u32 {
+    let cap: u64 = out_chunks.len() / FEA_CHUNK_F64_STRIDE
+    let written: u64 = 0u64
+    let m: i32 = islands.len().to_i32()
+    for i in 0i32..m {
+        if written >= cap {
+            break
+        }
+        let iu: u64 = i.to_u64()
+        let o: u64 = written * FEA_CHUNK_F64_STRIDE
+        out_chunks[o] = islands[iu].island_id.to_f64()
+        out_chunks[o + 1u64] = if islands[iu].island_grounded { 1.0 } else { 0.0 }
+        out_chunks[o + 2u64] = islands[iu].props.brick_count.to_f64()
+        out_chunks[o + 3u64] = islands[iu].props.mass
+        out_chunks[o + 4u64] = islands[iu].props.com.x
+        out_chunks[o + 5u64] = islands[iu].props.com.y
+        out_chunks[o + 6u64] = islands[iu].props.com.z
+        out_chunks[o + 7u64] = islands[iu].props.ixx
+        out_chunks[o + 8u64] = islands[iu].props.iyy
+        out_chunks[o + 9u64] = islands[iu].props.izz
+        out_chunks[o + 10u64] = islands[iu].props.ixy
+        out_chunks[o + 11u64] = islands[iu].props.ixz
+        out_chunks[o + 12u64] = islands[iu].props.iyz
+        out_chunks[o + 13u64] = islands[iu].vel.x
+        out_chunks[o + 14u64] = islands[iu].vel.y
+        out_chunks[o + 15u64] = islands[iu].vel.z
+        out_chunks[o + 16u64] = islands[iu].ang_vel.x
+        out_chunks[o + 17u64] = islands[iu].ang_vel.y
+        out_chunks[o + 18u64] = islands[iu].ang_vel.z
+        out_chunks[o + 19u64] = islands[iu].fracture_torque.z
+        written += 1u64
+    }
+    written.to_u32()
+}
+
+pub fn fea_add_brick_flat_impl(
+    mut bricks_buf: [i32],
+    mut mass_buf: [f64],
+    count: u32,
+    gx: i32,
+    gy: i32,
+    gz: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    mass: f64,
+    is_grounded: u32,
+    kind: u32,
+) -> i32 {
+    let cu: u64 = count.to_u64()
+    let o: u64 = cu * FEA_BRICK_I32_STRIDE
+    if o + FEA_BRICK_I32_STRIDE > bricks_buf.len() || cu >= mass_buf.len() {
+        return -1
+    }
+    bricks_buf[o] = gx
+    bricks_buf[o + 1u64] = gy
+    bricks_buf[o + 2u64] = gz
+    bricks_buf[o + 3u64] = fea_imax(1, sx)
+    bricks_buf[o + 4u64] = fea_imax(1, sy)
+    bricks_buf[o + 5u64] = fea_imax(1, sz)
+    bricks_buf[o + 6u64] = if is_grounded != 0u32 { 1 } else { 0 }
+    bricks_buf[o + 7u64] = kind.to_i32()
+    mass_buf[cu] = if mass > 0.0 { mass } else { fea_default_brick_mass(sx, sy, sz) }
+    count.to_i32()
+}
+
+pub fn fea_auto_link_studs_flat_impl(
+    bricks_buf: [i32],
+    mass_buf: [f64],
+    brick_count: u32,
+    mut bonds_i32: [i32],
+    mut bonds_f64: [f64],
+) -> u32 {
+    let w: FeaWorld = fea_world_from_flat(bricks_buf, mass_buf, brick_count)
+    let _cnt: u32 = fea_auto_link_studs(mut w)
+    let max_i: u64 = bonds_i32.len() / FEA_BOND_I32_STRIDE
+    let max_f: u64 = bonds_f64.len() / FEA_BOND_F64_STRIDE
+    let cap: u64 = if max_i < max_f { max_i } else { max_f }
+    let nb: i32 = w.bonds.len().to_i32()
+    let written: u64 = 0u64
+    for ei in 0i32..nb {
+        if written >= cap {
+            break
+        }
+        let eu: u64 = ei.to_u64()
+        let oi: u64 = written * FEA_BOND_I32_STRIDE
+        let of: u64 = written * FEA_BOND_F64_STRIDE
+        bonds_i32[oi] = w.bonds[eu].a
+        bonds_i32[oi + 1u64] = w.bonds[eu].b
+        bonds_i32[oi + 2u64] = w.bonds[eu].btype.to_i32()
+        bonds_i32[oi + 3u64] = w.bonds[eu].n_studs
+        bonds_i32[oi + 4u64] = w.bonds[eu].ox
+        bonds_i32[oi + 5u64] = w.bonds[eu].oz
+        bonds_i32[oi + 6u64] = if w.bonds[eu].intact { 1 } else { 0 }
+        bonds_i32[oi + 7u64] = if w.bonds[eu].contact_closed { 1 } else { 0 }
+        bonds_f64[of] = w.bonds[eu].ex
+        bonds_f64[of + 1u64] = w.bonds[eu].ey
+        bonds_f64[of + 2u64] = w.bonds[eu].ez
+        bonds_f64[of + 3u64] = w.bonds[eu].nx
+        bonds_f64[of + 4u64] = w.bonds[eu].ny
+        bonds_f64[of + 5u64] = w.bonds[eu].nz
+        bonds_f64[of + 6u64] = w.bonds[eu].cap_tens
+        bonds_f64[of + 7u64] = w.bonds[eu].cap_shear
+        written += 1u64
+    }
+    written.to_u32()
+}
+
+pub fn fea_solve_statics_flat_impl(
+    bricks_buf: [i32],
+    mass_buf: [f64],
+    brick_count: u32,
+    ext_loads: [f64],
+    mut out_brick_state: [i32],
+    mut out_report: [f64],
+) -> u32 {
+    let w: FeaWorld = fea_world_from_flat(bricks_buf, mass_buf, brick_count)
+    let _linked: u32 = fea_auto_link_studs(mut w)
+    let n: i32 = w.bricks.len().to_i32()
+    if ext_loads.len() >= (n * 6).to_u64() {
+        for i in 0i32..n {
+            let o: u64 = (i * 6).to_u64()
+            fea_set_brick_load(
+                mut w, i,
+                ext_loads[o], ext_loads[o + 1u64], ext_loads[o + 2u64],
+                ext_loads[o + 3u64], ext_loads[o + 4u64], ext_loads[o + 5u64],
+            )
+        }
+    }
+    let rep: FeaSolveReport = fea_solve_statics(mut w)
+    let max_st: u64 = out_brick_state.len() / FEA_STATE_I32_STRIDE
+    for i in 0i32..n {
+        let iu: u64 = i.to_u64()
+        if iu >= max_st {
+            break
+        }
+        let o: u64 = iu * FEA_STATE_I32_STRIDE
+        out_brick_state[o] = w.bricks[iu].island_id
+        out_brick_state[o + 1u64] = if w.bricks[iu].is_static { 1 } else { 0 }
+        out_brick_state[o + 2u64] = if w.bricks[iu].is_grounded { 1 } else { 0 }
+        out_brick_state[o + 3u64] = if w.bricks[iu].active { 1 } else { 0 }
+    }
+    fea_write_report_flat(rep, mut out_report)
+    if rep.nan_inf_count == 0u32 && rep.floating_unanchored_static_bricks == 0u32 { 1u32 } else { 0u32 }
+}
+
+pub fn fea_apply_impact_impulse_flat_impl(
+    bricks_buf: [i32],
+    mass_buf: [f64],
+    brick_count: u32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    jx: f64,
+    jy: f64,
+    jz: f64,
+    radius: f64,
+    contact_dt: f64,
+    mut out_brick_state: [i32],
+    mut out_chunks: [f64],
+    mut out_report: [f64],
+) -> u32 {
+    let w: FeaWorld = fea_world_from_flat(bricks_buf, mass_buf, brick_count)
+    let _linked: u32 = fea_auto_link_studs(mut w)
+    let rep: FeaSolveReport = fea_apply_impact_impulse(mut w, px, py, pz, jx, jy, jz, radius, contact_dt)
+    let islands: Vec<FeaIsland> = fea_extract_islands(mut w)
+    let n: i32 = w.bricks.len().to_i32()
+    let max_st: u64 = out_brick_state.len() / FEA_STATE_I32_STRIDE
+    for i in 0i32..n {
+        let iu: u64 = i.to_u64()
+        if iu >= max_st {
+            break
+        }
+        let o: u64 = iu * FEA_STATE_I32_STRIDE
+        out_brick_state[o] = w.bricks[iu].island_id
+        out_brick_state[o + 1u64] = if w.bricks[iu].is_static { 1 } else { 0 }
+        out_brick_state[o + 2u64] = if w.bricks[iu].is_grounded { 1 } else { 0 }
+        out_brick_state[o + 3u64] = if w.bricks[iu].active { 1 } else { 0 }
+    }
+    let written: u32 = fea_write_chunks_flat(islands.view_of(), mut out_chunks)
+    fea_write_report_flat(rep, mut out_report)
+    written
+}
+
+pub fn fea_extract_islands_flat_impl(
+    bricks_buf: [i32],
+    mass_buf: [f64],
+    brick_count: u32,
+    bonds_i32: [i32],
+    bond_count: u32,
+    mut out_brick_island: [i32],
+    mut out_chunks: [f64],
+) -> u32 {
+    let w: FeaWorld = fea_world_from_flat(bricks_buf, mass_buf, brick_count)
+    let max_b: u64 = bonds_i32.len() / FEA_BOND_I32_STRIDE
+    let m: i32 = bond_count.to_i32()
+    for ei in 0i32..m {
+        let eu: u64 = ei.to_u64()
+        if eu >= max_b {
+            break
+        }
+        let o: u64 = eu * FEA_BOND_I32_STRIDE
+        let a: i32 = bonds_i32[o]
+        let b: i32 = bonds_i32[o + 1u64]
+        let bt: u32 = bonds_i32[o + 2u64].to_u32()
+        let ox: i32 = bonds_i32[o + 4u64]
+        let oz: i32 = bonds_i32[o + 5u64]
+        let intact: bool = bonds_i32[o + 6u64] != 0
+        let closed: bool = bonds_i32[o + 7u64] != 0
+        if a < 0 || b < 0 || a.to_u64() >= w.bricks.len() || b.to_u64() >= w.bricks.len() {
+            continue
+        }
+        let au: u64 = a.to_u64()
+        let bu: u64 = b.to_u64()
+        let ex: f64 = 0.5 * (w.bricks[au].cx + w.bricks[bu].cx)
+        let ey: f64 = 0.5 * (w.bricks[au].cy + w.bricks[bu].cy)
+        let ez: f64 = 0.5 * (w.bricks[au].cz + w.bricks[bu].cz)
+        let bnd: FeaBond = if bt == FEA_BOND_STUD {
+            fea_make_stud_bond(a, b, ox, oz, ex, ey, ez, w.clutch_mult)
+        } else {
+            fea_make_contact_bond(a, b, bt, ox * oz, ox, oz, ex, ey, ez, fea_v3(1.0, 0.0, 0.0), w.clutch_mult)
+        }
+        bnd.intact = intact
+        bnd.contact_closed = closed
+        w.bonds.push(move bnd)
+    }
+    let islands: Vec<FeaIsland> = fea_extract_islands(mut w)
+    let n: i32 = w.bricks.len().to_i32()
+    for i in 0i32..n {
+        let iu: u64 = i.to_u64()
+        if iu >= out_brick_island.len() {
+            break
+        }
+        out_brick_island[iu] = w.bricks[iu].island_id
+    }
+    fea_write_chunks_flat(islands.view_of(), mut out_chunks)
+}
+
+pub fn fea_chunk_mass_inertia_flat_impl(
+    bricks_buf: [i32],
+    mass_buf: [f64],
+    brick_count: u32,
+    chunk_ids: [i32],
+    chunk_len: u32,
+    mut out_props: [f64],
+) -> u32 {
+    if out_props.len() < 16u64 {
+        return 0u32
+    }
+    let w: FeaWorld = fea_world_from_flat(bricks_buf, mass_buf, brick_count)
+    let lim: u64 = if chunk_len.to_u64() < chunk_ids.len() { chunk_len.to_u64() } else { chunk_ids.len() }
+    let props: FeaMassProps = fea_chunk_mass_inertia(w, chunk_ids[0u64..lim])
+    out_props[0u64] = props.mass
+    out_props[1u64] = props.com.x
+    out_props[2u64] = props.com.y
+    out_props[3u64] = props.com.z
+    out_props[4u64] = props.ixx
+    out_props[5u64] = props.iyy
+    out_props[6u64] = props.izz
+    out_props[7u64] = props.ixy
+    out_props[8u64] = props.ixz
+    out_props[9u64] = props.iyz
+    out_props[10u64] = props.inv_xx
+    out_props[11u64] = props.inv_yy
+    out_props[12u64] = props.inv_zz
+    out_props[13u64] = props.inv_xy
+    out_props[14u64] = props.inv_xz
+    out_props[15u64] = props.inv_yz
+    props.brick_count
+}
+
+/// Structural FEA subsystem version (`100`).
+@export("eb_fea_version")
+pub fn eb_fea_version() -> u32 {
+    100u32
+}
+
+/// Flat-buffer FFI brick append helper.
+@export("eb_fea_add_brick")
+pub fn eb_fea_add_brick(
+    mut bricks_buf: [i32],
+    mut mass_buf: [f64],
+    count: u32,
+    gx: i32,
+    gy: i32,
+    gz: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    mass: f64,
+    is_grounded: u32,
+    kind: u32,
+) -> i32 {
+    fea_add_brick_flat_impl(mut bricks_buf, mut mass_buf, count, gx, gy, gz, sx, sy, sz, mass, is_grounded, kind)
+}
+
+/// Flat-buffer FFI spatial-hash stud & contact auto-linker.
+@export("eb_fea_auto_link_studs")
+pub fn eb_fea_auto_link_studs(
+    bricks_buf: [i32],
+    mass_buf: [f64],
+    brick_count: u32,
+    mut bonds_i32: [i32],
+    mut bonds_f64: [f64],
+) -> u32 {
+    fea_auto_link_studs_flat_impl(bricks_buf, mass_buf, brick_count, mut bonds_i32, mut bonds_f64)
+}
+
+/// Flat-buffer FFI 3D structural statics + progressive fracture solver.
+@export("eb_fea_solve_statics")
+pub fn eb_fea_solve_statics(
+    bricks_buf: [i32],
+    mass_buf: [f64],
+    brick_count: u32,
+    ext_loads: [f64],
+    mut out_brick_state: [i32],
+    mut out_report: [f64],
+) -> u32 {
+    fea_solve_statics_flat_impl(bricks_buf, mass_buf, brick_count, ext_loads, mut out_brick_state, mut out_report)
+}
+
+/// Flat-buffer FFI physical impact impulse + demolition + cohesive chunk extractor.
+@export("eb_fea_apply_impact_impulse")
+pub fn eb_fea_apply_impact_impulse(
+    bricks_buf: [i32],
+    mass_buf: [f64],
+    brick_count: u32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    jx: f64,
+    jy: f64,
+    jz: f64,
+    radius: f64,
+    contact_dt: f64,
+    mut out_brick_state: [i32],
+    mut out_chunks: [f64],
+    mut out_report: [f64],
+) -> u32 {
+    fea_apply_impact_impulse_flat_impl(
+        bricks_buf, mass_buf, brick_count,
+        px, py, pz, jx, jy, jz, radius, contact_dt,
+        mut out_brick_state, mut out_chunks, mut out_report,
+    )
+}
+
+/// Flat-buffer FFI support-graph BFS & connected-components island extractor.
+@export("eb_fea_extract_islands")
+pub fn eb_fea_extract_islands(
+    bricks_buf: [i32],
+    mass_buf: [f64],
+    brick_count: u32,
+    bonds_i32: [i32],
+    bond_count: u32,
+    mut out_brick_island: [i32],
+    mut out_chunks: [f64],
+) -> u32 {
+    fea_extract_islands_flat_impl(
+        bricks_buf, mass_buf, brick_count, bonds_i32, bond_count, mut out_brick_island, mut out_chunks,
+    )
+}
+
+/// Flat-buffer FFI exact compound mass, COM, and 3x3 inertia tensor computation.
+@export("eb_fea_chunk_mass_inertia")
+pub fn eb_fea_chunk_mass_inertia(
+    bricks_buf: [i32],
+    mass_buf: [f64],
+    brick_count: u32,
+    chunk_ids: [i32],
+    chunk_len: u32,
+    mut out_props: [f64],
+) -> u32 {
+    fea_chunk_mass_inertia_flat_impl(bricks_buf, mass_buf, brick_count, chunk_ids, chunk_len, mut out_props)
+}
+
+// ----------------------------------------------------------------------------
+// Canonical Engineering Test Builders (Tests A, B, C, D, E)
+// ----------------------------------------------------------------------------
+
+/// Build a 500+ brick 12-story (24-course) 4-pier windowed running-bond LEGO skyscraper
+/// (`20 x 12` stud footprint, ~530+ fully stud-interlocked running-bond bricks).
+///   - Left wing (`x=0..6`): reinforced grounded core piers + staggered masonry base.
+///   - Right wing (`x=16..20`): 2 right corner piers on standard baseplate stud clutch.
+///   - Upper stories: architectural windowed running-bond facade where continuous spandrel lintels
+///     (`[4..10)` and `[10..16)`) bridge across window openings (`[6..8)` and `[12..14)`) with full
+///     2x2 stud interlock on both sides (`0` floating bricks!).
+/// Under 1G it stands 100% stationary (`max_stress < 0.45`, `0` breaks, `det == 0`).
+/// Knocking out ONLY the right-side ground piers (`x = 16..20`) induces diagonal tension & shear
+/// across the running-bond spandrel lintels -> left base stays anchored & standing while the
+/// unsupported right/upper tower shears cleanly along a jagged stair-step fault line into large
+/// cohesive rigid chunks tilting clockwise (`ang_vel_z < 0`).
+pub fn fea_build_skyscraper_12() -> FeaWorld {
+    let w: FeaWorld = fea_world_new()
+    let dm: f64 = 6.5
+
+    // Ground lobby (courses 0..3, 4 courses tall):
+    //   - Left structural core piers (`x=0..6, z=0..12` perimeter U-core) grounded at course 0.
+    //   - Right corner piers (`SE: x=16..20, z=0..4`, `NE: x=16..20, z=8..12`) grounded at course 0.
+    for c in 0i32..4i32 {
+        let gnd: bool = c == 0
+        if c % 2 == 0 {
+            let b0: i32 = fea_add_masonry_brick(mut w, 0, c, 0, 3, 2, dm, gnd)
+            let b1: i32 = fea_add_masonry_brick(mut w, 3, c, 0, 3, 2, dm, gnd)
+            let b2: i32 = fea_add_masonry_brick(mut w, 0, c, 10, 3, 2, dm, gnd)
+            let b3: i32 = fea_add_masonry_brick(mut w, 3, c, 10, 3, 2, dm, gnd)
+            let b4: i32 = fea_add_masonry_brick(mut w, 0, c, 2, 2, 4, dm, gnd)
+            let b5: i32 = fea_add_masonry_brick(mut w, 0, c, 6, 2, 4, dm, gnd)
+            let b6: i32 = fea_add_masonry_brick(mut w, 2, c, 2, 2, 2, dm, gnd)
+            let b7: i32 = fea_add_masonry_brick(mut w, 2, c, 8, 2, 2, dm, gnd)
+            if gnd {
+                w.bricks[b0.to_u64()].anchor_strength_mult = 20.0
+                w.bricks[b1.to_u64()].anchor_strength_mult = 20.0
+                w.bricks[b2.to_u64()].anchor_strength_mult = 20.0
+                w.bricks[b3.to_u64()].anchor_strength_mult = 20.0
+                w.bricks[b4.to_u64()].anchor_strength_mult = 20.0
+                w.bricks[b5.to_u64()].anchor_strength_mult = 20.0
+                w.bricks[b6.to_u64()].anchor_strength_mult = 20.0
+                w.bricks[b7.to_u64()].anchor_strength_mult = 20.0
+            }
+            let _se1: i32 = fea_add_masonry_brick(mut w, 16, c, 0, 4, 2, dm, gnd)
+            let _se2: i32 = fea_add_masonry_brick(mut w, 16, c, 2, 4, 2, dm, gnd)
+            let _ne1: i32 = fea_add_masonry_brick(mut w, 16, c, 8, 4, 2, dm, gnd)
+            let _ne2: i32 = fea_add_masonry_brick(mut w, 16, c, 10, 4, 2, dm, gnd)
+        } else {
+            let _l0: i32 = fea_add_masonry_brick(mut w, 0, c, 0, 2, 4, dm, false)
+            let _l1: i32 = fea_add_masonry_brick(mut w, 0, c, 4, 2, 4, dm, false)
+            let _l2: i32 = fea_add_masonry_brick(mut w, 0, c, 8, 2, 4, dm, false)
+            let _l3: i32 = fea_add_masonry_brick(mut w, 2, c, 0, 4, 2, dm, false)
+            let _l4: i32 = fea_add_masonry_brick(mut w, 2, c, 10, 4, 2, dm, false)
+            let _l5: i32 = fea_add_masonry_brick(mut w, 2, c, 2, 2, 2, dm, false)
+            let _l6: i32 = fea_add_masonry_brick(mut w, 2, c, 8, 2, 2, dm, false)
+
+            let _r0: i32 = fea_add_masonry_brick(mut w, 16, c, 0, 2, 4, dm, false)
+            let _r1: i32 = fea_add_masonry_brick(mut w, 18, c, 0, 2, 4, dm, false)
+            let _r2: i32 = fea_add_masonry_brick(mut w, 16, c, 8, 2, 4, dm, false)
+            let _r3: i32 = fea_add_masonry_brick(mut w, 18, c, 8, 2, 4, dm, false)
+        }
+    }
+
+    // Upper 11 stories (courses 4..27 = 24 courses + 2 roof courses -> 520+ fully interlocked bricks!):
+    //   - Even courses: continuous staggered spandrel lintels bridging BOTH front/back windows
+    //     (`[4..10)`, `[10..16)`) AND side walls (`z=2..6, 6..10` bridging the `z=4..8` right archway!).
+    //   - Odd courses : staggered running-bond facade piers & `2x3` side wall courses (`0..3, 3..6, 6..9, 9..12`).
+    for c in 4i32..28i32 {
+        if c % 2 == 0 {
+            let seg_x: [i32; 4] = [0, 4, 10, 16]
+            let seg_w: [i32; 4] = [4, 6, 6, 4]
+            for si in 0i32..4i32 {
+                let sx0: i32 = seg_x[si.to_u64()]
+                let sw0: i32 = seg_w[si.to_u64()]
+                let _f: i32 = fea_add_masonry_brick(mut w, sx0, c, 0, sw0, 2, dm, false)
+                let _b: i32 = fea_add_masonry_brick(mut w, sx0, c, 10, sw0, 2, dm, false)
+            }
+            let _l1: i32 = fea_add_masonry_brick(mut w, 0, c, 2, 2, 4, dm, false)
+            let _l2: i32 = fea_add_masonry_brick(mut w, 0, c, 6, 2, 4, dm, false)
+            let _r1: i32 = fea_add_masonry_brick(mut w, 18, c, 2, 2, 4, dm, false)
+            let _r2: i32 = fea_add_masonry_brick(mut w, 18, c, 6, 2, 4, dm, false)
+            let _p1: i32 = fea_add_masonry_brick(mut w, 2, c, 2, 2, 2, dm, false)
+            let _p2: i32 = fea_add_masonry_brick(mut w, 2, c, 8, 2, 2, dm, false)
+            let _p3: i32 = fea_add_masonry_brick(mut w, 16, c, 2, 2, 2, dm, false)
+            let _p4: i32 = fea_add_masonry_brick(mut w, 16, c, 8, 2, 2, dm, false)
+            let _m1: i32 = fea_add_masonry_brick(mut w, 4, c, 2, 2, 2, dm, false)
+            let _m2: i32 = fea_add_masonry_brick(mut w, 4, c, 8, 2, 2, dm, false)
+            let _m3: i32 = fea_add_masonry_brick(mut w, 14, c, 2, 2, 2, dm, false)
+            let _m4: i32 = fea_add_masonry_brick(mut w, 14, c, 8, 2, 2, dm, false)
+        } else {
+            for bz in 0i32..4i32 {
+                let _l: i32 = fea_add_masonry_brick(mut w, 0, c, bz * 3, 2, 3, dm, false)
+                let _r: i32 = fea_add_masonry_brick(mut w, 18, c, bz * 3, 2, 3, dm, false)
+            }
+            let _f0: i32 = fea_add_masonry_brick(mut w, 2, c, 0, 4, 2, dm, false)
+            let _f1: i32 = fea_add_masonry_brick(mut w, 8, c, 0, 4, 2, dm, false)
+            let _f2: i32 = fea_add_masonry_brick(mut w, 14, c, 0, 4, 2, dm, false)
+            let _b0: i32 = fea_add_masonry_brick(mut w, 2, c, 10, 4, 2, dm, false)
+            let _b1: i32 = fea_add_masonry_brick(mut w, 8, c, 10, 4, 2, dm, false)
+            let _b2: i32 = fea_add_masonry_brick(mut w, 14, c, 10, 4, 2, dm, false)
+            let _q1: i32 = fea_add_masonry_brick(mut w, 2, c, 2, 4, 2, dm, false)
+            let _q2: i32 = fea_add_masonry_brick(mut w, 2, c, 8, 4, 2, dm, false)
+            let _q3: i32 = fea_add_masonry_brick(mut w, 14, c, 2, 4, 2, dm, false)
+            let _q4: i32 = fea_add_masonry_brick(mut w, 14, c, 8, 4, 2, dm, false)
+        }
+    }
+
+    // Course 28: Full roof cap ring beam + staggered side lintels
+    let rseg_x: [i32; 4] = [0, 4, 10, 16]
+    let rseg_w: [i32; 4] = [4, 6, 6, 4]
+    for si in 0i32..4i32 {
+        let sx0: i32 = rseg_x[si.to_u64()]
+        let sw0: i32 = rseg_w[si.to_u64()]
+        let _rf: i32 = fea_add_masonry_brick(mut w, sx0, 28, 0, sw0, 2, dm, false)
+        let _rb: i32 = fea_add_masonry_brick(mut w, sx0, 28, 10, sw0, 2, dm, false)
+    }
+    let _rl1: i32 = fea_add_masonry_brick(mut w, 0, 28, 2, 2, 4, dm, false)
+    let _rl2: i32 = fea_add_masonry_brick(mut w, 0, 28, 6, 2, 4, dm, false)
+    let _rr1: i32 = fea_add_masonry_brick(mut w, 18, 28, 2, 2, 4, dm, false)
+    let _rr2: i32 = fea_add_masonry_brick(mut w, 18, 28, 6, 2, 4, dm, false)
+    // Course 29: Interlocked roof deck ribs overlapping front (z=0..2) and back (z=10..12) walls!
+    let _d1: i32 = fea_add_masonry_brick(mut w, 2, 29, 0, 2, 12, dm, false)
+    let _d2: i32 = fea_add_masonry_brick(mut w, 9, 29, 0, 2, 12, dm, false)
+    let _d3: i32 = fea_add_masonry_brick(mut w, 16, 29, 0, 2, 12, dm, false)
+
+    let _cnt: u32 = fea_auto_link_studs(mut w)
+    w
+}
+
+/// Build a horizontal 2-course running-bond LEGO cantilever beam of overhanging length `span_studs`
+/// projecting in `+X` from a grounded `2x2` vertical pier at `x = -2..0`.
+pub fn fea_build_cantilever_beam(span_studs: i32) -> FeaWorld {
+    let w: FeaWorld = fea_world_new()
+    let _p0: i32 = fea_add_lego_brick(mut w, -2, 0, 0, 2, 2, true)
+    let _p1: i32 = fea_add_lego_brick(mut w, -2, 1, 0, 2, 2, true)
+
+    let x_bot: i32 = -2
+    while x_bot < span_studs {
+        let rem: i32 = span_studs - x_bot
+        let len: i32 = if rem >= 4 { 4 } else { rem }
+        let _b: i32 = fea_add_lego_brick(mut w, x_bot, 2, 0, len, 2, false)
+        x_bot += len
+    }
+
+    let x_top: i32 = 0
+    while x_top < span_studs {
+        let rem: i32 = span_studs - x_top
+        let len: i32 = if rem >= 4 { 4 } else { rem }
+        let _b: i32 = fea_add_lego_brick(mut w, x_top, 3, 0, len, 2, false)
+        x_top += len
+    }
+
+    let _cnt: u32 = fea_auto_link_studs(mut w)
+    w
+}
+
+/// Build a symmetric Roman / Vitruvian LEGO Arch with grounded left & right abutments,
+/// stepped corbelled arch ribs, tapered wedge keystone (`FEA_BRICK_KEYSTONE`) at the crown,
+/// and physical symmetric heavy crown spandrel blocks.
+/// Returns `(world, keystone_id, left_spandrel_id, right_spandrel_id)`.
+pub fn fea_build_roman_arch() -> (FeaWorld, i32, i32, i32) {
+    let w: FeaWorld = fea_world_new()
+
+    // Course 0..1: Grounded left abutment (x = 0..4) and right abutment (x = 12..16).
+    let _l0: i32 = fea_add_lego_brick(mut w, 0, 0, 0, 4, 2, true)
+    let _r0: i32 = fea_add_lego_brick(mut w, 12, 0, 0, 4, 2, true)
+    let _l1: i32 = fea_add_lego_brick(mut w, 0, 1, 0, 4, 2, false)
+    let _r1: i32 = fea_add_lego_brick(mut w, 12, 1, 0, 4, 2, false)
+
+    // Courses 2..5: Symmetric stepped arch voussoir ribs converging inward toward x = 7..9.
+    let _l2: i32 = fea_add_lego_brick(mut w, 1, 2, 0, 4, 2, false)
+    let _r2: i32 = fea_add_lego_brick(mut w, 11, 2, 0, 4, 2, false)
+
+    let _l3: i32 = fea_add_lego_brick(mut w, 2, 3, 0, 4, 2, false)
+    let _r3: i32 = fea_add_lego_brick(mut w, 10, 3, 0, 4, 2, false)
+
+    let _l4: i32 = fea_add_lego_brick(mut w, 3, 4, 0, 4, 2, false)
+    let _r4: i32 = fea_add_lego_brick(mut w, 9, 4, 0, 4, 2, false)
+
+    let _l5: i32 = fea_add_lego_brick(mut w, 4, 5, 0, 3, 2, false)
+    let _r5: i32 = fea_add_lego_brick(mut w, 9, 5, 0, 3, 2, false)
+
+    // Physical symmetric heavy crown spandrel blocks (0.36 kg each -> 3.53 N real gravity dead load!).
+    let sp_l: i32 = fea_add_brick(mut w, 4, 18, 0, 3, 3, 2, 0.36, false, FEA_BRICK_STANDARD)
+    let sp_r: i32 = fea_add_brick(mut w, 9, 18, 0, 3, 3, 2, 0.36, false, FEA_BRICK_STANDARD)
+
+    // Tapered Roman Keystone locking the crown gap x = 7..9 at course 5!
+    let keystone: i32 = fea_add_brick(mut w, 7, 15, 0, 2, 3, 2, 0.05, false, FEA_BRICK_KEYSTONE)
+
+    let _cnt: u32 = fea_auto_link_studs(mut w)
+    (w, keystone, sp_l, sp_r)
+}
+
+/// Build a massive 2,000+ brick / 6,000+ bond Vitruvian multi-bay running-bond citadel
+/// (`64 x 32` stud footprint, 4 transverse wings, 26 courses -> ~2,150+ bricks, ~6,600+ bonds)
+/// for Test E native release solver performance benchmarking.
+pub fn fea_build_citadel_2k() -> FeaWorld {
+    let w: FeaWorld = fea_world_new()
+    for c in 0i32..26i32 {
+        let gnd: bool = c == 0
+        if c % 2 == 0 {
+            // Front (z=0..2), Mid (z=16..18), Back (z=30..32): 16 bricks of 4x2 each = 48 bricks
+            for bx in 0i32..16i32 {
+                let _f: i32 = fea_add_lego_brick(mut w, bx * 4, c, 0, 4, 2, gnd)
+                let _m: i32 = fea_add_lego_brick(mut w, bx * 4, c, 16, 4, 2, gnd)
+                let _b: i32 = fea_add_lego_brick(mut w, bx * 4, c, 30, 4, 2, gnd)
+            }
+            // 5 transverse walls at x=0, 16, 32, 48, 62 spanning z=2..16 and z=18..30 (30 bricks)
+            let xs: [i32; 5] = [0, 16, 32, 48, 62]
+            for xi in 0i32..5i32 {
+                let x0: i32 = xs[xi.to_u64()]
+                let _w1: i32 = fea_add_lego_brick(mut w, x0, c, 2, 2, 4, gnd)
+                let _w2: i32 = fea_add_lego_brick(mut w, x0, c, 6, 2, 4, gnd)
+                let _w3: i32 = fea_add_lego_brick(mut w, x0, c, 10, 2, 6, gnd)
+                let _w4: i32 = fea_add_lego_brick(mut w, x0, c, 18, 2, 4, gnd)
+                let _w5: i32 = fea_add_lego_brick(mut w, x0, c, 22, 2, 4, gnd)
+                let _w6: i32 = fea_add_lego_brick(mut w, x0, c, 26, 2, 4, gnd)
+            }
+        } else {
+            // Staggered odd course: 5 transverse walls wrap z=0..32 (40 bricks)
+            let xs: [i32; 5] = [0, 16, 32, 48, 62]
+            for xi in 0i32..5i32 {
+                let x0: i32 = xs[xi.to_u64()]
+                for bz in 0i32..8i32 {
+                    let _t: i32 = fea_add_lego_brick(mut w, x0, c, bz * 4, 2, 4, false)
+                }
+            }
+            // Longitudinal walls fill all 4 bays staggered by 2 studs (45 bricks)
+            let bays: [i32; 4] = [2, 18, 34, 50]
+            let bay_lens: [i32; 4] = [14, 14, 14, 12]
+            for bi in 0i32..4i32 {
+                let start_x: i32 = bays[bi.to_u64()]
+                let end_x: i32 = start_x + bay_lens[bi.to_u64()]
+                let x: i32 = start_x
+                while x < end_x {
+                    let rem: i32 = end_x - x
+                    let len: i32 = if rem >= 4 { 4 } else { rem }
+                    let _f: i32 = fea_add_lego_brick(mut w, x, c, 0, len, 2, false)
+                    let _m: i32 = fea_add_lego_brick(mut w, x, c, 16, len, 2, false)
+                    let _b: i32 = fea_add_lego_brick(mut w, x, c, 30, len, 2, false)
+                    x += len
+                }
+            }
+        }
+    }
+
+    let _cnt: u32 = fea_auto_link_studs(mut w)
+    w
+}
+
+// ----------------------------------------------------------------------------
+// Built-In Blood VM Verification Tests (Fast Core Invariants + FFI Check)
+// ----------------------------------------------------------------------------
+
+test "fea cantilever: short 6-stud holds stationary, long 18-stud snaps ONLY at root x=0 as 1 intact chunk" {
+    let w6: FeaWorld = fea_build_cantilever_beam(6)
+    let r6: FeaSolveReport = fea_solve_statics(mut w6)
+    assert r6.nan_inf_count == 0u32
+    assert r6.broken_bonds_this_call == 0u32
+    assert r6.max_stress_ratio < 0.45
+    assert r6.detached_bricks == 0u32
+    assert r6.floating_unanchored_static_bricks == 0u32
+
+    let w18: FeaWorld = fea_build_cantilever_beam(18)
+    let r18: FeaSolveReport = fea_solve_statics(mut w18)
+    assert r18.nan_inf_count == 0u32
+    assert r18.broken_bonds_this_call == 1u32
+    assert r18.grounded_bricks == 2u32
+    assert r18.detached_chunks == 1u32
+    assert r18.detached_bricks == r18.largest_detached_chunk
+    assert r18.floating_unanchored_static_bricks == 0u32
+
+    let islands: Vec<FeaIsland> = fea_extract_islands(mut w18)
+    let found_beam: bool = false
+    for ii in 0i32..islands.len().to_i32() {
+        let iu: u64 = ii.to_u64()
+        if !islands[iu].island_grounded {
+            found_beam = true
+            assert islands[iu].ang_vel.z < -0.1
+            assert islands[iu].props.mass > 0.015
+            assert islands[iu].props.izz > 0.0
+        }
+    }
+    assert found_beam
+}
+
+test "fea roman arch: stands under heavy keystone load, symmetric crown collapse on keystone removal" {
+    let (w, keystone, _sp_l, _sp_r) = fea_build_roman_arch()
+    fea_set_brick_load(mut w, keystone, 0.0, -20.0, 0.0, 0.0, 0.0, 0.0)
+
+    let r_loaded: FeaSolveReport = fea_solve_statics(mut w)
+    assert r_loaded.nan_inf_count == 0u32
+    assert r_loaded.broken_bonds_this_call == 0u32
+    assert r_loaded.max_stress_ratio < 0.70
+    assert r_loaded.detached_bricks == 0u32
+    assert r_loaded.floating_unanchored_static_bricks == 0u32
+
+    assert fea_remove_brick(mut w, keystone)
+    let r_removed: FeaSolveReport = fea_solve_statics(mut w)
+    assert r_removed.nan_inf_count == 0u32
+    assert r_removed.broken_bonds_this_call >= 2u32
+    assert r_removed.detached_chunks == 2u32
+    assert r_removed.floating_unanchored_static_bricks == 0u32
+
+    let islands: Vec<FeaIsland> = fea_extract_islands(mut w)
+    let det_w0: f64 = 0.0
+    let det_w1: f64 = 0.0
+    let det_m0: f64 = 0.0
+    let det_m1: f64 = 0.0
+    let dc: i32 = 0
+    for ii in 0i32..islands.len().to_i32() {
+        let iu: u64 = ii.to_u64()
+        if !islands[iu].island_grounded {
+            if dc == 0 {
+                det_w0 = islands[iu].ang_vel.z
+                det_m0 = islands[iu].props.mass
+            } else if dc == 1 {
+                det_w1 = islands[iu].ang_vel.z
+                det_m1 = islands[iu].props.mass
+            }
+            dc += 1
+        }
+    }
+    assert dc == 2
+    assert fea_abs(det_m0 - det_m1) < 1.0e-12
+    assert fea_abs(det_w0 + det_w1) < 1.0e-6
+    assert det_w0 * det_w1 < -1.0
+}
+
+test "fea flat FFI export roundtrip and compound inertia tensor accuracy" {
+    assert eb_fea_version() == 100u32
+    let b_i32: [i32; 32] = [0; 32]
+    let b_mass: [f64; 4] = [0.0; 4]
+    assert eb_fea_add_brick(mut b_i32, mut b_mass, 0u32, 0, 0, 0, 2, 3, 2, 1.0, 1u32, 0u32) == 0
+    assert eb_fea_add_brick(mut b_i32, mut b_mass, 1u32, 0, 3, 0, 2, 3, 2, 1.0, 0u32, 0u32) == 1
+    assert eb_fea_add_brick(mut b_i32, mut b_mass, 2u32, 0, 6, 0, 2, 3, 2, 1.0, 0u32, 0u32) == 2
+
+    let bonds_i: [i32; 64] = [0; 64]
+    let bonds_f: [f64; 64] = [0.0; 64]
+    let nb: u32 = eb_fea_auto_link_studs(b_i32, b_mass, 3u32, mut bonds_i, mut bonds_f)
+    assert nb == 2u32
+
+    let ext: [f64; 18] = [0.0; 18]
+    let st: [i32; 12] = [0; 12]
+    let rep: [f64; 16] = [0.0; 16]
+    assert eb_fea_solve_statics(b_i32, b_mass, 3u32, ext, mut st, mut rep) == 1u32
+    assert rep[1u64] == 0.0
+    assert rep[10u64] == 0.0
+
+    let ids: [i32; 3] = [0, 1, 2]
+    let props: [f64; 16] = [0.0; 16]
+    assert eb_fea_chunk_mass_inertia(b_i32, b_mass, 3u32, ids, 3u32, mut props) == 3u32
+    assert fea_abs(props[0u64] - 3.0) < 1.0e-12
+    assert props[4u64] > 0.0 && props[5u64] > 0.0 && props[6u64] > 0.0
+}
+
+test "fea invariant: zero floating static bricks after mid-column sever and technic pin tension" {
+    let w: FeaWorld = fea_world_new()
+    let b0: i32 = fea_add_lego_brick(mut w, 0, 0, 0, 2, 2, true)
+    let b1: i32 = fea_add_lego_brick(mut w, 0, 1, 0, 2, 2, false)
+    let b2: i32 = fea_add_lego_brick(mut w, 0, 2, 0, 2, 2, false)
+    let b3: i32 = fea_add_lego_brick(mut w, 0, 3, 0, 2, 2, false)
+    let _linked: u32 = fea_auto_link_studs(mut w)
+    let r0: FeaSolveReport = fea_solve_statics(mut w)
+    assert r0.grounded_bricks == 4u32 && r0.floating_unanchored_static_bricks == 0u32
+    assert fea_remove_brick(mut w, b1)
+    let r1: FeaSolveReport = fea_solve_statics(mut w)
+    assert r1.grounded_bricks == 1u32
+    assert r1.detached_bricks == 2u32
+    assert r1.detached_chunks == 1u32
+    assert r1.floating_unanchored_static_bricks == 0u32
+    assert w.bricks[b0.to_u64()].is_static
+    assert !w.bricks[b2.to_u64()].is_static && !w.bricks[b3.to_u64()].is_static
+    assert w.bricks[b2.to_u64()].island_id == w.bricks[b3.to_u64()].island_id
+
+    // Horizontal Technic-pin tension bond holds hanging side brick cleanly
+    let wt: FeaWorld = fea_world_new()
+    let _ta: i32 = fea_add_brick(mut wt, 0, 0, 0, 2, 3, 2, 0.0, true, FEA_BRICK_TECHNIC)
+    let _tb: i32 = fea_add_brick(mut wt, 2, 0, 0, 4, 3, 2, 0.0, false, FEA_BRICK_TECHNIC)
+    let _tl: u32 = fea_auto_link_studs(mut wt)
+    let rt: FeaSolveReport = fea_solve_statics(mut wt)
+    assert rt.broken_bonds_this_call == 0u32
+    assert rt.grounded_bricks == 2u32
+    assert rt.floating_unanchored_static_bricks == 0u32
+}
+
+@tag("torture")
+test "fea test A: 12-story 4-pier 500+ brick LEGO skyscraper stationary under 1G" {
+    let w: FeaWorld = fea_build_skyscraper_12()
+    let r: FeaSolveReport = fea_solve_statics(mut w)
+    assert r.active_bricks >= 500u32
+    assert r.broken_bonds_this_call == 0u32
+    assert r.max_stress_ratio < 0.45
+    assert r.grounded_bricks == r.active_bricks
+    assert r.detached_bricks == 0u32
+    assert r.floating_unanchored_static_bricks == 0u32
+    assert r.nan_inf_count == 0u32
+}
+
+@tag("torture")
+test "fea test C: asymmetric right-pier impact demolition on 500+ brick building preserves cohesive chunks" {
+    let w: FeaWorld = fea_build_skyscraper_12()
+    let r: FeaSolveReport = fea_apply_impact_impulse(
+        mut w,
+        18.0 * FEA_STUD_PITCH_M,
+        2.5 * FEA_PLATE_H_M,
+        6.0 * FEA_STUD_PITCH_M,
+        -22.0, 0.0, 0.0,
+        7.5 * FEA_STUD_PITCH_M,
+        0.015,
+    )
+    assert r.active_bricks >= 500u32
+    assert r.sheared_anchors >= 4u32
+    assert r.broken_bonds_this_call >= 8u32
+    assert r.grounded_bricks >= 8u32
+    assert r.detached_bricks >= 200u32
+    assert r.avg_detached_chunk_size >= 15.0
+    assert (r.multi_brick_detached_bricks.to_f64() / r.detached_bricks.to_f64()) >= 0.85
+    assert r.floating_unanchored_static_bricks == 0u32
+    assert r.nan_inf_count == 0u32
+
+    let islands: Vec<FeaIsland> = fea_extract_islands(mut w)
+    let found_tilting_right: bool = false
+    for ii in 0i32..islands.len().to_i32() {
+        let iu: u64 = ii.to_u64()
+        if !islands[iu].island_grounded && islands[iu].props.brick_count >= 100u32 {
+            if islands[iu].ang_vel.z < -0.5 {
+                found_tilting_right = true
+            }
+        }
+    }
+    assert found_tilting_right
+}
+
+@tag("torture")
+test "fea test E: 2000+ bricks 6000+ bonds Vitruvian citadel equilibrium" {
+    let w: FeaWorld = fea_build_citadel_2k()
+    let r: FeaSolveReport = fea_solve_statics(mut w)
+    assert r.active_bricks >= 2000u32
+    assert r.total_bonds >= 6000u32
+    assert r.broken_bonds_this_call == 0u32
+    assert r.max_stress_ratio < 0.1
+    assert r.floating_unanchored_static_bricks == 0u32
+    assert r.nan_inf_count == 0u32
+}

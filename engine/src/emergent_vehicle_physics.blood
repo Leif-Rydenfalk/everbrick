@@ -1,0 +1,1722 @@
+namespace everbrick
+
+// First-principles per-part emergent rigid-body vehicle and contraption physics.
+// Zero hardcoded vehicle classes or set IDs: every capability (rolling, steering,
+// driving, flying, hovering, floating, sailing, vacuum rocketry) and every force
+// and torque emerges directly from intact part geometry, mass, facing, and roles.
+//
+// Units: SI (meters, kilograms, seconds, Newtons, radians).
+// Right-handed body frame: +X right, +Y up, +Z forward.
+// Caller owns the flat [f64] state buffer of EVP_STATE_WORDS words.
+
+pub const EVP_MAX_PARTS: u32 = 128u32
+pub const EVP_HEADER_WORDS: u32 = 48u32
+pub const EVP_PART_STRIDE: u32 = 16u32
+pub const EVP_STATE_WORDS: u32 = 2096u32
+pub const EVP_CAPS_WORDS: u32 = 16u32
+pub const EVP_CTRL_WORDS: u32 = 6u32
+pub const EVP_ENV_WORDS: u32 = 9u32
+
+// Functional part roles
+pub const EVP_BRICK: u32 = 0u32
+pub const EVP_WHEEL: u32 = 1u32
+pub const EVP_STEER_WHEEL: u32 = 2u32
+pub const EVP_SEAT: u32 = 3u32
+pub const EVP_STEERING_CTL: u32 = 4u32
+pub const EVP_ENGINE: u32 = 5u32
+pub const EVP_WING: u32 = 6u32
+pub const EVP_TAIL_FIN: u32 = 7u32
+pub const EVP_PROPELLER: u32 = 8u32
+pub const EVP_JET: u32 = 9u32
+pub const EVP_ROCKET: u32 = 10u32
+pub const EVP_ROTOR: u32 = 11u32
+pub const EVP_SAIL: u32 = 12u32
+pub const EVP_HULL_FLOAT: u32 = 13u32
+pub const EVP_WEAPON: u32 = 14u32
+pub const EVP_FLIGHT_STICK: u32 = 15u32
+
+// Procedural capability bitmask flags
+pub const EVP_CAP_SIT: u32 = 1u32
+pub const EVP_CAP_STEER: u32 = 2u32
+pub const EVP_CAP_ROLL: u32 = 4u32
+pub const EVP_CAP_DRIVE: u32 = 8u32
+pub const EVP_CAP_FLY: u32 = 16u32
+pub const EVP_CAP_HOVER: u32 = 32u32
+pub const EVP_CAP_FLOAT: u32 = 64u32
+pub const EVP_CAP_SPACE: u32 = 128u32
+pub const EVP_CAP_WEAPON: u32 = 256u32
+pub const EVP_CAP_SAIL: u32 = 512u32
+
+// Physical constants
+pub const EVP_GRAVITY: f64 = 9.80665
+pub const EVP_AIR_DENSITY_SL: f64 = 1.225
+pub const EVP_WATER_DENSITY: f64 = 1000.0
+pub const EVP_ROLLING_RESIST: f64 = 0.015
+pub const EVP_SLIDING_MU: f64 = 0.65
+pub const EVP_TIRE_MU: f64 = 1.05
+pub const EVP_STALL_RAD: f64 = 0.3141592653589793
+
+priv const EVP_MAGIC: f64 = 1.0
+priv const EVP_CL_SLOPE: f64 = 4.95
+priv const EVP_CL_MAX: f64 = 1.5550883635269475
+priv const EVP_CL_POST_STALL: f64 = 0.78
+priv const EVP_STALL_END_RAD: f64 = 0.4886921905584123
+priv const EVP_MAX_STEER_RAD: f64 = 0.55
+
+@derive(Copy)
+priv struct EvpVec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@derive(Copy)
+priv struct EvpQuat {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub w: f64
+}
+
+priv struct EvpMat3 {
+    pub c0: EvpVec3
+    pub c1: EvpVec3
+    pub c2: EvpVec3
+}
+
+@derive(Copy)
+priv struct EvpSym3 {
+    pub xx: f64
+    pub yy: f64
+    pub zz: f64
+    pub xy: f64
+    pub xz: f64
+    pub yz: f64
+}
+
+priv struct EvpScanInfo {
+    pub wheel_count: f64
+    pub steer_wheel_count: f64
+    pub steer_ctl_count: f64
+    pub flight_stick_count: f64
+    pub seat_count: f64
+    pub engine_torque: f64
+    pub min_wheel_z: f64
+    pub max_wheel_z: f64
+    pub has_left_thrust: bool
+    pub has_right_thrust: bool
+}
+
+priv fn evp_v3(x: f64, y: f64, z: f64) -> EvpVec3 {
+    EvpVec3 { x, y, z }
+}
+
+priv fn evp_v3_zero() -> EvpVec3 {
+    EvpVec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+priv fn evp_v3_add(a: EvpVec3, b: EvpVec3) -> EvpVec3 {
+    EvpVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+priv fn evp_v3_sub(a: EvpVec3, b: EvpVec3) -> EvpVec3 {
+    EvpVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+priv fn evp_v3_scale(a: EvpVec3, s: f64) -> EvpVec3 {
+    EvpVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+priv fn evp_v3_dot(a: EvpVec3, b: EvpVec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn evp_v3_cross(a: EvpVec3, b: EvpVec3) -> EvpVec3 {
+    EvpVec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+priv fn evp_v3_len_sq(a: EvpVec3) -> f64 {
+    evp_v3_dot(a, a)
+}
+
+priv fn evp_v3_len(a: EvpVec3) -> f64 {
+    std.f64.sqrt(evp_v3_len_sq(a))
+}
+
+priv fn evp_v3_norm_or(a: EvpVec3, fallback: EvpVec3) -> EvpVec3 {
+    let lsq: f64 = evp_v3_len_sq(a)
+    if lsq > 1.0e-18 {
+        evp_v3_scale(a, 1.0 / std.f64.sqrt(lsq))
+    } else {
+        fallback
+    }
+}
+
+priv fn evp_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn evp_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn evp_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn evp_asin(x: f64) -> f64 {
+    let c: f64 = evp_clamp(x, -1.0, 1.0)
+    let rem: f64 = 1.0 - c * c
+    std.f64.atan2(c, std.f64.sqrt(if rem > 0.0 { rem } else { 0.0 }))
+}
+
+priv fn evp_smooth_sign(v: f64, scale: f64) -> f64 {
+    let s: f64 = if scale > 1.0e-9 { scale } else { 1.0e-9 }
+    v / std.f64.sqrt(v * v + s * s)
+}
+
+priv fn evp_quat_norm(q: EvpQuat) -> EvpQuat {
+    let lsq: f64 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if lsq > 1.0e-20 {
+        let inv: f64 = 1.0 / std.f64.sqrt(lsq)
+        EvpQuat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+    } else {
+        EvpQuat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    }
+}
+
+priv fn evp_quat_to_mat3(q: EvpQuat) -> EvpMat3 {
+    let xx: f64 = q.x * q.x
+    let yy: f64 = q.y * q.y
+    let zz: f64 = q.z * q.z
+    let xy: f64 = q.x * q.y
+    let xz: f64 = q.x * q.z
+    let yz: f64 = q.y * q.z
+    let wx: f64 = q.w * q.x
+    let wy: f64 = q.w * q.y
+    let wz: f64 = q.w * q.z
+    EvpMat3 {
+        c0: EvpVec3 { x: 1.0 - 2.0 * (yy + zz), y: 2.0 * (xy + wz), z: 2.0 * (xz - wy) },
+        c1: EvpVec3 { x: 2.0 * (xy - wz), y: 1.0 - 2.0 * (xx + zz), z: 2.0 * (yz + wx) },
+        c2: EvpVec3 { x: 2.0 * (xz + wy), y: 2.0 * (yz - wx), z: 1.0 - 2.0 * (xx + yy) },
+    }
+}
+
+priv fn evp_mat3_mul_v3(m: EvpMat3, v: EvpVec3) -> EvpVec3 {
+    EvpVec3 {
+        x: m.c0.x * v.x + m.c1.x * v.y + m.c2.x * v.z,
+        y: m.c0.y * v.x + m.c1.y * v.y + m.c2.y * v.z,
+        z: m.c0.z * v.x + m.c1.z * v.y + m.c2.z * v.z,
+    }
+}
+
+priv fn evp_mat3_tmul_v3(m: EvpMat3, v: EvpVec3) -> EvpVec3 {
+    EvpVec3 {
+        x: evp_v3_dot(m.c0, v),
+        y: evp_v3_dot(m.c1, v),
+        z: evp_v3_dot(m.c2, v),
+    }
+}
+
+priv fn evp_sym3_mul_v3(s: EvpSym3, v: EvpVec3) -> EvpVec3 {
+    EvpVec3 {
+        x: s.xx * v.x + s.xy * v.y + s.xz * v.z,
+        y: s.xy * v.x + s.yy * v.y + s.yz * v.z,
+        z: s.xz * v.x + s.yz * v.y + s.zz * v.z,
+    }
+}
+
+priv fn evp_sym3_invert(s: EvpSym3) -> EvpSym3 {
+    let c00: f64 = s.yy * s.zz - s.yz * s.yz
+    let c01: f64 = s.xz * s.yz - s.xy * s.zz
+    let c02: f64 = s.xy * s.yz - s.xz * s.yy
+    let c11: f64 = s.xx * s.zz - s.xz * s.xz
+    let c12: f64 = s.xy * s.xz - s.xx * s.yz
+    let c22: f64 = s.xx * s.yy - s.xy * s.xy
+    let det: f64 = s.xx * c00 + s.xy * c01 + s.xz * c02
+    if det > 1.0e-18 {
+        let inv: f64 = 1.0 / det
+        EvpSym3 {
+            xx: c00 * inv,
+            yy: c11 * inv,
+            zz: c22 * inv,
+            xy: c01 * inv,
+            xz: c02 * inv,
+            yz: c12 * inv,
+        }
+    } else {
+        let ix: f64 = if s.xx > 1.0e-9 { 1.0 / s.xx } else { 0.0 }
+        let iy: f64 = if s.yy > 1.0e-9 { 1.0 / s.yy } else { 0.0 }
+        let iz: f64 = if s.zz > 1.0e-9 { 1.0 / s.zz } else { 0.0 }
+        EvpSym3 { xx: ix, yy: iy, zz: iz, xy: 0.0, xz: 0.0, yz: 0.0 }
+    }
+}
+
+priv fn evp_read_v3(s: [f64], off: u64) -> EvpVec3 {
+    EvpVec3 { x: s[off], y: s[off + 1u64], z: s[off + 2u64] }
+}
+
+priv fn evp_write_v3(mut s: [f64], off: u64, v: EvpVec3) {
+    s[off] = v.x
+    s[off + 1u64] = v.y
+    s[off + 2u64] = v.z
+}
+
+priv fn evp_valid_state(s: [f64]) -> bool {
+    if s.len() < EVP_STATE_WORDS.to_u64() { return false }
+    if s[47u64] != EVP_MAGIC { return false }
+    let count: f64 = s[16u64]
+    if !std.f64.is_finite(count) || count < 0.0 || count > EVP_MAX_PARTS.to_f64() {
+        return false
+    }
+    if std.f64.floor(count) != count { return false }
+    for i in 0u64..16u64 {
+        if !std.f64.is_finite(s[i]) { return false }
+    }
+    true
+}
+
+priv fn evp_part_base(idx: u64) -> u64 {
+    EVP_HEADER_WORDS.to_u64() + idx * EVP_PART_STRIDE.to_u64()
+}
+
+priv fn evp_role_u32(val: f64) -> u32 {
+    if !std.f64.is_finite(val) || val < 0.0 || val > 15.0 { return 0u32 }
+    val.to_u32()
+}
+
+priv fn evp_default_facing(role: u32) -> EvpVec3 {
+    if role == EVP_WING || role == EVP_ROTOR {
+        evp_v3(0.0, 1.0, 0.0)
+    } else if role == EVP_TAIL_FIN {
+        evp_v3(1.0, 0.0, 0.0)
+    } else {
+        evp_v3(0.0, 0.0, 1.0)
+    }
+}
+
+priv fn evp_wheel_radius(s: [f64], b: u64) -> f64 {
+    let p: f64 = s[b + 11u64]
+    if p > 1.0e-4 { p } else { evp_max(0.02, 0.5 * s[b + 5u64]) }
+}
+
+priv fn evp_surface_area(s: [f64], b: u64) -> f64 {
+    let p: f64 = s[b + 11u64]
+    if p > 1.0e-5 {
+        p
+    } else {
+        let a_xz: f64 = s[b + 4u64] * s[b + 6u64]
+        let a_xy: f64 = s[b + 4u64] * s[b + 5u64]
+        let a_yz: f64 = s[b + 5u64] * s[b + 6u64]
+        evp_max(a_xz, evp_max(a_xy, a_yz))
+    }
+}
+
+priv fn evp_part_volume(s: [f64], b: u64, role: u32) -> f64 {
+    if role == EVP_HULL_FLOAT && s[b + 11u64] > 1.0e-6 {
+        s[b + 11u64]
+    } else {
+        s[b + 4u64] * s[b + 5u64] * s[b + 6u64]
+    }
+}
+
+priv fn evp_thruster_force(s: [f64], b: u64) -> f64 {
+    let p: f64 = s[b + 11u64]
+    if p > 0.0 { p } else { 500.0 }
+}
+
+priv fn evp_engine_torque(s: [f64], b: u64) -> f64 {
+    let p: f64 = s[b + 11u64]
+    if p > 0.0 { p } else { 50.0 }
+}
+
+// Recompute total mass, local center of mass, and full symmetric 3x3 body inertia
+// tensor around the current CoM using parallel-axis theorem. Shifts world CoM
+// position so intact parts remain fixed in world space when parts are added or lost.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn evp_recompute_inertia(mut s: [f64]) {
+    let count: u64 = s[16u64].to_u64()
+    let old_com: EvpVec3 = evp_read_v3(s, 13u64)
+    let had_mass: bool = s[17u64] > 0.0
+    let total_m: f64 = 0.0
+    let weighted: EvpVec3 = evp_v3_zero()
+    for i in 0u64..count {
+        let b: u64 = evp_part_base(i)
+        if s[b + 12u64] <= 0.5 { continue }
+        let m: f64 = s[b + 10u64]
+        total_m += m
+        weighted = evp_v3_add(weighted, evp_v3_scale(evp_read_v3(s, b + 1u64), m))
+    }
+    if total_m <= 1.0e-12 {
+        s[17u64] = 0.0
+        s[18u64] = 0.0
+        s[19u64] = 1.0
+        s[20u64] = 1.0
+        s[21u64] = 1.0
+        s[22u64] = 0.0
+        s[23u64] = 0.0
+        s[24u64] = 0.0
+        s[46u64] = 0.0
+        return
+    }
+    let new_com: EvpVec3 = evp_v3_scale(weighted, 1.0 / total_m)
+    if had_mass {
+        let q: EvpQuat = evp_quat_norm(EvpQuat { x: s[3u64], y: s[4u64], z: s[5u64], w: s[6u64] })
+        let rot: EvpMat3 = evp_quat_to_mat3(q)
+        let shift_w: EvpVec3 = evp_mat3_mul_v3(rot, evp_v3_sub(new_com, old_com))
+        let pos: EvpVec3 = evp_v3_add(evp_read_v3(s, 0u64), shift_w)
+        evp_write_v3(mut s, 0u64, pos)
+    }
+    evp_write_v3(mut s, 13u64, new_com)
+    let ixx: f64 = 0.0
+    let iyy: f64 = 0.0
+    let izz: f64 = 0.0
+    let ixy: f64 = 0.0
+    let ixz: f64 = 0.0
+    let iyz: f64 = 0.0
+    for i in 0u64..count {
+        let b: u64 = evp_part_base(i)
+        if s[b + 12u64] <= 0.5 { continue }
+        let m: f64 = s[b + 10u64]
+        let sx: f64 = s[b + 4u64]
+        let sy: f64 = s[b + 5u64]
+        let sz: f64 = s[b + 6u64]
+        let r: EvpVec3 = evp_v3_sub(evp_read_v3(s, b + 1u64), new_com)
+        ixx += (m / 12.0) * (sy * sy + sz * sz) + m * (r.y * r.y + r.z * r.z)
+        iyy += (m / 12.0) * (sx * sx + sz * sz) + m * (r.x * r.x + r.z * r.z)
+        izz += (m / 12.0) * (sx * sx + sy * sy) + m * (r.x * r.x + r.y * r.y)
+        ixy -= m * r.x * r.y
+        ixz -= m * r.x * r.z
+        iyz -= m * r.y * r.z
+    }
+    let floor_i: f64 = 1.0e-4 * total_m
+    s[17u64] = total_m
+    s[18u64] = 1.0 / total_m
+    s[19u64] = evp_max(ixx, floor_i)
+    s[20u64] = evp_max(iyy, floor_i)
+    s[21u64] = evp_max(izz, floor_i)
+    s[22u64] = ixy
+    s[23u64] = ixz
+    s[24u64] = iyz
+    s[46u64] = 0.0
+}
+
+// Blade-element airfoil polar with linear pre-stall lift up to 18 degrees
+// and sharp post-stall lift drop with separation drag.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn evp_airfoil_cl(alpha_rad: f64) -> f64 {
+    let sign: f64 = if alpha_rad >= 0.0 { 1.0 } else { -1.0 }
+    let a: f64 = std.f64.abs(alpha_rad)
+    if a <= EVP_STALL_RAD {
+        EVP_CL_SLOPE * alpha_rad
+    } else if a <= EVP_STALL_END_RAD {
+        let t: f64 = (a - EVP_STALL_RAD) / (EVP_STALL_END_RAD - EVP_STALL_RAD)
+        sign * (EVP_CL_MAX * (1.0 - t) + EVP_CL_POST_STALL * t)
+    } else {
+        let norm: f64 = std.f64.sin(2.0 * EVP_STALL_END_RAD)
+        let flat: f64 = std.f64.sin(2.0 * a) / norm
+        sign * EVP_CL_POST_STALL * flat
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn evp_airfoil_cd(alpha_rad: f64, cl: f64, aspect_ratio: f64) -> f64 {
+    let ar: f64 = evp_clamp(aspect_ratio, 1.5, 12.0)
+    let cd_par: f64 = 0.025
+    let cd_ind: f64 = (cl * cl) / (std.f64.PI * 0.8 * ar)
+    let a: f64 = std.f64.abs(alpha_rad)
+    let cd_stall: f64 = if a > EVP_STALL_RAD {
+        let ramp: f64 = evp_clamp((a - EVP_STALL_RAD) / (EVP_STALL_END_RAD - EVP_STALL_RAD), 0.0, 1.0)
+        let s: f64 = std.f64.sin(a)
+        ramp * 1.65 * s * s
+    } else {
+        0.0
+    }
+    cd_par + cd_ind + cd_stall
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn evp_scan_parts(s: [f64], count: u64, com_local: EvpVec3) -> EvpScanInfo {
+    let info: EvpScanInfo = EvpScanInfo {
+        wheel_count: 0.0,
+        steer_wheel_count: 0.0,
+        steer_ctl_count: 0.0,
+        flight_stick_count: 0.0,
+        seat_count: 0.0,
+        engine_torque: 0.0,
+        min_wheel_z: 1.0e9,
+        max_wheel_z: -1.0e9,
+        has_left_thrust: false,
+        has_right_thrust: false,
+    }
+    for i in 0u64..count {
+        let b: u64 = evp_part_base(i)
+        if s[b + 12u64] <= 0.5 { continue }
+        let role: u32 = evp_role_u32(s[b])
+        let rx: f64 = s[b + 1u64] - com_local.x
+        let rz: f64 = s[b + 3u64] - com_local.z
+        if role == EVP_WHEEL || role == EVP_STEER_WHEEL {
+            info.wheel_count += 1.0
+            if role == EVP_STEER_WHEEL { info.steer_wheel_count += 1.0 }
+            if rz < info.min_wheel_z { info.min_wheel_z = rz }
+            if rz > info.max_wheel_z { info.max_wheel_z = rz }
+        } else if role == EVP_STEERING_CTL {
+            info.steer_ctl_count += 1.0
+        } else if role == EVP_FLIGHT_STICK {
+            info.flight_stick_count += 1.0
+        } else if role == EVP_SEAT {
+            info.seat_count += 1.0
+        } else if role == EVP_ENGINE {
+            info.engine_torque += evp_engine_torque(s, b)
+        } else if role == EVP_PROPELLER || role == EVP_JET || role == EVP_ROCKET {
+            if rx < -0.1 { info.has_left_thrust = true }
+            if rx > 0.1 { info.has_right_thrust = true }
+        }
+    }
+    info
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn evp_reset_impl(mut state: [f64], px: f64, py: f64, pz: f64) -> u32 {
+    if state.len() < EVP_STATE_WORDS.to_u64() { return 0u32 }
+    if !std.f64.is_finite(px) || !std.f64.is_finite(py) || !std.f64.is_finite(pz) {
+        return 0u32
+    }
+    for i in 0u64..EVP_STATE_WORDS.to_u64() {
+        state[i] = 0.0
+    }
+    state[0u64] = px
+    state[1u64] = py
+    state[2u64] = pz
+    state[6u64] = 1.0
+    state[19u64] = 1.0
+    state[20u64] = 1.0
+    state[21u64] = 1.0
+    state[47u64] = EVP_MAGIC
+    1u32
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn evp_add_part_impl(
+    mut state: [f64],
+    role: u32,
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    mass: f64,
+    param: f64,
+) -> i32 {
+    if !evp_valid_state(state) || role > EVP_FLIGHT_STICK { return -1i32 }
+    if !std.f64.is_finite(lx) || !std.f64.is_finite(ly) || !std.f64.is_finite(lz) { return -1i32 }
+    if !std.f64.is_finite(sx) || !std.f64.is_finite(sy) || !std.f64.is_finite(sz) { return -1i32 }
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) || !std.f64.is_finite(dz) { return -1i32 }
+    if !std.f64.is_finite(mass) || !std.f64.is_finite(param) { return -1i32 }
+    if sx <= 0.0 || sy <= 0.0 || sz <= 0.0 || mass <= 0.0 || param < 0.0 { return -1i32 }
+    let count: u64 = state[16u64].to_u64()
+    if count >= EVP_MAX_PARTS.to_u64() { return -1i32 }
+    let face: EvpVec3 = evp_v3_norm_or(evp_v3(dx, dy, dz), evp_default_facing(role))
+    let b: u64 = evp_part_base(count)
+    state[b] = role.to_f64()
+    state[b + 1u64] = lx
+    state[b + 2u64] = ly
+    state[b + 3u64] = lz
+    state[b + 4u64] = sx
+    state[b + 5u64] = sy
+    state[b + 6u64] = sz
+    state[b + 7u64] = face.x
+    state[b + 8u64] = face.y
+    state[b + 9u64] = face.z
+    state[b + 10u64] = mass
+    state[b + 11u64] = param
+    state[b + 12u64] = 1.0
+    state[b + 13u64] = 0.0
+    state[b + 14u64] = 0.0
+    state[b + 15u64] = 0.0
+    state[16u64] = (count + 1u64).to_f64()
+    evp_recompute_inertia(mut state)
+    count.to_i32()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn evp_set_intact_impl(mut state: [f64], part_idx: u32, intact: u32) -> u32 {
+    if !evp_valid_state(state) { return 0u32 }
+    let count: u64 = state[16u64].to_u64()
+    if part_idx.to_u64() >= count { return 0u32 }
+    let b: u64 = evp_part_base(part_idx.to_u64())
+    state[b + 12u64] = if intact != 0u32 { 1.0 } else { 0.0 }
+    if intact == 0u32 {
+        state[b + 13u64] = 0.0
+        state[b + 14u64] = 0.0
+        state[b + 15u64] = 0.0
+    }
+    evp_recompute_inertia(mut state)
+    1u32
+}
+
+// Purely procedural capability derivation from intact part geometry and physical properties.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn evp_derive_controls_impl(state: [f64], mut out: [f64]) -> u32 {
+    if !evp_valid_state(state) || out.len() < EVP_CAPS_WORDS.to_u64() { return 0u32 }
+    for i in 0u64..EVP_CAPS_WORDS.to_u64() {
+        out[i] = 0.0
+    }
+    let count: u64 = state[16u64].to_u64()
+    let total_mass: f64 = state[17u64]
+    let com: EvpVec3 = evp_read_v3(state, 13u64)
+
+    let seat_n: u32 = 0u32
+    let steer_ctl_n: u32 = 0u32
+    let flight_stick_n: u32 = 0u32
+    let wheel_n: u32 = 0u32
+    let steer_wheel_n: u32 = 0u32
+    let engine_n: u32 = 0u32
+    let wing_n: u32 = 0u32
+    let tail_n: u32 = 0u32
+    let rotor_n: u32 = 0u32
+    let weapon_n: u32 = 0u32
+
+    let wing_area: f64 = 0.0
+    let sail_area: f64 = 0.0
+    let air_thrust: f64 = 0.0
+    let rocket_thrust: f64 = 0.0
+    let vertical_thrust: f64 = 0.0
+    let total_vol: f64 = 0.0
+
+    let has_left_thrust: bool = false
+    let has_right_thrust: bool = false
+    let wing_left_area: f64 = 0.0
+    let wing_right_area: f64 = 0.0
+    let wheel_x_sum: f64 = 0.0
+    let wheel_x_abs: f64 = 0.0
+    let mass_x_abs: f64 = 0.0
+    let mass_x_geom: f64 = 0.0
+    let min_x: f64 = 1.0e9
+    let max_x: f64 = -1.0e9
+
+    for i in 0u64..count {
+        let b: u64 = evp_part_base(i)
+        if state[b + 12u64] <= 0.5 { continue }
+        let role: u32 = evp_role_u32(state[b])
+        let lx: f64 = state[b + 1u64]
+        let rx: f64 = lx - com.x
+        let m: f64 = state[b + 10u64]
+        let face: EvpVec3 = evp_v3_norm_or(evp_read_v3(state, b + 7u64), evp_default_facing(role))
+        if lx < min_x { min_x = lx }
+        if lx > max_x { max_x = lx }
+        mass_x_abs += m * std.f64.abs(lx)
+        mass_x_geom += m * lx
+        total_vol += evp_part_volume(state, b, role)
+
+        if role == EVP_SEAT {
+            seat_n += 1u32
+        } else if role == EVP_STEERING_CTL {
+            steer_ctl_n += 1u32
+        } else if role == EVP_FLIGHT_STICK {
+            flight_stick_n += 1u32
+        } else if role == EVP_WHEEL || role == EVP_STEER_WHEEL {
+            wheel_n += 1u32
+            if role == EVP_STEER_WHEEL { steer_wheel_n += 1u32 }
+            wheel_x_sum += rx
+            wheel_x_abs += std.f64.abs(rx)
+        } else if role == EVP_ENGINE {
+            engine_n += 1u32
+        } else if role == EVP_WING {
+            wing_n += 1u32
+            let a: f64 = evp_surface_area(state, b)
+            wing_area += a
+            if lx < -0.05 { wing_left_area += a } else if lx > 0.05 { wing_right_area += a }
+        } else if role == EVP_TAIL_FIN {
+            tail_n += 1u32
+        } else if role == EVP_PROPELLER || role == EVP_JET {
+            let f: f64 = evp_thruster_force(state, b)
+            air_thrust += f
+            if face.y > 0.5 { vertical_thrust += f * face.y }
+            if rx < -0.1 { has_left_thrust = true }
+            if rx > 0.1 { has_right_thrust = true }
+        } else if role == EVP_ROCKET {
+            let f: f64 = evp_thruster_force(state, b)
+            rocket_thrust += f
+            if face.y > 0.5 { vertical_thrust += f * face.y }
+            if rx < -0.1 { has_left_thrust = true }
+            if rx > 0.1 { has_right_thrust = true }
+        } else if role == EVP_ROTOR {
+            rotor_n += 1u32
+            let f: f64 = evp_thruster_force(state, b)
+            air_thrust += f
+            if face.y > 0.5 { vertical_thrust += f * face.y }
+        } else if role == EVP_SAIL {
+            sail_area += evp_surface_area(state, b)
+        } else if role == EVP_WEAPON {
+            weapon_n += 1u32
+        }
+    }
+
+    let total_thrust: f64 = air_thrust + rocket_thrust
+    let weight: f64 = total_mass * EVP_GRAVITY
+    let buoyancy_ratio: f64 = if total_mass > 1.0e-9 {
+        (EVP_WATER_DENSITY * total_vol) / total_mass
+    } else {
+        0.0
+    }
+    let stall_speed: f64 = if wing_area > 1.0e-6 && total_mass > 1.0e-9 {
+        std.f64.sqrt((2.0 * weight) / (EVP_AIR_DENSITY_SL * wing_area * EVP_CL_MAX))
+    } else {
+        0.0
+    }
+
+    // Lateral asymmetry metric across wing lift balance, wheel support balance, and mass span.
+    let wing_asym: f64 = if wing_left_area + wing_right_area > 1.0e-6 {
+        std.f64.abs(wing_left_area - wing_right_area) / (wing_left_area + wing_right_area)
+    } else {
+        0.0
+    }
+    let wheel_asym: f64 = if wheel_x_abs > 1.0e-6 {
+        std.f64.abs(wheel_x_sum) / wheel_x_abs
+    } else {
+        0.0
+    }
+    let mass_asym: f64 = if mass_x_abs > 1.0e-6 && max_x > min_x {
+        std.f64.abs(mass_x_geom) / mass_x_abs
+    } else {
+        0.0
+    }
+    let asymmetry: f64 = evp_max(wing_asym, evp_max(wheel_asym, mass_asym))
+
+    let can_sit: bool = seat_n > 0u32
+    let has_wheel_steer: bool = steer_ctl_n > 0u32 && steer_wheel_n > 0u32
+    let has_diff_thrust: bool = has_left_thrust && has_right_thrust
+    let has_aero_steer: bool = (flight_stick_n > 0u32 || steer_ctl_n > 0u32)
+        && (tail_n > 0u32 || wing_n > 0u32 || rotor_n > 0u32)
+    let can_steer: bool = has_wheel_steer || has_diff_thrust || has_aero_steer
+    let can_roll: bool = wheel_n >= 2u32
+    let can_drive: bool = wheel_n >= 1u32 && engine_n >= 1u32
+    let can_hover: bool = total_mass > 1.0e-9 && vertical_thrust >= 0.95 * weight
+    let can_fly: bool = can_hover || (wing_area > 0.0 && total_thrust > 0.0)
+    let can_float: bool = buoyancy_ratio >= 1.0
+    let can_space: bool = rocket_thrust > 0.0
+    let can_weapon: bool = weapon_n > 0u32
+    let can_sail: bool = sail_area > 0.0
+
+    let mask: u32 = 0u32
+    if can_sit { mask = mask | EVP_CAP_SIT }
+    if can_steer { mask = mask | EVP_CAP_STEER }
+    if can_roll { mask = mask | EVP_CAP_ROLL }
+    if can_drive { mask = mask | EVP_CAP_DRIVE }
+    if can_fly { mask = mask | EVP_CAP_FLY }
+    if can_hover { mask = mask | EVP_CAP_HOVER }
+    if can_float { mask = mask | EVP_CAP_FLOAT }
+    if can_space { mask = mask | EVP_CAP_SPACE }
+    if can_weapon { mask = mask | EVP_CAP_WEAPON }
+    if can_sail { mask = mask | EVP_CAP_SAIL }
+
+    out[0u64] = mask.to_f64()
+    out[1u64] = if can_sit { 1.0 } else { 0.0 }
+    out[2u64] = if can_steer { 1.0 } else { 0.0 }
+    out[3u64] = if can_roll { 1.0 } else { 0.0 }
+    out[4u64] = if can_drive { 1.0 } else { 0.0 }
+    out[5u64] = if can_fly { 1.0 } else { 0.0 }
+    out[6u64] = if can_hover { 1.0 } else { 0.0 }
+    out[7u64] = if can_float { 1.0 } else { 0.0 }
+    out[8u64] = if can_space { 1.0 } else { 0.0 }
+    out[9u64] = wheel_n.to_f64()
+    out[10u64] = wing_area
+    out[11u64] = total_thrust
+    out[12u64] = buoyancy_ratio
+    out[13u64] = stall_speed
+    out[14u64] = asymmetry
+    out[15u64] = total_mass
+    mask
+}
+
+// Compute Ackermann wheel steering angle for an EVP_STEER_WHEEL.
+// Strictly 0.0 unless at least one intact EVP_STEERING_CTL exists.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn evp_ackermann_angle(
+    steer_input: f64,
+    has_steer_ctl: bool,
+    r_local: EvpVec3,
+    wheelbase: f64,
+) -> f64 {
+    if !has_steer_ctl { return 0.0 }
+    let delta_c: f64 = evp_clamp(steer_input, -1.0, 1.0) * EVP_MAX_STEER_RAD
+    let abs_d: f64 = std.f64.abs(delta_c)
+    if abs_d <= 1.0e-5 { return 0.0 }
+    let s: f64 = if delta_c > 0.0 { 1.0 } else { -1.0 }
+    let rear_flip: f64 = if wheelbase > 0.05 && r_local.z < -0.05 * wheelbase { -1.0 } else { 1.0 }
+    if wheelbase <= 0.05 { return rear_flip * delta_c }
+    let tan_d: f64 = std.f64.sin(abs_d) / evp_max(0.1, std.f64.cos(abs_d))
+    let r_turn: f64 = wheelbase / tan_d
+    let inner: bool = s * r_local.x > 0.0
+    let r_w: f64 = if inner {
+        evp_max(0.25 * wheelbase, r_turn - std.f64.abs(r_local.x))
+    } else {
+        r_turn + std.f64.abs(r_local.x)
+    }
+    rear_flip * s * std.f64.atan2(wheelbase, r_w)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn evp_step_impl(mut state: [f64], dt: f64, controls: [f64], env: [f64]) -> u32 {
+    if !evp_valid_state(state) { return 0u32 }
+    if !std.f64.is_finite(dt) || dt <= 0.0 || dt > 0.5 { return 0u32 }
+    if controls.len() < EVP_CTRL_WORDS.to_u64() || env.len() < EVP_ENV_WORDS.to_u64() {
+        return 0u32
+    }
+    for i in 0u64..EVP_CTRL_WORDS.to_u64() {
+        if !std.f64.is_finite(controls[i]) { return 0u32 }
+    }
+    for i in 0u64..EVP_ENV_WORDS.to_u64() {
+        if !std.f64.is_finite(env[i]) { return 0u32 }
+    }
+    if state[46u64] > 0.5 { evp_recompute_inertia(mut state) }
+    let total_mass: f64 = state[17u64]
+    let inv_mass: f64 = state[18u64]
+    if total_mass <= 1.0e-12 || inv_mass <= 0.0 { return 1u32 }
+
+    let throttle: f64 = evp_clamp(controls[0u64], -1.0, 1.0)
+    let steer_in: f64 = evp_clamp(controls[1u64], -1.0, 1.0)
+    let pitch_in: f64 = evp_clamp(controls[2u64], -1.0, 1.0)
+    let roll_in: f64 = evp_clamp(controls[3u64], -1.0, 1.0)
+    let yaw_in: f64 = evp_clamp(controls[4u64], -1.0, 1.0)
+    let brake_in: f64 = evp_clamp(controls[5u64], 0.0, 1.0)
+
+    let gravity: f64 = env[0u64]
+    let air_density: f64 = evp_max(0.0, env[1u64])
+    let water_level: f64 = env[2u64]
+    let ground_y: f64 = env[3u64]
+    let slope_x: f64 = env[4u64]
+    let slope_z: f64 = env[5u64]
+    let wind: EvpVec3 = evp_v3(env[6u64], env[7u64], env[8u64])
+    let n_g: EvpVec3 = evp_v3_norm_or(evp_v3(-slope_x, 1.0, -slope_z), evp_v3(0.0, 1.0, 0.0))
+
+    let count: u64 = state[16u64].to_u64()
+    let com_local: EvpVec3 = evp_read_v3(state, 13u64)
+    let scan: EvpScanInfo = evp_scan_parts(state, count, com_local)
+    let wheelbase: f64 = if scan.max_wheel_z > scan.min_wheel_z {
+        scan.max_wheel_z - scan.min_wheel_z
+    } else {
+        0.0
+    }
+    let has_steer_ctl: bool = scan.steer_ctl_count > 0.5
+    let has_aero_ctl: bool = scan.flight_stick_count > 0.5 || scan.steer_ctl_count > 0.5
+    let has_diff_thrust: bool = scan.has_left_thrust && scan.has_right_thrust
+        && (scan.steer_ctl_count > 0.5 || scan.flight_stick_count > 0.5 || scan.seat_count > 0.5)
+
+    let i_body: EvpSym3 = EvpSym3 {
+        xx: state[19u64],
+        yy: state[20u64],
+        zz: state[21u64],
+        xy: state[22u64],
+        xz: state[23u64],
+        yz: state[24u64],
+    }
+    let i_inv_body: EvpSym3 = evp_sym3_invert(i_body)
+
+    let substeps: i32 = if dt > 0.005 { 4i32 } else { 1i32 }
+    let sub_dt: f64 = dt / substeps.to_f64()
+
+    let pos: EvpVec3 = evp_read_v3(state, 0u64)
+    let q: EvpQuat = evp_quat_norm(EvpQuat { x: state[3u64], y: state[4u64], z: state[5u64], w: state[6u64] })
+    let vel: EvpVec3 = evp_read_v3(state, 7u64)
+    let omega: EvpVec3 = evp_read_v3(state, 10u64)
+
+    let last_gw: f64 = 0.0
+    let last_gb: f64 = 0.0
+    let last_sub: f64 = 0.0
+    let last_lift: f64 = 0.0
+    let last_thrust: f64 = 0.0
+    let last_buoy: f64 = 0.0
+    let last_drag: f64 = 0.0
+    let last_steer: f64 = 0.0
+    let last_drive: f64 = 0.0
+    let last_f: EvpVec3 = evp_v3_zero()
+    let last_t: EvpVec3 = evp_v3_zero()
+
+    for _sub in 0i32..substeps {
+        let rot: EvpMat3 = evp_quat_to_mat3(q)
+        let f_net: EvpVec3 = evp_v3(0.0, -total_mass * gravity, 0.0)
+        let t_net: EvpVec3 = evp_v3_zero()
+
+        // First pass: count currently grounded wheels so engine torque splits accurately.
+        let gw_count: f64 = 0.0
+        for i in 0u64..count {
+            let b: u64 = evp_part_base(i)
+            if state[b + 12u64] <= 0.5 { continue }
+            let role: u32 = evp_role_u32(state[b])
+            if role == EVP_WHEEL || role == EVP_STEER_WHEEL {
+                let r_local: EvpVec3 = evp_v3_sub(evp_read_v3(state, b + 1u64), com_local)
+                let p_hub: EvpVec3 = evp_v3_add(pos, evp_mat3_mul_v3(rot, r_local))
+                let rad: f64 = evp_wheel_radius(state, b)
+                let p_bot: EvpVec3 = evp_v3_sub(p_hub, evp_v3_scale(rot.c1, rad))
+                let y_g: f64 = ground_y + slope_x * p_bot.x + slope_z * p_bot.z
+                let comp: f64 = -(p_bot.y - y_g) * n_g.y
+                if comp > 0.0 { gw_count += 1.0 }
+            }
+        }
+
+        let gb_count: f64 = 0.0
+        let sub_count: f64 = 0.0
+        let step_lift: f64 = 0.0
+        let step_thrust: f64 = 0.0
+        let step_buoy: f64 = 0.0
+        let step_drag: f64 = 0.0
+        let step_steer: f64 = 0.0
+        let step_drive: f64 = 0.0
+        let rho_ratio: f64 = air_density / EVP_AIR_DENSITY_SL
+        let g_abs: f64 = evp_max(1.0, std.f64.abs(gravity))
+
+        for i in 0u64..count {
+            let b: u64 = evp_part_base(i)
+            if state[b + 12u64] <= 0.5 { continue }
+            let role: u32 = evp_role_u32(state[b])
+            let r_local: EvpVec3 = evp_v3_sub(evp_read_v3(state, b + 1u64), com_local)
+            let r_world: EvpVec3 = evp_mat3_mul_v3(rot, r_local)
+            let p_part: EvpVec3 = evp_v3_add(pos, r_world)
+            let sx: f64 = state[b + 4u64]
+            let sy: f64 = state[b + 5u64]
+            let sz: f64 = state[b + 6u64]
+            let face_local: EvpVec3 = evp_v3_norm_or(
+                evp_read_v3(state, b + 7u64),
+                evp_default_facing(role),
+            )
+            let v_part: EvpVec3 = evp_v3_add(vel, evp_v3_cross(omega, r_world))
+            let contact_n: f64 = 0.0
+
+            // 1. Per-wheel suspension, Ackermann steering, free-rolling, drive traction
+            if role == EVP_WHEEL || role == EVP_STEER_WHEEL {
+                let rad: f64 = evp_wheel_radius(state, b)
+                let p_bot: EvpVec3 = evp_v3_sub(p_part, evp_v3_scale(rot.c1, rad))
+                let r_cp: EvpVec3 = evp_v3_sub(p_bot, pos)
+                let y_g: f64 = ground_y + slope_x * p_bot.x + slope_z * p_bot.z
+                let comp: f64 = -(p_bot.y - y_g) * n_g.y
+                let steer_rad: f64 = if role == EVP_STEER_WHEEL {
+                    evp_ackermann_angle(steer_in, has_steer_ctl, r_local, wheelbase)
+                } else {
+                    0.0
+                }
+                if std.f64.abs(steer_rad) > std.f64.abs(step_steer) { step_steer = steer_rad }
+
+                if comp > 0.0 {
+                    let v_cp: EvpVec3 = evp_v3_add(vel, evp_v3_cross(omega, r_cp))
+                    let v_n: f64 = evp_v3_dot(v_cp, n_g)
+                    let k_s: f64 = (total_mass * 28.0) / evp_max(0.08, rad)
+                    let m_wheel_share: f64 = total_mass / evp_max(1.0, scan.wheel_count)
+                    let c_s: f64 = 1.7 * std.f64.sqrt(k_s * m_wheel_share)
+                    let f_n: f64 = evp_max(0.0, k_s * comp - c_s * v_n)
+                    contact_n = f_n
+                    state[b + 14u64] = comp
+
+                    // Steered wheel forward axis in body frame
+                    let cs: f64 = std.f64.cos(steer_rad)
+                    let sn: f64 = std.f64.sin(steer_rad)
+                    let fwd_b: EvpVec3 = evp_v3_norm_or(
+                        evp_v3(
+                            face_local.x * cs + face_local.z * sn,
+                            0.0,
+                            -face_local.x * sn + face_local.z * cs,
+                        ),
+                        evp_v3(0.0, 0.0, 1.0),
+                    )
+                    let fwd_w: EvpVec3 = evp_mat3_mul_v3(rot, fwd_b)
+                    let t_fwd: EvpVec3 = evp_v3_norm_or(
+                        evp_v3_sub(fwd_w, evp_v3_scale(n_g, evp_v3_dot(fwd_w, n_g))),
+                        evp_v3(0.0, 0.0, 1.0),
+                    )
+                    let t_lat: EvpVec3 = evp_v3_norm_or(
+                        evp_v3_cross(n_g, t_fwd),
+                        evp_v3(1.0, 0.0, 0.0),
+                    )
+
+                    let v_long: f64 = evp_v3_dot(v_cp, t_fwd)
+                    let v_lat: f64 = evp_v3_dot(v_cp, t_lat)
+
+                    // Low rolling resistance allows free-rolling downhill with zero engine.
+                    let f_rr: f64 = -EVP_ROLLING_RESIST * f_n * evp_smooth_sign(v_long, 0.05)
+                    let f_drive: f64 = if scan.engine_torque > 0.0 && gw_count > 0.5 {
+                        (throttle * scan.engine_torque / gw_count) / evp_max(0.05, rad)
+                    } else {
+                        0.0
+                    }
+                    let f_brake: f64 = -brake_in * 0.95 * f_n * evp_smooth_sign(v_long, 0.1)
+                    let f_long: f64 = f_drive + f_rr + f_brake
+
+                    // Lateral tire cornering grip
+                    let f_lat: f64 = -EVP_TIRE_MU * f_n * evp_smooth_sign(v_lat, 0.45)
+
+                    // Combined friction circle saturation
+                    let f_max: f64 = EVP_TIRE_MU * f_n
+                    let f_horiz: f64 = std.f64.sqrt(f_long * f_long + f_lat * f_lat)
+                    if f_horiz > f_max && f_horiz > 1.0e-12 {
+                        let sc: f64 = f_max / f_horiz
+                        f_long *= sc
+                        f_lat *= sc
+                    }
+                    step_drive += f_long
+                    state[b + 13u64] = v_long / evp_max(0.05, rad)
+
+                    let f_w: EvpVec3 = evp_v3_add(
+                        evp_v3_scale(n_g, f_n),
+                        evp_v3_add(evp_v3_scale(t_fwd, f_long), evp_v3_scale(t_lat, f_lat)),
+                    )
+                    f_net = evp_v3_add(f_net, f_w)
+                    t_net = evp_v3_add(t_net, evp_v3_cross(r_cp, f_w))
+                } else {
+                    state[b + 14u64] = 0.0
+                    state[b + 13u64] *= 0.995
+                }
+            } else {
+                // 2. Non-wheel OBB 8-corner ground contact with Coulomb sliding friction (mu = 0.65)
+                let hx: f64 = 0.5 * sx
+                let hy: f64 = 0.5 * sy
+                let hz: f64 = 0.5 * sz
+                let part_hit: bool = false
+                let k_c: f64 = total_mass * 80.0
+                let c_c: f64 = 1.8 * std.f64.sqrt(k_c * (0.25 * total_mass))
+                for ci in 0i32..8i32 {
+                    let s_x: f64 = if (ci & 1i32) == 0i32 { -hx } else { hx }
+                    let s_y: f64 = if (ci & 2i32) == 0i32 { -hy } else { hy }
+                    let s_z: f64 = if (ci & 4i32) == 0i32 { -hz } else { hz }
+                    let off_c: EvpVec3 = evp_v3_add(
+                        evp_v3_scale(rot.c0, s_x),
+                        evp_v3_add(evp_v3_scale(rot.c1, s_y), evp_v3_scale(rot.c2, s_z)),
+                    )
+                    let p_c: EvpVec3 = evp_v3_add(p_part, off_c)
+                    let y_g: f64 = ground_y + slope_x * p_c.x + slope_z * p_c.z
+                    let pen: f64 = -(p_c.y - y_g) * n_g.y
+                    if pen > 0.0 {
+                        part_hit = true
+                        let r_cp: EvpVec3 = evp_v3_sub(p_c, pos)
+                        let v_cp: EvpVec3 = evp_v3_add(vel, evp_v3_cross(omega, r_cp))
+                        let v_n: f64 = evp_v3_dot(v_cp, n_g)
+                        let f_n: f64 = evp_max(0.0, k_c * pen - c_c * v_n)
+                        contact_n += f_n
+                        let v_t: EvpVec3 = evp_v3_sub(v_cp, evp_v3_scale(n_g, v_n))
+                        let v_t_mag: f64 = evp_v3_len(v_t)
+                        let f_t: EvpVec3 = if v_t_mag > 1.0e-9 {
+                            let f_stick: f64 = (f_n / g_abs) * (v_t_mag / sub_dt)
+                            let f_slide: f64 = EVP_SLIDING_MU * f_n
+                            let f_mag: f64 = evp_min(f_stick, f_slide)
+                            evp_v3_scale(v_t, -f_mag / v_t_mag)
+                        } else {
+                            evp_v3_zero()
+                        }
+                        let f_c: EvpVec3 = evp_v3_add(evp_v3_scale(n_g, f_n), f_t)
+                        f_net = evp_v3_add(f_net, f_c)
+                        t_net = evp_v3_add(t_net, evp_v3_cross(r_cp, f_c))
+                    }
+                }
+                if part_hit { gb_count += 1.0 }
+            }
+
+            // 3. Per-wing, tail-fin, and sail 3D blade-element aerodynamics
+            if (role == EVP_WING || role == EVP_TAIL_FIN || role == EVP_SAIL) && air_density > 0.0 {
+                let v_air: EvpVec3 = evp_v3_sub(v_part, wind)
+                let sp: f64 = evp_v3_len(v_air)
+                if sp > 1.0e-4 {
+                    let v_hat: EvpVec3 = evp_v3_scale(v_air, 1.0 / sp)
+                    let n_w: EvpVec3 = evp_mat3_mul_v3(rot, face_local)
+                    let v_n: f64 = evp_v3_dot(v_air, n_w)
+                    let alpha: f64 = evp_asin(-v_n / sp)
+                    let camber: f64 = if role == EVP_WING { 0.05235987755982989 } else { 0.0 }
+                    let delta_a: f64 = 0.0
+                    if has_aero_ctl {
+                        if role == EVP_WING && std.f64.abs(face_local.y) > 0.5 && std.f64.abs(r_local.x) > 0.15 {
+                            let sx_sign: f64 = if r_local.x > 0.0 { 1.0 } else { -1.0 }
+                            delta_a -= roll_in * sx_sign * 0.14
+                        } else if role == EVP_TAIL_FIN && std.f64.abs(face_local.y) > 0.5 {
+                            let sz_sign: f64 = if r_local.z >= 0.0 { 1.0 } else { -1.0 }
+                            delta_a += pitch_in * sz_sign * 0.22
+                        } else if role == EVP_TAIL_FIN && std.f64.abs(face_local.x) > 0.5 {
+                            let sz_sign: f64 = if r_local.z >= 0.0 { 1.0 } else { -1.0 }
+                            let yaw_cmd: f64 = if std.f64.abs(yaw_in) > 1.0e-4 { yaw_in } else { steer_in }
+                            delta_a += yaw_cmd * sz_sign * 0.22
+                        }
+                    }
+                    let alpha_eff: f64 = alpha + camber + delta_a
+                    let area: f64 = evp_surface_area(state, b)
+                    let q_dyn: f64 = 0.5 * air_density * sp * sp
+                    let ar: f64 = evp_max(sx, sz) / evp_max(0.05, evp_min(sx, sz))
+                    let cl: f64 = evp_airfoil_cl(alpha_eff)
+                    let cd: f64 = evp_airfoil_cd(alpha_eff, cl, ar)
+
+                    let lift_proj: EvpVec3 = evp_v3_sub(n_w, evp_v3_scale(v_hat, evp_v3_dot(n_w, v_hat)))
+                    let lift_dir: EvpVec3 = evp_v3_norm_or(lift_proj, n_w)
+                    let f_lift_mag: f64 = q_dyn * area * cl
+                    let f_drag_mag: f64 = q_dyn * area * cd
+                    let f_aero: EvpVec3 = evp_v3_add(
+                        evp_v3_scale(lift_dir, f_lift_mag),
+                        evp_v3_scale(v_hat, -f_drag_mag),
+                    )
+                    step_lift += f_lift_mag
+                    step_drag += f_drag_mag
+                    state[b + 13u64] = alpha_eff
+                    f_net = evp_v3_add(f_net, f_aero)
+                    t_net = evp_v3_add(t_net, evp_v3_cross(r_world, f_aero))
+                }
+            } else if air_density > 0.0 && role != EVP_WHEEL && role != EVP_STEER_WHEEL {
+                // Bluff-body parasitic air drag on bricks/hulls/fuselage
+                let v_air: EvpVec3 = evp_v3_sub(v_part, wind)
+                let sp: f64 = evp_v3_len(v_air)
+                if sp > 1.0e-3 {
+                    let a_ref: f64 = (sx * sy + sy * sz + sx * sz) / 6.0
+                    let f_d: f64 = 0.5 * air_density * sp * sp * a_ref * 0.45
+                    let f_drag_v: EvpVec3 = evp_v3_scale(v_air, -f_d / sp)
+                    step_drag += f_d
+                    f_net = evp_v3_add(f_net, f_drag_v)
+                    t_net = evp_v3_add(t_net, evp_v3_cross(r_world, f_drag_v))
+                }
+            }
+
+            // 4. Per-propeller, jet, rocket, and rotor 3D propulsion
+            if role == EVP_PROPELLER || role == EVP_JET || role == EVP_ROCKET || role == EVP_ROTOR {
+                let max_f: f64 = evp_thruster_force(state, b)
+                let throttle_pos: f64 = evp_max(0.0, throttle)
+                let dens_scale: f64 = if role == EVP_ROCKET { 1.0 } else { rho_ratio }
+                let diff_scale: f64 = 1.0
+                if has_diff_thrust && role != EVP_ROTOR {
+                    if r_local.x < -0.1 {
+                        diff_scale = evp_clamp(1.0 + steer_in * 0.6, 0.0, 1.6)
+                    } else if r_local.x > 0.1 {
+                        diff_scale = evp_clamp(1.0 - steer_in * 0.6, 0.0, 1.6)
+                    }
+                }
+                let t_dir_local: EvpVec3 = face_local
+                if role == EVP_ROTOR && has_aero_ctl {
+                    // Cyclic tilt on rotor disc
+                    let tilted: EvpVec3 = evp_v3(
+                        face_local.x + roll_in * 0.2,
+                        face_local.y,
+                        face_local.z - pitch_in * 0.2,
+                    )
+                    t_dir_local = evp_v3_norm_or(tilted, face_local)
+                }
+                let t_dir_w: EvpVec3 = evp_mat3_mul_v3(rot, t_dir_local)
+                let inflow_damp: f64 = if role == EVP_ROTOR {
+                    let v_ax: f64 = evp_v3_dot(v_part, t_dir_w)
+                    evp_clamp(1.0 - 0.04 * v_ax, 0.5, 1.5)
+                } else {
+                    1.0
+                }
+                let thrust_mag: f64 = throttle_pos * max_f * dens_scale * diff_scale * inflow_damp
+                if thrust_mag > 0.0 {
+                    let f_thr: EvpVec3 = evp_v3_scale(t_dir_w, thrust_mag)
+                    step_thrust += thrust_mag
+                    f_net = evp_v3_add(f_net, f_thr)
+                    t_net = evp_v3_add(t_net, evp_v3_cross(r_world, f_thr))
+                }
+            }
+
+            // 5. Per-part Archimedes buoyancy and hydrodynamic drag
+            // Hull floats use 4-quadrant metacentric integration so even a single hull
+            // brick automatically resists roll and pitch with real righting torque.
+            if water_level > -1.0e8 {
+                let half_h: f64 = 0.5 * (
+                    sx * std.f64.abs(rot.c0.y)
+                    + sy * std.f64.abs(rot.c1.y)
+                    + sz * std.f64.abs(rot.c2.y)
+                )
+                let q_count: i32 = if role == EVP_HULL_FLOAT { 4i32 } else { 1i32 }
+                let vol_share: f64 = evp_part_volume(state, b, role) / q_count.to_f64()
+                let part_sub: bool = false
+                for qi in 0i32..q_count {
+                    let q_off_w: EvpVec3 = if q_count == 4i32 {
+                        let qx: f64 = if (qi & 1i32) == 0i32 { -0.3 * sx } else { 0.3 * sx }
+                        let qz: f64 = if (qi & 2i32) == 0i32 { -0.3 * sz } else { 0.3 * sz }
+                        evp_v3_add(evp_v3_scale(rot.c0, qx), evp_v3_scale(rot.c2, qz))
+                    } else {
+                        evp_v3_zero()
+                    }
+                    let p_q: EvpVec3 = evp_v3_add(p_part, q_off_w)
+                    let y_bot: f64 = p_q.y - half_h
+                    if y_bot < water_level {
+                        part_sub = true
+                        let sub_frac: f64 = evp_clamp(
+                            (water_level - y_bot) / evp_max(0.01, 2.0 * half_h),
+                            0.0,
+                            1.0,
+                        )
+                        let v_sub: f64 = vol_share * sub_frac
+                        let f_buoy_y: f64 = EVP_WATER_DENSITY * v_sub * gravity
+                        let r_q: EvpVec3 = evp_v3_sub(p_q, pos)
+                        let r_buoy: EvpVec3 = evp_v3(
+                            r_q.x,
+                            r_q.y - 0.5 * half_h * (1.0 - sub_frac),
+                            r_q.z,
+                        )
+                        let f_buoy: EvpVec3 = evp_v3(0.0, f_buoy_y, 0.0)
+                        step_buoy += f_buoy_y
+                        f_net = evp_v3_add(f_net, f_buoy)
+                        t_net = evp_v3_add(t_net, evp_v3_cross(r_buoy, f_buoy))
+
+                        // Directional hydrodynamic drag and viscous heave/roll damping
+                        let v_q: EvpVec3 = evp_v3_add(vel, evp_v3_cross(omega, r_q))
+                        let v_local: EvpVec3 = evp_mat3_tmul_v3(rot, v_q)
+                        let c_lat: f64 = if role == EVP_HULL_FLOAT { 1.4 } else { 1.0 }
+                        let c_vert: f64 = if role == EVP_HULL_FLOAT { 1.3 } else { 1.0 }
+                        let c_fwd: f64 = if role == EVP_HULL_FLOAT { 0.18 } else { 1.0 }
+                        let area_scale: f64 = 1.0 / q_count.to_f64()
+                        let a_x: f64 = sub_frac * sy * sz * area_scale
+                        let a_y: f64 = sub_frac * sx * sz * area_scale
+                        let a_z: f64 = sub_frac * sx * sy * area_scale
+                        let fd_loc: EvpVec3 = evp_v3(
+                            -0.5 * EVP_WATER_DENSITY * c_lat * a_x * v_local.x * std.f64.abs(v_local.x),
+                            -0.5 * EVP_WATER_DENSITY * c_vert * a_y * v_local.y * std.f64.abs(v_local.y),
+                            -0.5 * EVP_WATER_DENSITY * c_fwd * a_z * v_local.z * std.f64.abs(v_local.z),
+                        )
+                        let f_hd: EvpVec3 = evp_mat3_mul_v3(rot, fd_loc)
+                        let visc_k: f64 = evp_min(
+                            EVP_WATER_DENSITY * v_sub * 1.4,
+                            0.2 * total_mass / sub_dt,
+                        )
+                        let f_visc: EvpVec3 = evp_v3_scale(v_q, -visc_k)
+                        let f_hydro: EvpVec3 = evp_v3_add(f_hd, f_visc)
+                        step_drag += evp_v3_len(f_hydro)
+                        f_net = evp_v3_add(f_net, f_hydro)
+                        t_net = evp_v3_add(t_net, evp_v3_cross(r_buoy, f_hydro))
+                    }
+                }
+                if part_sub { sub_count += 1.0 }
+            }
+            state[b + 15u64] = contact_n
+        }
+
+        // Subtle aerodynamic/rotor angular rate damping in air (zero in vacuum)
+        if air_density > 0.0 {
+            let ang_damp: f64 = -0.15 * rho_ratio
+            t_net = evp_v3_add(
+                t_net,
+                evp_v3(
+                    ang_damp * i_body.xx * omega.x,
+                    ang_damp * i_body.yy * omega.y,
+                    ang_damp * i_body.zz * omega.z,
+                ),
+            )
+        }
+
+        // Symplectic Euler rigid-body integration with full 3D inertia tensor
+        let w_body: EvpVec3 = evp_mat3_tmul_v3(rot, omega)
+        let iw_body: EvpVec3 = evp_sym3_mul_v3(i_body, w_body)
+        let t_body: EvpVec3 = evp_mat3_tmul_v3(rot, t_net)
+        let gyro: EvpVec3 = evp_v3_cross(w_body, iw_body)
+        let alpha_body: EvpVec3 = evp_sym3_mul_v3(i_inv_body, evp_v3_sub(t_body, gyro))
+        let alpha_world: EvpVec3 = evp_mat3_mul_v3(rot, alpha_body)
+
+        vel = evp_v3_add(vel, evp_v3_scale(f_net, inv_mass * sub_dt))
+        omega = evp_v3_add(omega, evp_v3_scale(alpha_world, sub_dt))
+        pos = evp_v3_add(pos, evp_v3_scale(vel, sub_dt))
+
+        let dqx: f64 = 0.5 * (omega.x * q.w + omega.y * q.z - omega.z * q.y)
+        let dqy: f64 = 0.5 * (-omega.x * q.z + omega.y * q.w + omega.z * q.x)
+        let dqz: f64 = 0.5 * (omega.x * q.y - omega.y * q.x + omega.z * q.w)
+        let dqw: f64 = 0.5 * (-omega.x * q.x - omega.y * q.y - omega.z * q.z)
+        q = evp_quat_norm(EvpQuat {
+            x: q.x + dqx * sub_dt,
+            y: q.y + dqy * sub_dt,
+            z: q.z + dqz * sub_dt,
+            w: q.w + dqw * sub_dt,
+        })
+
+        last_gw = gw_count
+        last_gb = gb_count
+        last_sub = sub_count
+        last_lift = step_lift
+        last_thrust = step_thrust
+        last_buoy = step_buoy
+        last_drag = step_drag
+        last_steer = step_steer
+        last_drive = step_drive
+        last_f = f_net
+        last_t = t_net
+    }
+
+    let final_rot: EvpMat3 = evp_quat_to_mat3(q)
+    evp_write_v3(mut state, 0u64, pos)
+    state[3u64] = q.x
+    state[4u64] = q.y
+    state[5u64] = q.z
+    state[6u64] = q.w
+    evp_write_v3(mut state, 7u64, vel)
+    evp_write_v3(mut state, 10u64, omega)
+
+    state[25u64] += dt
+    state[26u64] = last_gw
+    state[27u64] = last_gb
+    state[28u64] = last_sub
+    state[29u64] = last_lift
+    state[30u64] = last_thrust
+    state[31u64] = last_buoy
+    state[32u64] = last_drag
+    state[33u64] = last_steer
+    state[34u64] = last_drive
+    evp_write_v3(mut state, 35u64, last_f)
+    evp_write_v3(mut state, 38u64, last_t)
+    state[41u64] = evp_v3_len(vel)
+    state[42u64] = evp_v3_dot(vel, final_rot.c2)
+    state[43u64] = std.f64.atan2(-final_rot.c0.y, final_rot.c1.y)
+    state[44u64] = evp_asin(final_rot.c2.y)
+    state[45u64] = std.f64.atan2(final_rot.c2.x, final_rot.c2.z)
+    1u32
+}
+
+// ============================================================================
+// C-ABI Exports (thin wrappers over plain internal helpers)
+// ============================================================================
+
+@export("eb_evp_state_words")
+pub fn eb_evp_state_words() -> u32 {
+    EVP_STATE_WORDS
+}
+
+@export("eb_evp_reset")
+pub fn eb_evp_reset(mut state: [f64], px: f64, py: f64, pz: f64) -> u32 {
+    evp_reset_impl(mut state, px, py, pz)
+}
+
+@export("eb_evp_add_part")
+pub fn eb_evp_add_part(
+    mut state: [f64],
+    role: u32,
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    mass: f64,
+    param: f64,
+) -> i32 {
+    evp_add_part_impl(mut state, role, lx, ly, lz, sx, sy, sz, dx, dy, dz, mass, param)
+}
+
+@export("eb_evp_set_intact")
+pub fn eb_evp_set_intact(mut state: [f64], part_idx: u32, intact: u32) -> u32 {
+    evp_set_intact_impl(mut state, part_idx, intact)
+}
+
+@export("eb_evp_derive_controls")
+pub fn eb_evp_derive_controls(state: [f64], mut out: [f64]) -> u32 {
+    evp_derive_controls_impl(state, mut out)
+}
+
+@export("eb_evp_step")
+pub fn eb_evp_step(mut state: [f64], dt: f64, controls: [f64], env: [f64]) -> u32 {
+    evp_step_impl(mut state, dt, controls, env)
+}
+
+// ============================================================================
+// First-Principles Physics Verification Tests
+// ============================================================================
+
+priv fn evp_env_dry_flat() -> [f64; 9] {
+    [EVP_GRAVITY, EVP_AIR_DENSITY_SL, -1.0e9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+priv fn evp_ctrl_zero() -> [f64; 6] {
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+priv fn evp_build_car(mut s: [f64], with_steering_ctl: bool) -> i32 {
+    let ok: u32 = evp_reset_impl(mut s, 0.0, 0.45, 0.0)
+    if ok != 1u32 { return -1i32 }
+    let _c: i32 = evp_add_part_impl(mut s, EVP_BRICK, 0.0, 0.05, 0.0, 1.2, 0.3, 2.2, 0.0, 0.0, 1.0, 60.0, 0.0)
+    let _seat: i32 = evp_add_part_impl(mut s, EVP_SEAT, 0.0, 0.3, -0.1, 0.4, 0.4, 0.4, 0.0, 0.0, 1.0, 8.0, 0.0)
+    let _eng: i32 = evp_add_part_impl(mut s, EVP_ENGINE, 0.0, 0.1, 0.65, 0.5, 0.35, 0.5, 0.0, 0.0, 1.0, 20.0, 85.0)
+    let _fl: i32 = evp_add_part_impl(mut s, EVP_STEER_WHEEL, -0.65, -0.2, 0.85, 0.2, 0.5, 0.5, 0.0, 0.0, 1.0, 4.0, 0.25)
+    let fr: i32 = evp_add_part_impl(mut s, EVP_STEER_WHEEL, 0.65, -0.2, 0.85, 0.2, 0.5, 0.5, 0.0, 0.0, 1.0, 4.0, 0.25)
+    let _rl: i32 = evp_add_part_impl(mut s, EVP_WHEEL, -0.65, -0.2, -0.85, 0.2, 0.5, 0.5, 0.0, 0.0, 1.0, 4.0, 0.25)
+    let _rr: i32 = evp_add_part_impl(mut s, EVP_WHEEL, 0.65, -0.2, -0.85, 0.2, 0.5, 0.5, 0.0, 0.0, 1.0, 4.0, 0.25)
+    if with_steering_ctl {
+        let _ctl: i32 = evp_add_part_impl(mut s, EVP_STEERING_CTL, 0.0, 0.4, 0.2, 0.25, 0.25, 0.1, 0.0, 0.0, 1.0, 1.0, 0.0)
+    }
+    fr
+}
+
+test "evp soapbox downhill free-roll with zero engine vs high-friction brick sled" {
+    let soap: [f64; 2096] = [0.0; 2096]
+    let sled: [f64; 2096] = [0.0; 2096]
+    let caps_soap: [f64; 16] = [0.0; 16]
+    let caps_sled: [f64; 16] = [0.0; 16]
+
+    // 10-degree downhill ramp along +Z: slope_z = -tan(10 deg) = -0.176327
+    let slope_z: f64 = -0.17632698070846498
+    let env: [f64; 9] = [EVP_GRAVITY, EVP_AIR_DENSITY_SL, -1.0e9, 0.0, 0.0, slope_z, 0.0, 0.0, 0.0]
+    let ctrl: [f64; 6] = evp_ctrl_zero()
+
+    assert evp_reset_impl(mut soap, 0.0, 0.42, 0.0) == 1u32
+    assert evp_add_part_impl(mut soap, EVP_BRICK, 0.0, 0.05, 0.0, 1.0, 0.25, 1.8, 0.0, 0.0, 1.0, 30.0, 0.0) == 0i32
+    assert evp_add_part_impl(mut soap, EVP_SEAT, 0.0, 0.25, 0.0, 0.4, 0.3, 0.4, 0.0, 0.0, 1.0, 6.0, 0.0) == 1i32
+    assert evp_add_part_impl(mut soap, EVP_WHEEL, -0.55, -0.15, 0.7, 0.15, 0.4, 0.4, 0.0, 0.0, 1.0, 2.0, 0.2) == 2i32
+    assert evp_add_part_impl(mut soap, EVP_WHEEL, 0.55, -0.15, 0.7, 0.15, 0.4, 0.4, 0.0, 0.0, 1.0, 2.0, 0.2) == 3i32
+    assert evp_add_part_impl(mut soap, EVP_WHEEL, -0.55, -0.15, -0.7, 0.15, 0.4, 0.4, 0.0, 0.0, 1.0, 2.0, 0.2) == 4i32
+    assert evp_add_part_impl(mut soap, EVP_WHEEL, 0.55, -0.15, -0.7, 0.15, 0.4, 0.4, 0.0, 0.0, 1.0, 2.0, 0.2) == 5i32
+
+    assert evp_reset_impl(mut sled, 0.0, 0.15, 0.0) == 1u32
+    assert evp_add_part_impl(mut sled, EVP_BRICK, 0.0, 0.0, 0.0, 1.0, 0.3, 1.8, 0.0, 0.0, 1.0, 38.0, 0.0) == 0i32
+    assert evp_add_part_impl(mut sled, EVP_SEAT, 0.0, 0.2, 0.0, 0.4, 0.3, 0.4, 0.0, 0.0, 1.0, 6.0, 0.0) == 1i32
+
+    let mask_soap: u32 = evp_derive_controls_impl(soap, mut caps_soap)
+    let mask_sled: u32 = evp_derive_controls_impl(sled, mut caps_sled)
+    assert (mask_soap & EVP_CAP_ROLL) != 0u32 && (mask_soap & EVP_CAP_DRIVE) == 0u32
+    assert (mask_sled & EVP_CAP_ROLL) == 0u32 && (mask_sled & EVP_CAP_DRIVE) == 0u32
+
+    // Brief settle onto the 10-degree ramp, then measure pure downhill motion over 2.5 seconds.
+    for _settle in 0i32..20i32 {
+        assert evp_step_impl(mut soap, 1.0 / 60.0, ctrl, env) == 1u32
+        assert evp_step_impl(mut sled, 1.0 / 60.0, ctrl, env) == 1u32
+    }
+    let soap_z0: f64 = soap[2u64]
+    let sled_z0: f64 = sled[2u64]
+    for _step in 0i32..150i32 {
+        assert evp_step_impl(mut soap, 1.0 / 60.0, ctrl, env) == 1u32
+        assert evp_step_impl(mut sled, 1.0 / 60.0, ctrl, env) == 1u32
+    }
+    let dz_soap: f64 = soap[2u64] - soap_z0
+    let dz_sled: f64 = sled[2u64] - sled_z0
+    // Soapbox freely accelerates downhill (~4.7 m in 2.5s), brick sled grips via mu=0.65.
+    assert dz_soap > 4.0 && soap[9u64] > 3.2
+    assert dz_sled < 0.02 && std.f64.abs(sled[9u64]) < 0.02
+    assert dz_soap > 200.0 * evp_max(0.001, dz_sled)
+}
+
+test "evp car with steering wheel 3829 turns via Ackermann while wheel-less steering drives straight" {
+    let with_ctl: [f64; 2096] = [0.0; 2096]
+    let no_ctl: [f64; 2096] = [0.0; 2096]
+    let caps_a: [f64; 16] = [0.0; 16]
+    let caps_b: [f64; 16] = [0.0; 16]
+    let env: [f64; 9] = evp_env_dry_flat()
+    let drive_turn: [f64; 6] = [0.85, 0.8, 0.0, 0.0, 0.0, 0.0]
+
+    assert evp_build_car(mut with_ctl, true) >= 0i32
+    assert evp_build_car(mut no_ctl, false) >= 0i32
+
+    let mask_a: u32 = evp_derive_controls_impl(with_ctl, mut caps_a)
+    let mask_b: u32 = evp_derive_controls_impl(no_ctl, mut caps_b)
+    assert (mask_a & EVP_CAP_SIT) != 0u32 && (mask_a & EVP_CAP_DRIVE) != 0u32 && (mask_a & EVP_CAP_STEER) != 0u32
+    assert (mask_b & EVP_CAP_SIT) != 0u32 && (mask_b & EVP_CAP_DRIVE) != 0u32 && (mask_b & EVP_CAP_STEER) == 0u32
+
+    for _step in 0i32..180i32 {
+        assert evp_step_impl(mut with_ctl, 1.0 / 60.0, drive_turn, env) == 1u32
+        assert evp_step_impl(mut no_ctl, 1.0 / 60.0, drive_turn, env) == 1u32
+    }
+    // Car with steering wheel curves strongly right (+X, +yaw); car without drives dead straight.
+    assert with_ctl[33u64] > 0.35
+    assert with_ctl[0u64] > 2.5 && with_ctl[45u64] > 0.35
+    assert no_ctl[33u64] == 0.0
+    assert no_ctl[2u64] > 6.0 && std.f64.abs(no_ctl[0u64]) < 1.0e-3 && std.f64.abs(no_ctl[45u64]) < 1.0e-3
+
+    // Shooting off the steering wheel immediately disables steering linkage!
+    assert evp_set_intact_impl(mut with_ctl, 7u32, 0u32) == 1u32
+    let mask_after: u32 = evp_derive_controls_impl(with_ctl, mut caps_a)
+    assert (mask_after & EVP_CAP_STEER) == 0u32
+    assert evp_step_impl(mut with_ctl, 1.0 / 60.0, drive_turn, env) == 1u32
+    assert with_ctl[33u64] == 0.0
+}
+
+test "evp shooting off one wheel drops that corner and physically tilts the chassis" {
+    let car: [f64; 2096] = [0.0; 2096]
+    let caps: [f64; 16] = [0.0; 16]
+    let env: [f64; 9] = evp_env_dry_flat()
+    let idle: [f64; 6] = evp_ctrl_zero()
+
+    let fr_idx: i32 = evp_build_car(mut car, true)
+    assert fr_idx == 4i32
+    for _step in 0i32..60i32 {
+        assert evp_step_impl(mut car, 1.0 / 60.0, idle, env) == 1u32
+    }
+    assert car[26u64] == 4.0
+    let roll_before: f64 = car[43u64]
+    let pitch_before: f64 = car[44u64]
+    assert std.f64.abs(roll_before) < 0.01 && std.f64.abs(pitch_before) < 0.01
+    let _m0: u32 = evp_derive_controls_impl(car, mut caps)
+    assert caps[9u64] == 4.0 && caps[14u64] < 0.01
+
+    // Shoot off front-right wheel (+X, +Z)
+    assert evp_set_intact_impl(mut car, fr_idx.to_u32(), 0u32) == 1u32
+    let _m1: u32 = evp_derive_controls_impl(car, mut caps)
+    assert caps[9u64] == 3.0 && caps[14u64] > 0.25
+
+    for _step in 0i32..90i32 {
+        assert evp_step_impl(mut car, 1.0 / 60.0, idle, env) == 1u32
+    }
+    // Missing front-right corner drops -> right side tilts down (roll > 0) and nose dips (pitch < 0).
+    assert car[26u64] <= 3.0
+    assert car[43u64] > 0.04 && car[44u64] < -0.02
+}
+
+test "evp airplane blade-element lift-off, 18-deg stall drop, and one-wing asymmetric roll torque" {
+    // Verify airfoil stall drop above 18 degrees and induced + separation drag surge.
+    let cl_10: f64 = evp_airfoil_cl(10.0 * std.f64.PI / 180.0)
+    let cl_18: f64 = evp_airfoil_cl(18.0 * std.f64.PI / 180.0)
+    let cl_28: f64 = evp_airfoil_cl(28.0 * std.f64.PI / 180.0)
+    let cd_18: f64 = evp_airfoil_cd(18.0 * std.f64.PI / 180.0, cl_18, 6.0)
+    let cd_30: f64 = evp_airfoil_cd(30.0 * std.f64.PI / 180.0, cl_28, 6.0)
+    assert cl_18 > cl_10 && cl_18 > 1.5
+    assert cl_28 < 0.6 * cl_18
+    assert cd_30 > cd_18
+
+    let plane: [f64; 2096] = [0.0; 2096]
+    let caps: [f64; 16] = [0.0; 16]
+    let env: [f64; 9] = evp_env_dry_flat()
+
+    assert evp_reset_impl(mut plane, 0.0, 0.72, 0.0) == 1u32
+    assert evp_add_part_impl(mut plane, EVP_BRICK, 0.0, 0.0, 0.0, 0.8, 0.5, 4.0, 0.0, 0.0, 1.0, 180.0, 0.0) == 0i32
+    assert evp_add_part_impl(mut plane, EVP_SEAT, 0.0, 0.1, 0.2, 0.4, 0.4, 0.4, 0.0, 0.0, 1.0, 10.0, 0.0) == 1i32
+    assert evp_add_part_impl(mut plane, EVP_FLIGHT_STICK, 0.0, 0.1, 0.5, 0.1, 0.3, 0.1, 0.0, 0.0, 1.0, 2.0, 0.0) == 2i32
+    let l_wing: i32 = evp_add_part_impl(mut plane, EVP_WING, -2.5, 0.0, 0.05, 4.2, 0.12, 1.2, 0.0, 1.0, 0.0, 25.0, 5.0)
+    let r_wing: i32 = evp_add_part_impl(mut plane, EVP_WING, 2.5, 0.0, 0.05, 4.2, 0.12, 1.2, 0.0, 1.0, 0.0, 25.0, 5.0)
+    assert l_wing == 3i32 && r_wing == 4i32
+    assert evp_add_part_impl(mut plane, EVP_TAIL_FIN, 0.0, 0.05, -2.4, 1.8, 0.08, 0.7, 0.0, 1.0, 0.0, 10.0, 1.2) == 5i32
+    assert evp_add_part_impl(mut plane, EVP_TAIL_FIN, 0.0, 0.55, -2.4, 0.08, 1.1, 0.8, 1.0, 0.0, 0.0, 8.0, 0.9) == 6i32
+    assert evp_add_part_impl(mut plane, EVP_PROPELLER, 0.0, 0.0, 2.1, 0.2, 1.2, 0.2, 0.0, 0.0, 1.0, 15.0, 2800.0) == 7i32
+    assert evp_add_part_impl(mut plane, EVP_WHEEL, -0.7, -0.5, 0.5, 0.14, 0.4, 0.4, 0.0, 0.0, 1.0, 3.0, 0.2) == 8i32
+    assert evp_add_part_impl(mut plane, EVP_WHEEL, 0.7, -0.5, 0.5, 0.14, 0.4, 0.4, 0.0, 0.0, 1.0, 3.0, 0.2) == 9i32
+    assert evp_add_part_impl(mut plane, EVP_WHEEL, 0.0, -0.35, -1.8, 0.1, 0.3, 0.3, 0.0, 0.0, 1.0, 2.0, 0.15) == 10i32
+
+    let mask: u32 = evp_derive_controls_impl(plane, mut caps)
+    assert (mask & EVP_CAP_FLY) != 0u32 && (mask & EVP_CAP_SIT) != 0u32 && (mask & EVP_CAP_STEER) != 0u32
+    assert caps[10u64] == 10.0 && caps[13u64] > 10.0 && caps[13u64] < 25.0
+
+    // Accelerate down runway and rotate for takeoff
+    for step in 0i32..240i32 {
+        let p_cmd: f64 = if step > 70i32 { 0.45 } else { 0.0 }
+        let ctrl: [f64; 6] = [1.0, 0.0, p_cmd, 0.0, 0.0, 0.0]
+        assert evp_step_impl(mut plane, 1.0 / 60.0, ctrl, env) == 1u32
+    }
+    assert plane[1u64] > 4.0 && plane[26u64] == 0.0 && plane[29u64] > 2000.0
+
+    // Level flight check, then shoot off right wing -> strong asymmetric roll torque right-wing-down!
+    plane[1u64] = 80.0
+    plane[3u64] = 0.0
+    plane[4u64] = 0.0
+    plane[5u64] = 0.0
+    plane[6u64] = 1.0
+    plane[7u64] = 0.0
+    plane[8u64] = 0.0
+    plane[9u64] = 30.0
+    plane[10u64] = 0.0
+    plane[11u64] = 0.0
+    plane[12u64] = 0.0
+    assert evp_set_intact_impl(mut plane, r_wing.to_u32(), 0u32) == 1u32
+    let _m2: u32 = evp_derive_controls_impl(plane, mut caps)
+    assert caps[14u64] > 0.9
+
+    let cruise: [f64; 6] = [0.6, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert evp_step_impl(mut plane, 1.0 / 60.0, cruise, env) == 1u32
+    // Left wing upward lift at -X creates negative Z torque (rolls right side down).
+    assert plane[40u64] < -500.0
+    for _step in 0i32..24i32 {
+        assert evp_step_impl(mut plane, 1.0 / 60.0, cruise, env) == 1u32
+    }
+    assert plane[43u64] > 0.25
+}
+
+test "evp helicopter rotor vertical lift-off and stabilized hover" {
+    let heli: [f64; 2096] = [0.0; 2096]
+    let caps: [f64; 16] = [0.0; 16]
+    let env: [f64; 9] = evp_env_dry_flat()
+
+    assert evp_reset_impl(mut heli, 0.0, 0.45, 0.0) == 1u32
+    assert evp_add_part_impl(mut heli, EVP_BRICK, 0.0, 0.0, 0.0, 1.2, 0.8, 2.4, 0.0, 0.0, 1.0, 210.0, 0.0) == 0i32
+    assert evp_add_part_impl(mut heli, EVP_SEAT, 0.0, 0.0, 0.3, 0.4, 0.4, 0.4, 0.0, 0.0, 1.0, 10.0, 0.0) == 1i32
+    assert evp_add_part_impl(mut heli, EVP_FLIGHT_STICK, 0.0, 0.0, 0.5, 0.1, 0.3, 0.1, 0.0, 0.0, 1.0, 2.0, 0.0) == 2i32
+    assert evp_add_part_impl(mut heli, EVP_BRICK, 0.0, 0.0, -0.4, 0.4, 0.4, 0.6, 0.0, 0.0, 1.0, 10.0, 0.0) == 3i32
+    assert evp_add_part_impl(mut heli, EVP_ROTOR, 0.0, 0.9, 0.0, 4.0, 0.1, 4.0, 0.0, 1.0, 0.0, 18.0, 4000.0) == 4i32
+
+    let mask: u32 = evp_derive_controls_impl(heli, mut caps)
+    assert (mask & EVP_CAP_HOVER) != 0u32 && (mask & EVP_CAP_FLY) != 0u32
+    // Total mass = 250 kg, weight = 2451.66 N, hover throttle = 2451.66 / 4000 = 0.6129
+    let climb: [f64; 6] = [0.9, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for _step in 0i32..120i32 {
+        assert evp_step_impl(mut heli, 1.0 / 60.0, climb, env) == 1u32
+    }
+    assert heli[1u64] > 4.0 && std.f64.abs(heli[0u64]) < 0.25 && std.f64.abs(heli[2u64]) < 0.25
+
+    let hover: [f64; 6] = [250.0 * EVP_GRAVITY / 4000.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let y_mid: f64 = heli[1u64]
+    for _step in 0i32..240i32 {
+        assert evp_step_impl(mut heli, 1.0 / 60.0, hover, env) == 1u32
+    }
+    assert heli[1u64] > y_mid && std.f64.abs(heli[8u64]) < 1.2
+}
+
+test "evp Archimedes buoyancy floats and self-rights wide hull while dense steel sinks" {
+    let boat: [f64; 2096] = [0.0; 2096]
+    let steel: [f64; 2096] = [0.0; 2096]
+    let caps_boat: [f64; 16] = [0.0; 16]
+    let caps_steel: [f64; 16] = [0.0; 16]
+    let env_water: [f64; 9] = [EVP_GRAVITY, EVP_AIR_DENSITY_SL, 0.0, -100.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let idle: [f64; 6] = evp_ctrl_zero()
+
+    assert evp_reset_impl(mut boat, 0.0, 0.2, 0.0) == 1u32
+    assert evp_add_part_impl(mut boat, EVP_HULL_FLOAT, -0.9, -0.1, 1.0, 0.8, 0.6, 1.8, 0.0, 0.0, 1.0, 180.0, 1.4) == 0i32
+    assert evp_add_part_impl(mut boat, EVP_HULL_FLOAT, 0.9, -0.1, 1.0, 0.8, 0.6, 1.8, 0.0, 0.0, 1.0, 180.0, 1.4) == 1i32
+    assert evp_add_part_impl(mut boat, EVP_HULL_FLOAT, -0.9, -0.1, -1.0, 0.8, 0.6, 1.8, 0.0, 0.0, 1.0, 180.0, 1.4) == 2i32
+    assert evp_add_part_impl(mut boat, EVP_HULL_FLOAT, 0.9, -0.1, -1.0, 0.8, 0.6, 1.8, 0.0, 0.0, 1.0, 180.0, 1.4) == 3i32
+    assert evp_add_part_impl(mut boat, EVP_SEAT, 0.0, 0.3, 0.0, 0.4, 0.4, 0.4, 0.0, 0.0, 1.0, 20.0, 0.0) == 4i32
+    // Apply an initial 15-degree roll perturbation around Z axis
+    let half_ang: f64 = 7.5 * std.f64.PI / 180.0
+    boat[5u64] = std.f64.sin(half_ang)
+    boat[6u64] = std.f64.cos(half_ang)
+
+    assert evp_reset_impl(mut steel, 0.0, 0.2, 0.0) == 1u32
+    assert evp_add_part_impl(mut steel, EVP_BRICK, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 7800.0, 0.0) == 0i32
+
+    let mask_boat: u32 = evp_derive_controls_impl(boat, mut caps_boat)
+    let mask_steel: u32 = evp_derive_controls_impl(steel, mut caps_steel)
+    assert (mask_boat & EVP_CAP_FLOAT) != 0u32 && caps_boat[12u64] > 5.0
+    assert (mask_steel & EVP_CAP_FLOAT) == 0u32 && caps_steel[12u64] < 0.2
+
+    for _step in 0i32..240i32 {
+        assert evp_step_impl(mut boat, 1.0 / 60.0, idle, env_water) == 1u32
+        assert evp_step_impl(mut steel, 1.0 / 60.0, idle, env_water) == 1u32
+    }
+    // Boat floats stably at waterline and self-rights; dense steel sinks rapidly.
+    assert boat[1u64] > -0.4 && boat[1u64] < 0.6 && std.f64.abs(boat[8u64]) < 0.3
+    assert std.f64.abs(boat[43u64]) < 0.08
+    assert boat[31u64] > 6000.0
+    assert steel[1u64] < -6.0 && steel[8u64] < -1.5
+}
+
+test "evp vacuum rocket delivers 100 percent thrust while air-breathing prop and jet produce zero" {
+    let rocket: [f64; 2096] = [0.0; 2096]
+    let air_craft: [f64; 2096] = [0.0; 2096]
+    let caps_r: [f64; 16] = [0.0; 16]
+    let caps_a: [f64; 16] = [0.0; 16]
+    let env_vac: [f64; 9] = [0.0, 0.0, -1.0e9, -1000.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let env_air: [f64; 9] = [0.0, EVP_AIR_DENSITY_SL, -1.0e9, -1000.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let full_thr: [f64; 6] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    assert evp_reset_impl(mut rocket, 0.0, 0.0, 0.0) == 1u32
+    assert evp_add_part_impl(mut rocket, EVP_BRICK, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 0.0, 0.0, 1.0, 80.0, 0.0) == 0i32
+    assert evp_add_part_impl(mut rocket, EVP_ROCKET, 0.0, 0.0, -1.1, 0.5, 0.5, 0.5, 0.0, 0.0, 1.0, 20.0, 1000.0) == 1i32
+
+    assert evp_reset_impl(mut air_craft, 0.0, 0.0, 0.0) == 1u32
+    assert evp_add_part_impl(mut air_craft, EVP_BRICK, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 0.0, 0.0, 1.0, 60.0, 0.0) == 0i32
+    assert evp_add_part_impl(mut air_craft, EVP_PROPELLER, 0.0, 0.0, 1.1, 0.3, 1.0, 0.3, 0.0, 0.0, 1.0, 20.0, 1000.0) == 1i32
+    assert evp_add_part_impl(mut air_craft, EVP_JET, 0.0, 0.0, -1.1, 0.4, 0.4, 0.8, 0.0, 0.0, 1.0, 20.0, 1000.0) == 2i32
+
+    let mask_r: u32 = evp_derive_controls_impl(rocket, mut caps_r)
+    let mask_a: u32 = evp_derive_controls_impl(air_craft, mut caps_a)
+    assert (mask_r & EVP_CAP_SPACE) != 0u32 && (mask_a & EVP_CAP_SPACE) == 0u32
+
+    let z0_r: f64 = rocket[2u64]
+    let z0_a: f64 = air_craft[2u64]
+    for _step in 0i32..120i32 {
+        assert evp_step_impl(mut rocket, 1.0 / 60.0, full_thr, env_vac) == 1u32
+        assert evp_step_impl(mut air_craft, 1.0 / 60.0, full_thr, env_vac) == 1u32
+    }
+    // Rocket in vacuum: a = 1000 / 100 = 10 m/s^2 -> v = 20 m/s, dz = 20 m.
+    assert std.f64.abs(rocket[30u64] - 1000.0) < 1.0e-6
+    assert std.f64.abs(rocket[9u64] - 20.0) < 0.05 && std.f64.abs((rocket[2u64] - z0_r) - 20.0) < 0.1
+    // Prop + Jet in vacuum: strictly zero thrust and zero motion.
+    assert air_craft[30u64] == 0.0 && air_craft[9u64] == 0.0 && std.f64.abs(air_craft[2u64] - z0_a) < 1.0e-12
+
+    // Same Prop + Jet in sea-level air immediately develops 2000 N thrust!
+    assert evp_step_impl(mut air_craft, 1.0 / 60.0, full_thr, env_air) == 1u32
+    assert std.f64.abs(air_craft[30u64] - 2000.0) < 1.0e-6 && air_craft[9u64] > 0.3
+}
+
+test "evp wind-powered sailboat floats and accelerates purely from aerodynamic sail" {
+    let sailboat: [f64; 2096] = [0.0; 2096]
+    let caps: [f64; 16] = [0.0; 16]
+    let env_wind: [f64; 9] = [EVP_GRAVITY, EVP_AIR_DENSITY_SL, 0.0, -100.0, 0.0, 0.0, 0.0, 0.0, 14.0]
+    let idle: [f64; 6] = evp_ctrl_zero()
+
+    assert evp_reset_impl(mut sailboat, 0.0, 0.25, 0.0) == 1u32
+    assert evp_add_part_impl(mut sailboat, EVP_HULL_FLOAT, -0.7, -0.1, 0.0, 0.7, 0.5, 3.6, 0.0, 0.0, 1.0, 120.0, 1.4) == 0i32
+    assert evp_add_part_impl(mut sailboat, EVP_HULL_FLOAT, 0.7, -0.1, 0.0, 0.7, 0.5, 3.6, 0.0, 0.0, 1.0, 120.0, 1.4) == 1i32
+    assert evp_add_part_impl(mut sailboat, EVP_BRICK, 0.0, -0.55, 0.0, 0.3, 0.5, 1.6, 0.0, 0.0, 1.0, 160.0, 0.0) == 2i32
+    assert evp_add_part_impl(mut sailboat, EVP_SAIL, 0.0, 1.1, 0.0, 2.0, 2.2, 0.05, 0.0, 0.0, 1.0, 15.0, 5.0) == 3i32
+
+    let mask: u32 = evp_derive_controls_impl(sailboat, mut caps)
+    assert (mask & EVP_CAP_FLOAT) != 0u32 && (mask & EVP_CAP_SAIL) != 0u32 && (mask & EVP_CAP_DRIVE) == 0u32
+
+    for _step in 0i32..240i32 {
+        assert evp_step_impl(mut sailboat, 1.0 / 60.0, idle, env_wind) == 1u32
+    }
+    assert sailboat[1u64] > -0.5 && sailboat[1u64] < 0.8
+    assert sailboat[2u64] > 2.5 && sailboat[9u64] > 0.8
+}
+
+test "evp procedural derive_controls handles hybrid contraptions and differential thruster steering" {
+    // 1. Custom amphibious flying rocket-car with weapon derives ALL capabilities automatically!
+    let hybrid: [f64; 2096] = [0.0; 2096]
+    let caps: [f64; 16] = [0.0; 16]
+    assert evp_reset_impl(mut hybrid, 0.0, 0.5, 0.0) == 1u32
+    assert evp_add_part_impl(mut hybrid, EVP_HULL_FLOAT, 0.0, 0.0, 0.0, 1.6, 0.6, 3.0, 0.0, 0.0, 1.0, 200.0, 3.2) == 0i32
+    assert evp_add_part_impl(mut hybrid, EVP_SEAT, 0.0, 0.4, 0.0, 0.4, 0.4, 0.4, 0.0, 0.0, 1.0, 10.0, 0.0) == 1i32
+    assert evp_add_part_impl(mut hybrid, EVP_STEERING_CTL, 0.0, 0.4, 0.3, 0.2, 0.2, 0.1, 0.0, 0.0, 1.0, 1.0, 0.0) == 2i32
+    assert evp_add_part_impl(mut hybrid, EVP_ENGINE, 0.0, 0.1, 0.6, 0.5, 0.3, 0.5, 0.0, 0.0, 1.0, 25.0, 90.0) == 3i32
+    assert evp_add_part_impl(mut hybrid, EVP_STEER_WHEEL, -0.8, -0.3, 1.0, 0.2, 0.5, 0.5, 0.0, 0.0, 1.0, 5.0, 0.25) == 4i32
+    assert evp_add_part_impl(mut hybrid, EVP_STEER_WHEEL, 0.8, -0.3, 1.0, 0.2, 0.5, 0.5, 0.0, 0.0, 1.0, 5.0, 0.25) == 5i32
+    assert evp_add_part_impl(mut hybrid, EVP_WHEEL, -0.8, -0.3, -1.0, 0.2, 0.5, 0.5, 0.0, 0.0, 1.0, 5.0, 0.25) == 6i32
+    assert evp_add_part_impl(mut hybrid, EVP_WHEEL, 0.8, -0.3, -1.0, 0.2, 0.5, 0.5, 0.0, 0.0, 1.0, 5.0, 0.25) == 7i32
+    assert evp_add_part_impl(mut hybrid, EVP_WING, -2.0, 0.1, 0.0, 3.0, 0.1, 1.0, 0.0, 1.0, 0.0, 15.0, 3.0) == 8i32
+    assert evp_add_part_impl(mut hybrid, EVP_WING, 2.0, 0.1, 0.0, 3.0, 0.1, 1.0, 0.0, 1.0, 0.0, 15.0, 3.0) == 9i32
+    assert evp_add_part_impl(mut hybrid, EVP_ROCKET, 0.0, 0.0, -1.6, 0.4, 0.4, 0.6, 0.0, 0.0, 1.0, 20.0, 4000.0) == 10i32
+    assert evp_add_part_impl(mut hybrid, EVP_WEAPON, 0.0, 0.3, 1.2, 0.2, 0.2, 0.6, 0.0, 0.0, 1.0, 4.0, 100.0) == 11i32
+
+    let mask: u32 = evp_derive_controls_impl(hybrid, mut caps)
+    assert (mask & EVP_CAP_SIT) != 0u32
+    assert (mask & EVP_CAP_STEER) != 0u32
+    assert (mask & EVP_CAP_ROLL) != 0u32
+    assert (mask & EVP_CAP_DRIVE) != 0u32
+    assert (mask & EVP_CAP_FLY) != 0u32
+    assert (mask & EVP_CAP_FLOAT) != 0u32
+    assert (mask & EVP_CAP_SPACE) != 0u32
+    assert (mask & EVP_CAP_WEAPON) != 0u32
+    assert caps[9u64] == 4.0 && caps[10u64] == 6.0 && caps[11u64] == 4000.0 && caps[12u64] > 10.0
+
+    // 2. Twin-thruster space pod (NO wheels, NO steering wheel) steers via differential thrust!
+    let pod: [f64; 2096] = [0.0; 2096]
+    let env_vac: [f64; 9] = [0.0, 0.0, -1.0e9, -1000.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let turn_cmd: [f64; 6] = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    assert evp_reset_impl(mut pod, 0.0, 0.0, 0.0) == 1u32
+    assert evp_add_part_impl(mut pod, EVP_BRICK, 0.0, 0.0, 0.0, 1.2, 0.8, 1.4, 0.0, 0.0, 1.0, 60.0, 0.0) == 0i32
+    assert evp_add_part_impl(mut pod, EVP_SEAT, 0.0, 0.2, 0.0, 0.4, 0.4, 0.4, 0.0, 0.0, 1.0, 10.0, 0.0) == 1i32
+    assert evp_add_part_impl(mut pod, EVP_ROCKET, -0.8, 0.0, -0.8, 0.3, 0.3, 0.5, 0.0, 0.0, 1.0, 10.0, 500.0) == 2i32
+    assert evp_add_part_impl(mut pod, EVP_ROCKET, 0.8, 0.0, -0.8, 0.3, 0.3, 0.5, 0.0, 0.0, 1.0, 10.0, 500.0) == 3i32
+    let mask_pod: u32 = evp_derive_controls_impl(pod, mut caps)
+    assert (mask_pod & EVP_CAP_STEER) != 0u32 && (mask_pod & EVP_CAP_SPACE) != 0u32
+    for _step in 0i32..30i32 {
+        assert evp_step_impl(mut pod, 1.0 / 60.0, turn_cmd, env_vac) == 1u32
+    }
+    assert pod[11u64] > 0.5 && pod[45u64] > 0.1
+}
+
+test "evp fail-closed validation rejects short buffers, bad roles, NaN, and invalid state" {
+    assert eb_evp_state_words() == EVP_STATE_WORDS
+    let short: [f64; 16] = [7.0; 16]
+    let caps_short: [f64; 4] = [0.0; 4]
+    let env: [f64; 9] = evp_env_dry_flat()
+    let ctrl: [f64; 6] = evp_ctrl_zero()
+
+    assert eb_evp_reset(mut short, 0.0, 0.0, 0.0) == 0u32 && short[0u64] == 7.0
+    let uninit: [f64; 2096] = [0.0; 2096]
+    assert eb_evp_step(mut uninit, 1.0 / 60.0, ctrl, env) == 0u32
+    assert eb_evp_derive_controls(uninit, mut caps_short) == 0u32
+
+    let s: [f64; 2096] = [0.0; 2096]
+    assert eb_evp_reset(mut s, 0.0, 1.0, 0.0) == 1u32
+    assert eb_evp_add_part(mut s, 99u32, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0) == -1i32
+    assert eb_evp_add_part(mut s, EVP_BRICK, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0) == -1i32
+    assert eb_evp_add_part(mut s, EVP_BRICK, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, -5.0, 0.0) == -1i32
+    assert eb_evp_add_part(mut s, EVP_BRICK, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 10.0, 0.0) == 0i32
+    assert eb_evp_set_intact(mut s, 5u32, 0u32) == 0u32
+    assert eb_evp_step(mut s, -0.01, ctrl, env) == 0u32
+    assert eb_evp_step(mut s, 1.0, ctrl, env) == 0u32
+    assert eb_evp_derive_controls(s, mut caps_short) == 0u32
+}

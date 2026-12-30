@@ -1,0 +1,218 @@
+namespace everbrick
+
+/// Brick height in studs (1 brick = 3 plates = 1.2 studs)
+pub const BRICK_H: f64 = 1.2
+/// Plate height in studs (1/3 of a brick)
+pub const PLATE_H: f64 = 0.4
+pub const CHUNK_C: i32 = 16
+pub const WORLD_H: i32 = 100
+pub const SEA_LVL: i32 = 30
+pub const LOT_SZ: i32 = 32
+pub const REG_SZ: f64 = 460.0
+
+@inline(always)
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+@inline(always)
+priv fn smooth_f64(a: f64, b: f64, v: f64) -> f64 {
+    let t: f64 = clamp_f64((v - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline(always)
+priv fn fast_hypot2(a: f64, b: f64) -> f64 {
+    std.f64.sqrt(a * a + b * b)
+}
+
+@inline(always)
+priv fn fast_hypot3(a: f64, b: f64, c: f64) -> f64 {
+    std.f64.sqrt(a * a + b * b + c * c)
+}
+
+@inline(always)
+priv fn floor_i32(v: f64) -> i32 {
+    std.f64.floor(v).to_i32()
+}
+
+@inline(always)
+priv fn round_i32(v: f64) -> i32 {
+    std.f64.floor(v + 0.5).to_i32()
+}
+
+/// Bit-exact seeded 32-bit integer spatial hash matching JS `hashi(x, y, z)`.
+@overflow(wrap)
+@inline(always)
+pub fn hashi_seed(x: i32, y: i32, z: i32, seed: i32) -> u32 {
+    let ux: u32 = x.cast_unsigned()
+    let uy: u32 = y.cast_unsigned()
+    let uz: u32 = z.cast_unsigned()
+    let us: u32 = seed.cast_unsigned()
+    let h: u32 = (ux * 374761393u32) ^ (uy * 668265263u32) ^ (uz * 1274126177u32) ^ (us * 1103515245u32)
+    h = (h ^ (h >> 13u32)) * 1274126177u32
+    h = (h ^ (h >> 16u32)) * 2246822519u32
+    h ^ (h >> 13u32)
+}
+
+@inline(always)
+pub fn hash_seed(x: i32, y: i32, z: i32, seed: i32) -> f64 {
+    hashi_seed(x, y, z, seed).to_f64() / 4294967296.0
+}
+
+@export("eb_hashi")
+pub fn eb_hashi(x: i32, y: i32, z: i32, seed: i32) -> u32 {
+    hashi_seed(x, y, z, seed)
+}
+
+@export("eb_hash")
+pub fn eb_hash(x: i32, y: i32, z: i32, seed: i32) -> f64 {
+    hash_seed(x, y, z, seed)
+}
+
+/// Mulberry32 deterministic PRNG state (exact parity with JS `rng(seed)`).
+@derive(Copy, Eq)
+pub struct Prng {
+    pub state: u32
+}
+
+@inline(always)
+pub fn prng_new(seed: u32) -> Prng {
+    Prng { state: seed }
+}
+
+@overflow(wrap)
+@inline(always)
+pub fn prng_next(mut r: Prng) -> f64 {
+    r.state = r.state + 0x6D2B79F5u32
+    let a: u32 = r.state
+    let t: u32 = (a ^ (a >> 15u32)) * (1u32 | a)
+    t = (t + ((t ^ (t >> 7u32)) * (61u32 | t))) ^ t
+    let out: u32 = t ^ (t >> 14u32)
+    out.to_f64() / 4294967296.0
+}
+
+@inline(always)
+pub fn prng_int(mut r: Prng, lo: i32, hi: i32) -> i32 {
+    let span: f64 = (hi - lo + 1).to_f64()
+    lo + floor_i32(prng_next(mut r) * span)
+}
+
+@inline(always)
+pub fn prng_chance(mut r: Prng, p: f64) -> bool {
+    prng_next(mut r) < p
+}
+
+@inline(always)
+priv fn fade_f64(t: f64) -> f64 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+pub fn noise2_seed(x: f64, z: f64, s: i32, seed: i32) -> f64 {
+    let ix: i32 = floor_i32(x)
+    let iz: i32 = floor_i32(z)
+    let u: f64 = fade_f64(x - ix.to_f64())
+    let v: f64 = fade_f64(z - iz.to_f64())
+    let c00: f64 = hash_seed(ix, iz, s, seed)
+    let c10: f64 = hash_seed(ix + 1, iz, s, seed)
+    let c01: f64 = hash_seed(ix, iz + 1, s, seed)
+    let c11: f64 = hash_seed(ix + 1, iz + 1, s, seed)
+    lerp_f64(lerp_f64(c00, c10, u), lerp_f64(c01, c11, u), v) * 2.0 - 1.0
+}
+
+@inline
+pub fn noise3_seed(x: f64, y: f64, z: f64, s: i32, seed: i32) -> f64 {
+    let ix: i32 = floor_i32(x)
+    let iy: i32 = floor_i32(y)
+    let iz: i32 = floor_i32(z)
+    let u: f64 = fade_f64(x - ix.to_f64())
+    let v: f64 = fade_f64(y - iy.to_f64())
+    let w: f64 = fade_f64(z - iz.to_f64())
+    let sy: i32 = iy + s * 101
+    let c000: f64 = hash_seed(ix, sy, iz, seed)
+    let c100: f64 = hash_seed(ix + 1, sy, iz, seed)
+    let c010: f64 = hash_seed(ix, sy + 1, iz, seed)
+    let c110: f64 = hash_seed(ix + 1, sy + 1, iz, seed)
+    let c001: f64 = hash_seed(ix, sy, iz + 1, seed)
+    let c101: f64 = hash_seed(ix + 1, sy, iz + 1, seed)
+    let c011: f64 = hash_seed(ix, sy + 1, iz + 1, seed)
+    let c111: f64 = hash_seed(ix + 1, sy + 1, iz + 1, seed)
+    let a0: f64 = lerp_f64(lerp_f64(c000, c100, u), lerp_f64(c010, c110, u), v)
+    let a1: f64 = lerp_f64(lerp_f64(c001, c101, u), lerp_f64(c011, c111, u), v)
+    lerp_f64(a0, a1, w) * 2.0 - 1.0
+}
+
+pub fn fbm_seed(x: f64, z: f64, octaves: u32, s: i32, seed: i32) -> f64 {
+    let a: f64 = 0.5
+    let r: f64 = 0.0
+    let n: f64 = 0.0
+    let px: f64 = x
+    let pz: f64 = z
+    for i in 0u32..octaves {
+        r += a * noise2_seed(px, pz, s + i.to_i32(), seed)
+        n += a
+        a *= 0.5
+        px *= 2.03
+        pz *= 2.03
+    }
+    if n > 0.0 { r / n } else { 0.0 }
+}
+
+pub fn ridge_seed(x: f64, z: f64, octaves: u32, s: i32, seed: i32) -> f64 {
+    let a: f64 = 0.5
+    let r: f64 = 0.0
+    let n: f64 = 0.0
+    let px: f64 = x
+    let pz: f64 = z
+    for i in 0u32..octaves {
+        let v: f64 = 1.0 - std.f64.abs(noise2_seed(px, pz, s + i.to_i32(), seed))
+        r += a * v * v
+        n += a
+        a *= 0.5
+        px *= 2.1
+        pz *= 2.1
+    }
+    if n > 0.0 { r / n } else { 0.0 }
+}
+
+@export("eb_noise2")
+pub fn eb_noise2(x: f64, z: f64, s: i32, seed: i32) -> f64 {
+    noise2_seed(x, z, s, seed)
+}
+
+@export("eb_noise3")
+pub fn eb_noise3(x: f64, y: f64, z: f64, s: i32, seed: i32) -> f64 {
+    noise3_seed(x, y, z, s, seed)
+}
+
+@export("eb_fbm")
+pub fn eb_fbm(x: f64, z: f64, octaves: u32, s: i32, seed: i32) -> f64 {
+    fbm_seed(x, z, octaves, s, seed)
+}
+
+@export("eb_ridge")
+pub fn eb_ridge(x: f64, z: f64, octaves: u32, s: i32, seed: i32) -> f64 {
+    ridge_seed(x, z, octaves, s, seed)
+}
+
+/// Integer floor division by positive power-of-two `16` or `32` (matches JS `x >> 4`, `Math.floor(x / 32)`).
+@inline(always)
+priv fn div_floor_16(x: i32) -> i32 {
+    x >> 4
+}
+
+@inline(always)
+priv fn div_floor_32(x: i32) -> i32 {
+    x >> 5
+}
+
+@inline(always)
+priv fn mod_16(x: i32) -> i32 {
+    x & 15
+}

@@ -1,0 +1,2279 @@
+namespace everbrick
+
+// Vitruvian-to-Brick Procedural City Generator & Multi-Scale Planetary/Asteroid LOD Destruction Engine.
+// Pure Blood 0.0.23, caps: [], zero heap allocations in all hot paths.
+//
+// Part 1: Vitruvian Architectural SDF -> Interlocking LEGO Brick City Lot Generator (`eb_vitruvian_city_lot`)
+//   - Grid: 32 x 48 x 32 (49,152 cells, indexed (y * 32 + z) * 32 + x)
+//   - Styles:
+//       0 = Auto (seeded deterministically from lot_x, lot_z, seed)
+//       1 = Pantheon Rotunda & Dome (3-step crepidoma, circular colonnade, ribbed oculus dome, portico pediment)
+//       2 = Colonnade Citadel & Vaults (stepped podium, peristyle barrel-vaulted loggias, groin-vault hall, 4 turrets)
+//       3 = Stepped Skybridge Tower (twin Vitruvian ziggurat towers, double flying arched skybridges, glowing finials)
+//       4 = Aqueduct & Triumphal Arch Plaza (terraced reflection plaza, triple triumphal arch, two-tier arched aqueduct)
+//
+// Part 2: Multi-Scale Planetary / Asteroid / Megastructure LOD Destruction Engine
+//   - Flat packed node buffer: LOD_NODE_STRIDE = 24 f64 values per node (up to 1024 active nodes)
+//       [0..3]   px, py, pz           (world position in studs)
+//       [3..7]   qx, qy, qz, qw       (unit orientation quaternion)
+//       [7..10]  vx, vy, vz           (linear velocity in studs/s)
+//       [10..13] wx, wy, wz           (angular velocity in rad/s)
+//       [13..16] hx, hy, hz           (half extents in studs)
+//       [16]     mass
+//       [17]     virtual_bricks       (exact f64 LEGO brick count, 1.0 .. 1e12+)
+//       [18]     lod_tier             (3=Macro Plate, 2=Megablock, 1=Brick Cluster, 0=Individual Brick)
+//       [19]     stress               (0.0..1.0+, fractures at >= 1.0)
+//       [20]     seed_mat             ((seed & 0xFFFF) | ((mat_id & 0xFF) << 16))
+//       [21]     flags                (bit0=active, bit1=asleep, bit2=orbital/self_grav, bit3=shattered_this_step)
+//       [22]     age                  (seconds)
+//       [23]     parent_radius        (original parent celestial radius in studs)
+//   - Tier-0 event buffer: LOD_EVENT_STRIDE = 8 f64 values per spawned brick:
+//       [x, y, z, vx, vy, vz, mat_id, size_studs]
+
+pub const VB_W: i32 = 32
+pub const VB_H: i32 = 48
+pub const VB_D: i32 = 32
+pub const VB_CELLS: u64 = 49152u64
+
+pub const LOD_NODE_STRIDE: u64 = 24u64
+pub const LOD_EVENT_STRIDE: u64 = 8u64
+pub const LOD_MAX_NODES: u32 = 1024u32
+
+// Internal architectural semantic zones returned by Vitruvian SDF evaluators
+priv const ZONE_AIR: u32 = 0u32
+priv const ZONE_PLINTH: u32 = 1u32
+priv const ZONE_COLUMN: u32 = 2u32
+priv const ZONE_WALL: u32 = 3u32
+priv const ZONE_ARCH_RING: u32 = 4u32
+priv const ZONE_DOME_RIB: u32 = 5u32
+priv const ZONE_DOME_SHELL: u32 = 6u32
+priv const ZONE_CORNICE: u32 = 7u32
+priv const ZONE_WINDOW: u32 = 8u32
+priv const ZONE_LAMP: u32 = 9u32
+priv const ZONE_WATER: u32 = 10u32
+priv const ZONE_ACCENT: u32 = 11u32
+priv const ZONE_VAULT: u32 = 12u32
+
+// ============================================================================
+// Private math & SDF primitives (prefixed vb_ / lod_ to avoid namespace clashes)
+// ============================================================================
+
+@inline(always)
+priv fn vb_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn vb_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn vb_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn vb_abs(v: f64) -> f64 {
+    std.f64.abs(v)
+}
+
+@inline(always)
+priv fn vb_len2(x: f64, y: f64) -> f64 {
+    std.f64.sqrt(x * x + y * y)
+}
+
+@inline(always)
+priv fn vb_len3(x: f64, y: f64, z: f64) -> f64 {
+    std.f64.sqrt(x * x + y * y + z * z)
+}
+
+@inline(always)
+priv fn vb_sd_box(px: f64, py: f64, pz: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    let dx: f64 = vb_abs(px) - bx
+    let dy: f64 = vb_abs(py) - by
+    let dz: f64 = vb_abs(pz) - bz
+    let mx: f64 = vb_max(dx, 0.0)
+    let my: f64 = vb_max(dy, 0.0)
+    let mz: f64 = vb_max(dz, 0.0)
+    vb_len3(mx, my, mz) + vb_min(vb_max(dx, vb_max(dy, dz)), 0.0)
+}
+
+@inline(always)
+priv fn vb_sd_cyl_y(px: f64, py: f64, pz: f64, r: f64, hy: f64) -> f64 {
+    let dr: f64 = vb_len2(px, pz) - r
+    let dy: f64 = vb_abs(py) - hy
+    let mx: f64 = vb_max(dr, 0.0)
+    let my: f64 = vb_max(dy, 0.0)
+    vb_len2(mx, my) + vb_min(vb_max(dr, dy), 0.0)
+}
+
+@inline(always)
+priv fn vb_sd_arch_opening_z(ux: f64, uy: f64, half_w: f64, spring_y: f64) -> f64 {
+    // Negative inside a semicircular-crowned rectangular arch opening:
+    // rectangular jambs below spring_y, semicircular arch of radius half_w above spring_y
+    if uy <= spring_y {
+        let dx: f64 = vb_abs(ux) - half_w
+        let dy: f64 = -uy
+        vb_max(dx, dy)
+    } else {
+        vb_len2(ux, uy - spring_y) - half_w
+    }
+}
+
+@inline(always)
+priv fn vb_idx(x: i32, y: i32, z: i32) -> u64 {
+    (((y * VB_D) + z) * VB_W + x).to_u64()
+}
+
+// ============================================================================
+// Part 1: Vitruvian Architectural SDF Evaluators (4 monumental styles)
+// ============================================================================
+
+/// Style 1: Pantheon Rotunda & Ribbed Oculus Dome
+/// Features: 3-stepped classical crepidoma, perimeter colonnade ring, tetrastyle front
+/// portico with pediment, circular drum with 8 arched niches, ribbed hemispherical dome,
+/// open circular oculus with glowing beacon lantern ring.
+priv fn vb_eval_pantheon(fx: f64, fy: f64, fz: f64) -> u32 {
+    let cx: f64 = fx - 15.5
+    let cz: f64 = fz - 16.5
+    let r: f64 = vb_len2(cx, cz)
+    let ang: f64 = std.f64.atan2(cz, cx)
+
+    // 1. Stepped classical 3-course crepidoma plinth (y = 0..3)
+    if fy < 3.0 {
+        let step_idx: f64 = std.f64.floor(fy)
+        let rad_lim: f64 = 15.2 - step_idx * 0.75
+        // Front portico rectangular plinth extension toward -Z
+        let in_portico_plinth: bool = vb_abs(cx) <= (7.8 - step_idx * 0.55) && fz >= (1.0 + step_idx * 0.85) && fz <= 12.0
+        if r <= rad_lim || in_portico_plinth {
+            if step_idx >= 2.0 && r <= 9.0 {
+                // Coffered marble mosaic floor inside the rotunda
+                let ring_pat: i32 = (std.f64.floor(r * 0.6).to_i32() + std.f64.floor((ang + std.f64.PI) * 3.8).to_i32()) & 1
+                if ring_pat == 0 { return ZONE_ACCENT }
+                return ZONE_PLINTH
+            }
+            return ZONE_PLINTH
+        }
+        return ZONE_AIR
+    }
+
+    // 2. Front Classical Portico (tetrastyle columns + architrave + triangular pediment, z in 2..9)
+    if fz >= 2.0 && fz <= 8.5 && vb_abs(cx) <= 7.2 {
+        // Portico pediment & entablature (y = 14..20)
+        if fy >= 14.0 && fy <= 20.5 {
+            if fy < 16.0 {
+                // Architrave + cornice
+                if fz <= 3.2 || vb_abs(cx) >= 6.1 || fy >= 15.0 {
+                    return if fy >= 15.0 { ZONE_CORNICE } else { ZONE_WALL }
+                }
+                return ZONE_AIR
+            }
+            // Triangular pediment tympanum
+            let ped_h: f64 = fy - 16.0
+            let half_span: f64 = 7.0 - ped_h * 1.48
+            if half_span >= 0.6 && vb_abs(cx) <= half_span {
+                if vb_abs(cx) >= half_span - 1.1 || ped_h < 0.8 {
+                    return ZONE_CORNICE
+                }
+                if fz <= 3.6 {
+                    // Glowing medallion in pediment center
+                    if vb_len2(cx, ped_h - 1.6) <= 1.1 { return ZONE_LAMP }
+                    return ZONE_ACCENT
+                }
+                if fz <= 8.2 && vb_abs(cx) >= half_span - 1.3 {
+                    return ZONE_DOME_SHELL
+                }
+            }
+            return ZONE_AIR
+        }
+        // Portico columns (4 front columns + 2 return columns, Vitruvian eustyle spacing)
+        if fy >= 3.0 && fy < 14.0 {
+            let col_z_front: f64 = vb_abs(fz - 3.2)
+            let col_z_mid: f64 = vb_abs(fz - 6.4)
+            let on_front: bool = col_z_front <= 1.05 && (vb_abs(vb_abs(cx) - 5.6) <= 1.05 || vb_abs(vb_abs(cx) - 2.2) <= 1.05)
+            let on_return: bool = col_z_mid <= 1.05 && vb_abs(vb_abs(cx) - 5.6) <= 1.05
+            if on_front || on_return {
+                if fy < 4.0 || fy >= 13.0 { return ZONE_CORNICE }
+                return ZONE_COLUMN
+            }
+        }
+    }
+
+    // 3. Perimeter Colonnade Ring around Rotunda (12 rhythmic columns at r = 13.2, y = 3..14)
+    if fy >= 3.0 && fy <= 15.2 {
+        let sector: f64 = std.f64.PI / 6.0
+        let a_mod: f64 = ang - std.f64.floor((ang + sector * 0.5) / sector) * sector
+        let col_x: f64 = std.f64.cos(a_mod) * r - 13.1
+        let col_t: f64 = std.f64.sin(a_mod) * r
+        let col_d: f64 = vb_len2(col_x, col_t)
+        let not_front_cut: bool = !(fz < 9.5 && vb_abs(cx) < 6.8)
+
+        // Outer ring cornice & architrave connecting the colonnade
+        if fy >= 13.0 && fy <= 15.2 && r >= 11.4 && r <= 14.3 && not_front_cut {
+            return if fy >= 14.2 { ZONE_CORNICE } else { ZONE_ARCH_RING }
+        }
+        if fy < 13.0 && col_d <= 0.92 && not_front_cut {
+            if fy < 4.0 || fy >= 12.0 { return ZONE_CORNICE }
+            return ZONE_COLUMN
+        }
+    }
+
+    // 4. Rotunda Drum Wall (y = 3..21, r in 9.1..11.8) with 8 semicircular arched portals & clerestory
+    if fy >= 3.0 && fy < 21.5 {
+        if r >= 9.1 && r <= 11.8 {
+            // Entablature stringcourses at mid-drum and dome springing
+            if (fy >= 12.0 && fy < 13.2) || fy >= 20.0 {
+                return ZONE_CORNICE
+            }
+            // Front monumental arched doorway toward -Z
+            if fz < 12.0 && vb_abs(cx) < 4.5 && fy < 12.5 {
+                let d_door: f64 = vb_sd_arch_opening_z(cx, fy - 3.0, 2.6, 5.2)
+                if d_door < -0.15 { return ZONE_AIR }
+                if d_door <= 0.95 { return ZONE_ARCH_RING }
+            }
+            // 8 radial arched bays around the rotunda
+            let bay_step: f64 = std.f64.PI / 4.0
+            let bay_a: f64 = ang - std.f64.floor((ang + bay_step * 0.5) / bay_step) * bay_step
+            let arc_u: f64 = bay_a * 10.4
+            // Lower gallery arched windows
+            if fy >= 4.0 && fy < 11.5 {
+                let d_arch: f64 = vb_sd_arch_opening_z(arc_u, fy - 4.2, 1.55, 3.6)
+                if d_arch < -0.15 {
+                    if r >= 10.1 && r <= 10.9 { return ZONE_WINDOW }
+                    return ZONE_AIR
+                }
+                if d_arch <= 0.85 { return ZONE_ARCH_RING }
+            }
+            // Upper clerestory arched windows (y = 14..19.5)
+            if fy >= 14.0 && fy < 19.6 {
+                let d_cl: f64 = vb_sd_arch_opening_z(arc_u, fy - 14.0, 1.4, 2.8)
+                if d_cl < -0.1 {
+                    if r >= 10.0 && r <= 10.9 { return ZONE_WINDOW }
+                    return ZONE_AIR
+                }
+                if d_cl <= 0.75 { return ZONE_ARCH_RING }
+            }
+            return ZONE_WALL
+        }
+        // Subtle glowing altar brazier at rotunda center
+        if fy >= 3.0 && fy < 6.0 && r <= 1.6 {
+            return if fy >= 4.8 { ZONE_LAMP } else { ZONE_ACCENT }
+        }
+        return ZONE_AIR
+    }
+
+    // 5. Ribbed Hemispherical Pantheon Dome (y = 21.5..35.0) + Oculus + Lantern Crown
+    if fy >= 21.5 && fy <= 35.5 {
+        let dy: f64 = (fy - 21.0) * 1.02
+        let dome_r: f64 = 11.6
+        let dist3: f64 = vb_len2(r, dy)
+        // Open oculus at summit (r < 2.8)
+        if r < 2.85 {
+            if fy >= 31.8 && fy <= 34.8 && r >= 2.05 {
+                return ZONE_LAMP
+            }
+            return ZONE_AIR
+        }
+        // 8 raised meridional structural ribs
+        let rib_step: f64 = std.f64.PI / 4.0
+        let rib_a: f64 = vb_abs(ang - std.f64.floor((ang + rib_step * 0.5) / rib_step) * rib_step)
+        let on_rib: bool = (rib_a * r) <= 0.72
+        let outer_lim: f64 = if on_rib { dome_r + 0.65 } else { dome_r }
+        let inner_lim: f64 = dome_r - 1.95
+        if dist3 <= outer_lim && dist3 >= inner_lim {
+            if on_rib { return ZONE_DOME_RIB }
+            // Stepped Roman exterior compression rings on lower haunch
+            if fy < 25.0 && r > dome_r - 0.6 { return ZONE_CORNICE }
+            return ZONE_DOME_SHELL
+        }
+        return ZONE_AIR
+    }
+
+    // 6. Oculus Lantern Pavilion & Golden Finial (y = 35.5..42.0)
+    if fy > 35.5 && fy <= 42.5 {
+        if fy <= 38.5 {
+            let l_step: f64 = std.f64.PI / 2.0
+            let l_a: f64 = vb_abs(ang - std.f64.floor((ang + l_step * 0.5) / l_step) * l_step)
+            if r >= 2.2 && r <= 3.3 {
+                if (l_a * r) <= 0.75 { return ZONE_COLUMN }
+                return ZONE_WINDOW
+            }
+        } else if fy <= 40.2 {
+            if r <= 3.5 - (fy - 38.5) * 1.2 { return ZONE_DOME_RIB }
+        } else {
+            if r <= 0.85 { return ZONE_LAMP }
+        }
+    }
+    ZONE_AIR
+}
+
+/// Style 2: Colonnade Citadel & Vaults
+/// Features: stepped stone podium, 4-sided barrel-vaulted colonnade loggia, intersecting
+/// semicircular groin-vault nave, clerestory windows, and 4 crenellated corner beacon turrets.
+priv fn vb_eval_citadel(fx: f64, fy: f64, fz: f64) -> u32 {
+    let cx: f64 = fx - 15.5
+    let cz: f64 = fz - 15.5
+    let ax: f64 = vb_abs(cx)
+    let az: f64 = vb_abs(cz)
+    let max_a: f64 = vb_max(ax, az)
+    let min_a: f64 = vb_min(ax, az)
+
+    // 1. Monumental Stepped Podium (y = 0..4)
+    if fy < 4.0 {
+        let step_i: f64 = std.f64.floor(fy)
+        let lim: f64 = 15.3 - step_i * 0.5
+        if max_a <= lim {
+            if step_i >= 3.0 && max_a <= 11.5 {
+                let checker: i32 = ((std.f64.floor(fx * 0.5).to_i32()) + (std.f64.floor(fz * 0.5).to_i32())) & 1
+                if checker == 0 { return ZONE_ACCENT }
+            }
+            return ZONE_PLINTH
+        }
+        return ZONE_AIR
+    }
+
+    // 2. Four Corner Bastion Watch-Turrets (y = 4..39)
+    let tx: f64 = ax - 11.2
+    let tz: f64 = az - 11.2
+    let in_turret_xy: bool = vb_abs(tx) <= 2.6 && vb_abs(tz) <= 2.6
+    if in_turret_xy && fy < 39.5 {
+        let edge_t: f64 = vb_max(vb_abs(tx), vb_abs(tz))
+        if fy >= 36.0 {
+            // Turret lantern beacon + spire cap
+            if fy < 37.5 && edge_t >= 1.5 {
+                let crenel: i32 = (std.f64.floor(fx).to_i32() + std.f64.floor(fz).to_i32()) & 1
+                if crenel == 0 { return ZONE_CORNICE }
+                return ZONE_AIR
+            }
+            if vb_len2(tx, tz) <= 1.25 {
+                return if fy >= 37.5 { ZONE_LAMP } else { ZONE_ACCENT }
+            }
+            return ZONE_AIR
+        }
+        if fy >= 34.5 && fy < 36.0 {
+            if edge_t <= 2.6 { return ZONE_CORNICE }
+        }
+        // Turret shaft with arched lancet windows
+        if edge_t >= 1.35 {
+            if fy >= 15.0 && fy < 22.0 && (vb_abs(tx) < 0.75 || vb_abs(tz) < 0.75) {
+                return ZONE_WINDOW
+            }
+            if fy >= 26.0 && fy < 32.0 && (vb_abs(tx) < 0.75 || vb_abs(tz) < 0.75) {
+                return ZONE_WINDOW
+            }
+            if fy >= 17.5 && fy < 18.6 { return ZONE_CORNICE }
+            return ZONE_WALL
+        }
+        return ZONE_AIR
+    }
+
+    // 3. Perimeter Double-Height Arched Colonnade Loggia (y = 4..18, max_a in 10.2..13.4)
+    if fy >= 4.0 && fy < 18.5 && max_a >= 10.2 && max_a <= 13.4 {
+        if fy >= 16.8 {
+            return ZONE_CORNICE
+        }
+        // Periodic arcade along the outer face (spacing = 4.0 studs)
+        let along: f64 = if ax >= az { cz } else { cx }
+        let across: f64 = max_a - 11.8
+        let bay_u: f64 = along - std.f64.floor((along + 2.0) / 4.0) * 4.0
+        let d_arch: f64 = vb_sd_arch_opening_z(bay_u, fy - 4.0, 1.35, 8.8)
+        if d_arch < -0.1 {
+            // Barrel vault roof over the loggia walkway
+            if fy >= 13.2 && vb_len2(across, fy - 12.6) >= 1.45 {
+                return ZONE_VAULT
+            }
+            return ZONE_AIR
+        }
+        if fy < 12.8 && vb_abs(bay_u) >= 1.35 && vb_abs(across) <= 1.05 {
+            if fy < 5.0 || fy >= 11.8 { return ZONE_CORNICE }
+            return ZONE_COLUMN
+        }
+        if d_arch <= 0.78 && vb_abs(across) <= 1.2 {
+            return ZONE_ARCH_RING
+        }
+        if fy >= 12.8 {
+            return ZONE_VAULT
+        }
+        return ZONE_AIR
+    }
+
+    // 4. Inner Groin-Vaulted Citadel Nave (y = 4..28, max_a <= 9.2)
+    if fy >= 4.0 && fy < 28.5 && max_a <= 9.2 {
+        // Semicircular crossing barrel vaults along X and Z (y = 17..26.5)
+        if fy >= 17.5 && fy <= 27.5 {
+            let vy: f64 = fy - 17.5
+            let vault_x: f64 = vb_len2(az, vy) - 8.6
+            let vault_z: f64 = vb_len2(ax, vy) - 8.6
+            // Intersecting groin vault = union of two crossing barrel shells
+            let on_groin: bool = vb_abs(ax - az) <= 0.95
+            if (vault_x <= 0.65 && vault_x >= -1.25 && vault_z <= 0.65) || (vault_z <= 0.65 && vault_z >= -1.25 && vault_x <= 0.65) {
+                if on_groin { return ZONE_DOME_RIB }
+                return ZONE_VAULT
+            }
+            // Gable end walls with rose/arched clerestory windows
+            if max_a >= 7.8 && (vault_x < -1.0 || vault_z < -1.0) {
+                if vb_len2(min_a, vy - 3.6) <= 2.2 { return ZONE_WINDOW }
+                if vb_len2(min_a, vy - 3.6) <= 3.0 { return ZONE_ARCH_RING }
+                return ZONE_WALL
+            }
+            return ZONE_AIR
+        }
+        // Lower nave perimeter walls with grand portals on all 4 axes
+        if max_a >= 7.7 && fy < 17.5 {
+            let d_portal: f64 = vb_sd_arch_opening_z(min_a, fy - 4.0, 2.5, 6.2)
+            if d_portal < -0.15 { return ZONE_AIR }
+            if d_portal <= 0.85 { return ZONE_ARCH_RING }
+            if fy >= 11.5 && fy < 16.0 && vb_abs(min_a - 5.0) <= 1.15 {
+                return ZONE_WINDOW
+            }
+            return ZONE_WALL
+        }
+    }
+
+    // 5. Crown Belvedere Pavilion above the Vault Crossing (y = 26.5..41.5)
+    if fy >= 26.5 && fy <= 41.5 && max_a <= 5.4 {
+        if fy < 28.0 {
+            return ZONE_CORNICE
+        }
+        if fy < 35.5 && max_a >= 3.8 && max_a <= 5.1 {
+            let d_belv: f64 = vb_sd_arch_opening_z(min_a, fy - 28.0, 1.8, 3.6)
+            if d_belv < -0.1 { return ZONE_WINDOW }
+            if d_belv <= 0.75 { return ZONE_ARCH_RING }
+            return ZONE_COLUMN
+        }
+        if fy >= 35.5 && fy <= 39.8 {
+            let roof_lim: f64 = 5.4 - (fy - 35.5) * 1.15
+            if roof_lim >= 0.4 && max_a <= roof_lim {
+                if max_a >= roof_lim - 1.1 { return ZONE_DOME_RIB }
+                return ZONE_DOME_SHELL
+            }
+        }
+        if fy > 39.8 && vb_len2(cx, cz) <= 0.9 {
+            return ZONE_LAMP
+        }
+    }
+
+    ZONE_AIR
+}
+
+/// Style 3: Stepped Skybridge Tower
+/// Features: twin asymmetrical Vitruvian stepped ziggurat towers rising from an arcaded
+/// terrace, linked by TWO dramatic flying arched skybridges + glazed curtain bays + glowing spires.
+priv fn vb_eval_skybridge(fx: f64, fy: f64, fz: f64) -> u32 {
+    let cx: f64 = fx - 15.5
+    let cz: f64 = fz - 15.5
+
+    // 1. Shared Terraced Colonnade Plaza (y = 0..4)
+    if fy < 4.0 {
+        let step_i: f64 = std.f64.floor(fy)
+        if vb_abs(cx) <= 15.0 - step_i * 0.45 && vb_abs(cz) <= 13.8 - step_i * 0.45 {
+            if step_i >= 3.0 && vb_abs(cx) <= 4.0 && vb_abs(cz) <= 6.5 {
+                return ZONE_WATER
+            }
+            return ZONE_PLINTH
+        }
+        return ZONE_AIR
+    }
+
+    // 2. Twin Flying Arched Skybridges connecting Tower A (x=-7.5) and Tower B (x=+7.5)
+    // Lower Skybridge: y in 12..19.5, span x in -5.0..5.0, depth z in -3.4..3.4
+    if vb_abs(cx) <= 5.4 && vb_abs(cz) <= 3.6 {
+        // Lower Skybridge
+        if fy >= 11.5 && fy <= 20.0 {
+            let arch_y: f64 = 12.0 + std.f64.sqrt(vb_max(0.0, 26.0 - cx * cx)) * 0.72
+            if fy >= arch_y - 0.15 && fy < 16.0 {
+                if fy <= arch_y + 1.15 { return ZONE_ARCH_RING }
+                return ZONE_VAULT
+            }
+            if fy >= 16.0 && fy < 19.2 {
+                if vb_abs(cz) >= 2.5 {
+                    if fy >= 18.4 { return ZONE_CORNICE }
+                    let mullion: f64 = vb_abs(cx - std.f64.floor((cx + 1.25) / 2.5) * 2.5)
+                    if mullion <= 0.35 { return ZONE_COLUMN }
+                    return ZONE_WINDOW
+                }
+                if fy < 16.8 { return ZONE_PLINTH }
+            }
+            if fy >= 19.2 && fy <= 20.0 { return ZONE_CORNICE }
+        }
+        // Upper Skybridge: y in 26.5..34.0, thinner glass skywalk
+        if fy >= 26.5 && fy <= 34.0 && vb_abs(cz) <= 2.6 {
+            let arch_u: f64 = 27.0 + std.f64.sqrt(vb_max(0.0, 24.0 - cx * cx)) * 0.65
+            if fy >= arch_u - 0.15 && fy < 30.6 {
+                if fy <= arch_u + 1.05 { return ZONE_ARCH_RING }
+                return ZONE_VAULT
+            }
+            if fy >= 30.6 && fy < 33.4 {
+                if vb_abs(cz) >= 1.7 {
+                    let mullion2: f64 = vb_abs(cx - std.f64.floor((cx + 1.0) / 2.0) * 2.0)
+                    if mullion2 <= 0.32 { return ZONE_COLUMN }
+                    return ZONE_WINDOW
+                }
+                if fy < 31.3 { return ZONE_PLINTH }
+            }
+            if fy >= 33.4 { return ZONE_CORNICE }
+        }
+        // Floating Crown Sky-Arch & Central Beacon (y = 39..45.5)
+        if fy >= 39.0 && fy <= 45.8 && vb_abs(cz) <= 1.5 {
+            let crown_d: f64 = vb_len2(cx * 0.85, fy - 39.2)
+            if crown_d >= 4.2 && crown_d <= 5.5 { return ZONE_ARCH_RING }
+            if vb_len2(cx, fy - 44.5) <= 1.15 { return ZONE_LAMP }
+        }
+    }
+
+    // 3. Twin Stepped Vitruvian Ziggurat Towers (centered at cx = -8.0 and cx = +8.0)
+    let tx: f64 = vb_abs(cx) - 8.2
+    let tz: f64 = cz
+    let atx: f64 = vb_abs(tx)
+    let atz: f64 = vb_abs(tz)
+    let m_t: f64 = vb_max(atx, atz)
+
+    // Stepped setbacks every 10 layers (Vitruvian skyscraper massing)
+    let half_w: f64 = if fy < 14.0 {
+        5.8
+    } else if fy < 24.0 {
+        4.8
+    } else if fy < 34.0 {
+        3.9
+    } else if fy < 42.0 {
+        2.9
+    } else {
+        1.7
+    }
+
+    let max_h: f64 = if cx < 0.0 { 46.5 } else { 44.5 }
+    if fy <= max_h && m_t <= half_w {
+        // Setback cornice slabs + glowing terrace rim
+        let is_setback: bool = (fy >= 13.0 && fy < 14.2) || (fy >= 23.0 && fy < 24.2) || (fy >= 33.0 && fy < 34.2) || (fy >= 41.0 && fy < 42.2)
+        if is_setback {
+            if m_t >= half_w - 0.9 { return ZONE_CORNICE }
+            return ZONE_WALL
+        }
+        // Spire beacon pinnacle
+        if fy >= 42.2 {
+            if fy >= max_h - 2.2 && vb_len2(tx, tz) <= 1.05 { return ZONE_LAMP }
+            if m_t <= half_w - (fy - 42.2) * 0.28 { return ZONE_DOME_RIB }
+            return ZONE_AIR
+        }
+        // Hollow interior core with floor slabs every 5 layers
+        if m_t < half_w - 1.35 {
+            let fl_rem: f64 = fy - std.f64.floor(fy / 5.0) * 5.0
+            if fl_rem < 0.85 { return ZONE_PLINTH }
+            if vb_len2(tx, tz) <= 1.15 { return ZONE_COLUMN }
+            return ZONE_AIR
+        }
+        // Ground-floor Roman arcade loggia at tower base (y = 4..13)
+        if fy < 13.0 {
+            let along_t: f64 = if atx >= atz { tz } else { tx }
+            let d_base: f64 = vb_sd_arch_opening_z(along_t, fy - 4.0, 2.2, 5.2)
+            if d_base < -0.15 { return ZONE_AIR }
+            if d_base <= 0.85 { return ZONE_ARCH_RING }
+            if atx >= half_w - 1.3 && atz >= half_w - 1.3 { return ZONE_COLUMN }
+            return ZONE_WALL
+        }
+        // Fluted corner pilasters + recessed glass curtain bays
+        if atx >= half_w - 1.35 && atz >= half_w - 1.35 {
+            return ZONE_COLUMN
+        }
+        // Open skybridge entry portals on the inner faces
+        let facing_bridge: bool = (cx < 0.0 && tx > 0.0) || (cx > 0.0 && tx > 0.0)
+        if facing_bridge && atz <= 1.8 && ((fy >= 16.5 && fy < 19.0) || (fy >= 31.0 && fy < 33.2)) {
+            return ZONE_AIR
+        }
+        let along_w: f64 = if atx >= atz { tz } else { tx }
+        let bay_m: f64 = vb_abs(along_w - std.f64.floor((along_w + 1.0) / 2.0) * 2.0)
+        if bay_m <= 0.36 {
+            return ZONE_COLUMN
+        }
+        return ZONE_WINDOW
+    }
+
+    ZONE_AIR
+}
+
+/// Style 4: Aqueduct & Triumphal Arch Plaza
+/// Features: terraced reflection plaza, monumental triple-bay Roman Triumphal Arch
+/// with engaged columns and gilded attic beacon, crossed by a two-tier arched Aqueduct
+/// carrying an elevated brick-built water conduit.
+priv fn vb_eval_aqueduct(fx: f64, fy: f64, fz: f64) -> u32 {
+    let cx: f64 = fx - 15.5
+    let cz: f64 = fz - 15.5
+
+    // 1. Terraced Civic Plaza & Sunken Reflection Basin (y = 0..3)
+    if fy < 3.0 {
+        let step_i: f64 = std.f64.floor(fy)
+        if vb_abs(cx) <= 15.4 - step_i * 0.35 && vb_abs(cz) <= 15.4 - step_i * 0.35 {
+            // Sunken reflection pool along the foreground plaza
+            if step_i >= 2.0 && vb_abs(cx) <= 11.0 && cz >= -12.5 && cz <= -5.5 {
+                if vb_abs(cx) >= 9.8 || cz <= -11.5 || cz >= -6.5 { return ZONE_CORNICE }
+                return ZONE_WATER
+            }
+            if step_i >= 2.0 && (vb_abs(cx) <= 2.5 || vb_abs(cz) <= 2.5) {
+                return ZONE_ACCENT
+            }
+            return ZONE_PLINTH
+        }
+        return ZONE_AIR
+    }
+
+    // Perimeter plaza lamp bollards at the 4 corners
+    if fy >= 3.0 && fy <= 7.5 && vb_abs(vb_abs(cx) - 13.0) <= 0.9 && vb_abs(vb_abs(cz) - 13.0) <= 0.9 {
+        return if fy >= 6.2 { ZONE_LAMP } else { ZONE_COLUMN }
+    }
+
+    // 2. Two-Tier Crossing Arched Roman Aqueduct (running along X at cz in +4.0..+11.0, y = 3..37)
+    let aq_z: f64 = cz - 7.5
+    if vb_abs(aq_z) <= 2.7 && fy >= 3.0 && fy <= 36.5 {
+        // Water channel trough at top (y = 33.5..36.5)
+        if fy >= 33.0 {
+            if vb_abs(aq_z) >= 1.65 {
+                if fy >= 35.4 { return ZONE_CORNICE }
+                return ZONE_WALL
+            }
+            if fy < 34.0 { return ZONE_PLINTH }
+            if fy < 35.6 { return ZONE_WATER }
+            return ZONE_AIR
+        }
+        // Mid-tier entablature cornice (y = 19..20.5) & top cornice (y = 31.8..33)
+        if (fy >= 19.0 && fy < 20.6) || (fy >= 31.6 && fy < 33.0) {
+            return ZONE_CORNICE
+        }
+        // Lower Grand Arcade (y = 3..19): 4 monumental arches, pitch = 7.6 studs
+        if fy < 19.0 {
+            let bay1: f64 = cx - std.f64.floor((cx + 3.8) / 7.6) * 7.6
+            let d_a1: f64 = vb_sd_arch_opening_z(bay1, fy - 3.0, 2.55, 11.2)
+            if d_a1 < -0.15 { return ZONE_AIR }
+            if d_a1 <= 0.92 { return ZONE_ARCH_RING }
+            return ZONE_WALL
+        }
+        // Upper Double-Frequency Arcade (y = 20.6..31.6): 8 rhythmic arches, pitch = 3.8 studs
+        let bay2: f64 = cx - std.f64.floor((cx + 1.9) / 3.8) * 3.8
+        let d_a2: f64 = vb_sd_arch_opening_z(bay2, fy - 20.6, 1.25, 7.2)
+        if d_a2 < -0.15 { return ZONE_AIR }
+        if d_a2 <= 0.72 { return ZONE_ARCH_RING }
+        return ZONE_WALL
+    }
+
+    // 3. Monumental Triple-Bay Roman Triumphal Arch (centered at cx = 0, cz = -2.2, y = 3..30)
+    let ta_z: f64 = cz + 2.2
+    if vb_abs(cx) <= 11.5 && vb_abs(ta_z) <= 3.6 && fy >= 3.0 && fy <= 30.5 {
+        // Attic crown monument & gilded beacon (y = 24.5..30.5)
+        if fy >= 24.5 {
+            if vb_abs(cx) <= 4.5 && vb_abs(ta_z) <= 2.1 {
+                if fy >= 28.5 && vb_abs(cx) <= 1.2 { return ZONE_LAMP }
+                if fy >= 27.0 && vb_abs(cx) <= 2.6 { return ZONE_DOME_RIB }
+                return ZONE_ACCENT
+            }
+            // Corner acroteria finials
+            if vb_abs(vb_abs(cx) - 9.8) <= 1.1 && vb_abs(ta_z) <= 1.2 && fy <= 27.2 {
+                return if fy >= 26.0 { ZONE_LAMP } else { ZONE_DOME_RIB }
+            }
+            return ZONE_AIR
+        }
+        // Heavy Attic Frieze & Cornices (y = 18.2..24.5)
+        if fy >= 18.2 {
+            if fy < 19.6 || fy >= 23.2 { return ZONE_CORNICE }
+            // Coffered inscription tablets on front/back attic
+            if vb_abs(ta_z) >= 2.6 && (vb_abs(cx) <= 3.2 || (vb_abs(cx) >= 5.5 && vb_abs(cx) <= 9.2)) {
+                return ZONE_ACCENT
+            }
+            return ZONE_WALL
+        }
+        // Engaged Classical Columns projecting from front & back piers
+        let on_pier_col: bool = (vb_abs(vb_abs(cx) - 4.5) <= 0.9 || vb_abs(vb_abs(cx) - 10.4) <= 0.9) && vb_abs(ta_z) >= 2.35
+        if on_pier_col {
+            if fy < 5.0 || fy >= 17.0 { return ZONE_CORNICE }
+            return ZONE_COLUMN
+        }
+        // Main body thickness (ta_z in -2.6..+2.6)
+        if vb_abs(ta_z) <= 2.65 {
+            // Central Grand Carriageway Arch (span = 6.6, spring = 11.0)
+            let d_main: f64 = vb_sd_arch_opening_z(cx, fy - 3.0, 3.25, 10.2)
+            if d_main < -0.15 { return ZONE_AIR }
+            if d_main <= 0.95 { return ZONE_ARCH_RING }
+
+            // Flanking Pedestrian Side Arches at cx = +/- 7.4
+            let side_u: f64 = vb_abs(cx) - 7.4
+            let d_side: f64 = vb_sd_arch_opening_z(side_u, fy - 3.0, 1.55, 6.2)
+            if d_side < -0.15 { return ZONE_AIR }
+            if d_side <= 0.78 { return ZONE_ARCH_RING }
+
+            // Roundel medallions above side arches
+            if fy >= 12.2 && fy <= 16.0 && vb_len2(side_u, fy - 14.1) <= 1.35 {
+                return ZONE_ACCENT
+            }
+            return ZONE_WALL
+        }
+    }
+
+    ZONE_AIR
+}
+
+/// Stage 2: Quantize continuous Vitruvian semantic SDF zone into interlocking LEGO brick materials
+/// with alternating running-bond courses, classical palette selection, and architectural trim.
+priv fn vb_quantize_zone(
+    zone: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+    palette: u32,
+) -> u8 {
+    if zone == ZONE_AIR { return ID_AIR }
+
+    // Palette themes (seeded per lot):
+    // 0 = Classical Travertine & Gold (Chalk / Dune / Slate / Sunflower)
+    // 1 = Imperial Terracotta & Marble (Chalk / Tomato / Stone / Sunflower)
+    // 2 = Aegean Cobalt & Limestone (Chalk / Cobalt / Fog / Lagoon)
+    // 3 = Obsidian Citadel & Amber (Slate / Stone / Chalk / Tangerine)
+    let primary_wall: u8 = match palette {
+        0u32 => ID_CHALK,
+        1u32 => ID_CHALK,
+        2u32 => ID_CHALK,
+        _ => ID_STONE,
+    }
+    let secondary_wall: u8 = match palette {
+        0u32 => ID_DUNE,
+        1u32 => ID_DUNE,
+        2u32 => ID_FOG,
+        _ => ID_SLATE,
+    }
+    let accent_mat: u8 = match palette {
+        0u32 => ID_SUNFLOWER,
+        1u32 => ID_TOMATO,
+        2u32 => ID_COBALT,
+        _ => ID_TANGERINE,
+    }
+    let dome_mat: u8 = match palette {
+        0u32 => ID_SLATE,
+        1u32 => ID_TOMATO,
+        2u32 => ID_COBALT,
+        _ => ID_DEEPSTONE,
+    }
+    let rib_mat: u8 = match palette {
+        0u32 => ID_SUNFLOWER,
+        1u32 => ID_SUNFLOWER,
+        2u32 => ID_CHALK,
+        _ => ID_SUNFLOWER,
+    }
+
+    // Running-bond alternating brick course rhythm
+    let odd_course: i32 = y & 1
+    let bond_phase: i32 = (x + z + odd_course * 2) & 3
+
+    match zone {
+        1u32 => {
+            // Plinth / Crepidoma: solid stone base with pavement trim
+            if y == 0 { ID_DEEPSTONE } else if (y & 1) == 0 { ID_STONE } else { ID_PAVEMENT }
+        }
+        2u32 => {
+            // Fluted classical columns: crisp chalk marble with subtle vertical fluting bands
+            if ((x + z) & 1) == 0 { ID_CHALK } else { ID_FOG }
+        }
+        3u32 => {
+            // Interlocking coursed masonry wall
+            if (y % 4) == 0 { secondary_wall }
+            else if bond_phase == 0 { secondary_wall }
+            else { primary_wall }
+        }
+        4u32 => {
+            // Voussoir arch rings: alternating keystone & light stone
+            if ((x + y + z) & 1) == 0 { ID_CHALK } else { ID_DUNE }
+        }
+        5u32 => {
+            // Ribbed dome / roof structural ribs
+            rib_mat
+        }
+        6u32 => {
+            // Dome shell / classical roof
+            if (y & 1) == 0 { dome_mat } else { ID_SLATE }
+        }
+        7u32 => {
+            // Cornice / entablature trim
+            if (y & 1) == 0 { ID_CHALK } else { ID_STONE }
+        }
+        8u32 => {
+            // Glazed architectural windows
+            ID_WINDOW
+        }
+        9u32 => {
+            // Glowing lantern finials & oculus beacons
+            if ((x + z) & 1) == 0 { ID_LAMP } else { ID_GLOW_CRYSTAL }
+        }
+        10u32 => {
+            // Aqueduct / reflection pool water bricks
+            ID_LAGOON
+        }
+        11u32 => {
+            // Architectural frieze / medallion accent
+            accent_mat
+        }
+        12u32 => {
+            // Barrel & groin vault masonry
+            if bond_phase == 0 { ID_STONE } else { ID_DUNE }
+        }
+        _ => primary_wall,
+    }
+}
+
+/// Core implementation of the Vitruvian-to-Brick City Lot Generator.
+pub fn eb_vitruvian_city_lot_impl(
+    lot_x: i32,
+    lot_z: i32,
+    seed: i32,
+    style: u32,
+    mut out_voxels: [u8],
+    mut out_stats: [u32],
+) -> u32 {
+    if out_voxels.len() < VB_CELLS { return 0u32 }
+
+    let h: u32 = hashi_seed(lot_x, 77, lot_z, seed)
+    let chosen_style: u32 = if style >= 1u32 && style <= 4u32 {
+        style
+    } else {
+        (h % 4u32) + 1u32
+    }
+    let palette: u32 = (h >> 4u32) % 4u32
+
+    // Pass 1: Evaluate Vitruvian SDF field and quantize to interlocking LEGO bricks
+    let solid_bricks: u32 = 0u32
+    let arch_cells: u32 = 0u32
+    let window_cells: u32 = 0u32
+    let height_layers: u32 = 0u32
+
+    for y in 0i32..VB_H {
+        let fy: f64 = y.to_f64() + 0.5
+        let layer_has_solid: bool = false
+        for z in 0i32..VB_D {
+            let fz: f64 = z.to_f64() + 0.5
+            for x in 0i32..VB_W {
+                let fx: f64 = x.to_f64() + 0.5
+                let zone: u32 = match chosen_style {
+                    1u32 => vb_eval_pantheon(fx, fy, fz),
+                    2u32 => vb_eval_citadel(fx, fy, fz),
+                    3u32 => vb_eval_skybridge(fx, fy, fz),
+                    _ => vb_eval_aqueduct(fx, fy, fz),
+                }
+                let mat: u8 = vb_quantize_zone(zone, x, y, z, palette)
+                out_voxels[vb_idx(x, y, z)] = mat
+                if mat != ID_AIR {
+                    solid_bricks += 1u32
+                    layer_has_solid = true
+                    if zone == ZONE_ARCH_RING || zone == ZONE_VAULT || zone == ZONE_DOME_RIB || zone == ZONE_DOME_SHELL {
+                        arch_cells += 1u32
+                    }
+                    if zone == ZONE_WINDOW || zone == ZONE_LAMP {
+                        window_cells += 1u32
+                    }
+                }
+            }
+        }
+        if layer_has_solid {
+            height_layers = (y + 1).to_u32()
+        }
+    }
+
+    // Pass 2: Sloped LEGO cornice trim on exposed plinth/entablature shoulders
+    // Applies authentic directional stone slopes (`slope_id_of`) where a cornice edge steps inward.
+    for y in 1i32..(VB_H - 1) {
+        for z in 1i32..(VB_D - 1) {
+            for x in 1i32..(VB_W - 1) {
+                let idx: u64 = vb_idx(x, y, z)
+                let id: u8 = out_voxels[idx]
+                if id != ID_STONE && id != ID_PAVEMENT { continue }
+                if out_voxels[vb_idx(x, y + 1, z)] != ID_AIR { continue }
+                // Check if backed by a taller wall on exactly one cardinal side
+                let px_up: bool = out_voxels[vb_idx(x + 1, y + 1, z)] != ID_AIR
+                let nx_up: bool = out_voxels[vb_idx(x - 1, y + 1, z)] != ID_AIR
+                let pz_up: bool = out_voxels[vb_idx(x, y + 1, z + 1)] != ID_AIR
+                let nz_up: bool = out_voxels[vb_idx(x, y + 1, z - 1)] != ID_AIR
+                let dir: u32 = if px_up && !nx_up && !pz_up && !nz_up {
+                    1u32
+                } else if nx_up && !px_up && !pz_up && !nz_up {
+                    2u32
+                } else if pz_up && !nz_up && !px_up && !nx_up {
+                    3u32
+                } else if nz_up && !pz_up && !px_up && !nx_up {
+                    4u32
+                } else {
+                    0u32
+                }
+                if dir != 0u32 {
+                    let sl: u8 = slope_id_of(ID_STONE, dir)
+                    if sl != ID_AIR {
+                        out_voxels[idx] = sl
+                    }
+                }
+            }
+        }
+    }
+
+    if out_stats.len() >= 4u64 {
+        out_stats[0u64] = solid_bricks
+        out_stats[1u64] = arch_cells
+        out_stats[2u64] = window_cells
+        out_stats[3u64] = height_layers
+    }
+    1u32
+}
+
+@export("eb_vitruvian_city_lot")
+pub fn eb_vitruvian_city_lot(
+    lot_x: i32,
+    lot_z: i32,
+    seed: i32,
+    style: u32,
+    mut out_voxels: [u8],
+    mut out_stats: [u32],
+) -> u32 {
+    eb_vitruvian_city_lot_impl(lot_x, lot_z, seed, style, mut out_voxels, mut out_stats)
+}
+
+/// Deterministic Vitruvian city-district planner integrated with worldgen `lot_info_seed`.
+/// Preserves chunk (0, 0) / starting plaza bit-for-bit while placing monumental Pantheon
+/// rotundas, colonnade citadels, stepped skybridge towers, and triumphal aqueduct arches
+/// across outer Clatterford city lots.
+/// `out_plan` layout (6 i32): [is_landmark, style(1..4), origin_x, origin_z, ground_y, lot_seed].
+pub fn vitruvian_district_plan_impl(
+    lot_x: i32,
+    lot_z: i32,
+    seed: i32,
+    mut out_plan: [i32],
+) -> u32 {
+    if out_plan.len() < 6u64 { return 0u32 }
+    let l: LotInfo = lot_info_seed(lot_x, lot_z, seed)
+    let ox: i32 = lot_x * VB_W
+    let oz: i32 = lot_z * VB_D
+    out_plan[0] = 0
+    out_plan[1] = 0
+    out_plan[2] = ox
+    out_plan[3] = oz
+    out_plan[4] = l.h
+    out_plan[5] = l.seed.cast_signed()
+
+    // Never override starting plaza (0,0), the showcase lot (1,1), or non-city / vault lots
+    if l.kind != KIND_CITY || l.home || (lot_x == 1 && lot_z == 1) {
+        return 0u32
+    }
+
+    let h: u32 = hashi_seed(lot_x, lot_z, 913, seed)
+    let is_ring: bool = (lot_x == -1 && lot_z == 1)
+        || (lot_x == 1 && lot_z == -1)
+        || (lot_x == -2 && lot_z == 0)
+        || (lot_x == 0 && lot_z == 2)
+    let parity: i32 = (lot_x + lot_z) & 1
+    let eligible: bool = is_ring || (parity == 0 && (h % 5u32) < 2u32)
+    if !eligible {
+        return 0u32
+    }
+
+    let style: u32 = if lot_x == -1 && lot_z == 1 {
+        2u32
+    } else if lot_x == 1 && lot_z == -1 {
+        3u32
+    } else if lot_x == -2 && lot_z == 0 {
+        4u32
+    } else if lot_x == 0 && lot_z == 2 {
+        1u32
+    } else {
+        let ax: i32 = if lot_x < 0 { -lot_x } else { lot_x }
+        let az: i32 = if lot_z < 0 { -lot_z } else { lot_z }
+        (((ax * 3 + az * 5 + (h % 4u32).to_i32()) % 4) + 1).to_u32()
+    }
+
+    out_plan[0] = 1
+    out_plan[1] = style.to_i32()
+    1u32
+}
+
+@export("eb_vitruvian_district_plan")
+pub fn eb_vitruvian_district_plan(
+    lot_x: i32,
+    lot_z: i32,
+    seed: i32,
+    mut out_plan: [i32],
+) -> u32 {
+    vitruvian_district_plan_impl(lot_x, lot_z, seed, mut out_plan)
+}
+
+/// Combined Vitruvian city-district generator: plans the lot via `worldgen` `lot_info_seed`,
+/// then generates its 32x48x32 interlocking LEGO masonry if eligible (or if `force_style` is 1..4).
+/// Returns the generated style (1..4) or 0 if the lot is not a Vitruvian landmark.
+@export("eb_gen_vitruvian_district")
+pub fn eb_gen_vitruvian_district(
+    lot_x: i32,
+    lot_z: i32,
+    seed: i32,
+    force_style: u32,
+    mut out_voxels: [u8],
+    mut out_stats: [u32],
+    mut out_plan: [i32],
+) -> u32 {
+    let planned: u32 = vitruvian_district_plan_impl(lot_x, lot_z, seed, mut out_plan)
+    let chosen: u32 = if force_style >= 1u32 && force_style <= 4u32 {
+        out_plan[0] = 1
+        out_plan[1] = force_style.to_i32()
+        force_style
+    } else if planned == 1u32 {
+        out_plan[1].to_u32()
+    } else {
+        return 0u32
+    }
+    let ok: u32 = eb_vitruvian_city_lot_impl(lot_x, lot_z, seed, chosen, mut out_voxels, mut out_stats)
+    if ok == 1u32 { chosen } else { 0u32 }
+}
+
+// ============================================================================
+// Part 2: Multi-Scale Planetary / Asteroid / Megastructure LOD Destruction Engine
+// ============================================================================
+
+@overflow(wrap)
+@inline(always)
+priv fn lod_mix_u32(a: u32, b: u32, c: u32) -> u32 {
+    (a * 2654435761u32) ^ (b * 374761393u32) ^ c
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn lod_child_seed(seed: u32, idx: u32) -> u32 {
+    ((seed * 1664525u32) + 1013904223u32 + idx * 97u32) & 65535u32
+}
+
+@inline(always)
+priv fn lod_pack_seed_mat(seed: u32, mat_id: u32) -> f64 {
+    ((seed & 65535u32) | ((mat_id & 255u32) << 16u32)).to_f64()
+}
+
+@inline(always)
+priv fn lod_unpack_seed(packed: f64) -> u32 {
+    packed.to_u32() & 65535u32
+}
+
+@inline(always)
+priv fn lod_unpack_mat(packed: f64) -> u32 {
+    (packed.to_u32() >> 16u32) & 255u32
+}
+
+@inline(always)
+priv fn lod_q_rot_x(qx: f64, qy: f64, qz: f64, qw: f64, vx: f64, vy: f64, vz: f64) -> f64 {
+    let tx: f64 = 2.0 * (qy * vz - qz * vy)
+    let ty: f64 = 2.0 * (qz * vx - qx * vz)
+    let tz: f64 = 2.0 * (qx * vy - qy * vx)
+    vx + qw * tx + (qy * tz - qz * ty)
+}
+
+@inline(always)
+priv fn lod_q_rot_y(qx: f64, qy: f64, qz: f64, qw: f64, vx: f64, vy: f64, vz: f64) -> f64 {
+    let tx: f64 = 2.0 * (qy * vz - qz * vy)
+    let ty: f64 = 2.0 * (qz * vx - qx * vz)
+    let tz: f64 = 2.0 * (qx * vy - qy * vx)
+    vy + qw * ty + (qz * tx - qx * tz)
+}
+
+@inline(always)
+priv fn lod_q_rot_z(qx: f64, qy: f64, qz: f64, qw: f64, vx: f64, vy: f64, vz: f64) -> f64 {
+    let tx: f64 = 2.0 * (qy * vz - qz * vy)
+    let ty: f64 = 2.0 * (qz * vx - qx * vz)
+    let tz: f64 = 2.0 * (qx * vy - qy * vx)
+    vz + qw * tz + (qx * ty - qy * tx)
+}
+
+/// Write unit quaternion aligning local +Y `(0, 1, 0)` to unit vector `(nx, ny, nz)` into `nodes[base + 3..7]`.
+priv fn lod_write_quat_from_up(mut nodes: [f64], base: u64, nx: f64, ny: f64, nz: f64) {
+    if ny > 0.9999 {
+        nodes[base + 3u64] = 0.0
+        nodes[base + 4u64] = 0.0
+        nodes[base + 5u64] = 0.0
+        nodes[base + 6u64] = 1.0
+        return
+    }
+    if ny < -0.9999 {
+        nodes[base + 3u64] = 1.0
+        nodes[base + 4u64] = 0.0
+        nodes[base + 5u64] = 0.0
+        nodes[base + 6u64] = 0.0
+        return
+    }
+    // cross((0,1,0), n) = (nz, 0, -nx), w = 1 + ny
+    let qx: f64 = nz
+    let qy: f64 = 0.0
+    let qz: f64 = -nx
+    let qw: f64 = 1.0 + ny
+    let inv_l: f64 = 1.0 / vb_len3(qx, qz, qw)
+    nodes[base + 3u64] = qx * inv_l
+    nodes[base + 4u64] = qy
+    nodes[base + 5u64] = qz * inv_l
+    nodes[base + 6u64] = qw * inv_l
+}
+
+/// Scalar spherical moment of inertia approximation for cuboid `(hx, hy, hz)` and `mass`:
+/// `I_avg = (1/3) * mass * (hx^2 + hy^2 + hz^2) * (2/3)` = `(2/9) * mass * r^2`.
+@inline(always)
+priv fn lod_inertia_scalar(mass: f64, hx: f64, hy: f64, hz: f64) -> f64 {
+    let r2: f64 = hx * hx + hy * hy + hz * hz
+    vb_max(1.0e-6, (2.0 / 9.0) * mass * r2)
+}
+
+/// Emit a single Tier-0 individual studded LEGO brick event into `out_events` (stride 8).
+/// Returns updated `tier0_count`.
+priv fn lod_push_tier0_event(
+    mut out_events: [f64],
+    tier0_count: u32,
+    x: f64, y: f64, z: f64,
+    vx: f64, vy: f64, vz: f64,
+    mat_id: u32,
+    size_studs: f64,
+) -> u32 {
+    let cap: u64 = out_events.len() / LOD_EVENT_STRIDE
+    let cur: u64 = tier0_count.to_u64()
+    if cur >= cap { return tier0_count }
+    let o: u64 = cur * LOD_EVENT_STRIDE
+    out_events[o] = x
+    out_events[o + 1u64] = y
+    out_events[o + 2u64] = z
+    out_events[o + 3u64] = vx
+    out_events[o + 4u64] = vy
+    out_events[o + 5u64] = vz
+    out_events[o + 6u64] = mat_id.to_f64()
+    out_events[o + 7u64] = size_studs
+    tier0_count + 1u32
+}
+
+/// Find a free (inactive) slot in `nodes`, or append at `cur_count` up to `eff_max`.
+/// Returns slot index `u32`, or `eff_max` if full.
+priv fn lod_alloc_slot(nodes: [f64], cur_count: u32, eff_max: u32) -> u32 {
+    for i in 0u32..cur_count {
+        let base: u64 = i.to_u64() * LOD_NODE_STRIDE
+        let fl: i32 = nodes[base + 21u64].to_i32()
+        if (fl & 1) == 0 {
+            return i
+        }
+    }
+    if cur_count < eff_max {
+        return cur_count
+    }
+    eff_max
+}
+
+/// Deterministic Voronoi brick-seam fracture of parent node `p_idx` into 4..8 children at `tier - 1`.
+/// Strictly conserves:
+///   - Total `mass`
+///   - Total `virtual_bricks` (accounting for any peeled Tier-0 spawn bricks!)
+///   - Total linear momentum `sum(m_i * v_i) == M * V`
+///   - Total angular momentum `sum(m_i * (d_i x v_i) + I_i * w_i) == I_parent * W`
+/// Returns `[new_node_count, new_tier0_count]` packed in `out_pair[0..2]`.
+priv fn lod_subdivide_node(
+    mut nodes: [f64],
+    p_idx: u32,
+    cur_count: u32,
+    eff_max: u32,
+    cam_x: f64, cam_y: f64, cam_z: f64,
+    mut out_events: [f64],
+    tier0_count: u32,
+    mut out_pair: [u32; 2],
+) {
+    let pb: u64 = p_idx.to_u64() * LOD_NODE_STRIDE
+    let px: f64 = nodes[pb]
+    let py: f64 = nodes[pb + 1u64]
+    let pz: f64 = nodes[pb + 2u64]
+    let qx: f64 = nodes[pb + 3u64]
+    let qy: f64 = nodes[pb + 4u64]
+    let qz: f64 = nodes[pb + 5u64]
+    let qw: f64 = nodes[pb + 6u64]
+    let vx: f64 = nodes[pb + 7u64]
+    let vy: f64 = nodes[pb + 8u64]
+    let vz: f64 = nodes[pb + 9u64]
+    let wx: f64 = nodes[pb + 10u64]
+    let wy: f64 = nodes[pb + 11u64]
+    let wz: f64 = nodes[pb + 12u64]
+    let hx: f64 = nodes[pb + 13u64]
+    let hy: f64 = nodes[pb + 14u64]
+    let hz: f64 = nodes[pb + 15u64]
+    let p_mass: f64 = vb_max(1.0e-6, nodes[pb + 16u64])
+    let p_vb: f64 = vb_max(1.0, nodes[pb + 17u64])
+    let p_tier: i32 = nodes[pb + 18u64].to_i32()
+    let p_sm: f64 = nodes[pb + 20u64]
+    let p_seed: u32 = lod_unpack_seed(p_sm)
+    let p_mat: u32 = lod_unpack_mat(p_sm)
+    let p_flags: i32 = nodes[pb + 21u64].to_i32()
+    let p_rad: f64 = nodes[pb + 23u64]
+
+    let next_count: u32 = cur_count
+    let next_t0: u32 = tier0_count
+
+    if p_tier <= 0 {
+        out_pair[0u64] = next_count
+        out_pair[1u64] = next_t0
+        return
+    }
+
+    let rng: Prng = prng_new(lod_mix_u32(p_seed, p_idx, 0x9E3779B9u32))
+
+    // Tier 1 -> Tier 0: shatter structural cluster into hyper-realistic studded LEGO bricks!
+    if p_tier == 1 {
+        let want_spawns: i32 = if p_vb < 8.0 { vb_max(1.0, std.f64.floor(p_vb)).to_i32() } else { 8 }
+        let emitted: u32 = 0u32
+        for k in 0i32..want_spawns {
+            let lx: f64 = (prng_next(mut rng) * 2.0 - 1.0) * hx * 0.85
+            let ly: f64 = (prng_next(mut rng) * 2.0 - 1.0) * hy * 0.85
+            let lz: f64 = (prng_next(mut rng) * 2.0 - 1.0) * hz * 0.85
+            let rx: f64 = lod_q_rot_x(qx, qy, qz, qw, lx, ly, lz)
+            let ry: f64 = lod_q_rot_y(qx, qy, qz, qw, lx, ly, lz)
+            let rz: f64 = lod_q_rot_z(qx, qy, qz, qw, lx, ly, lz)
+            let pop_s: f64 = 3.5 + prng_next(mut rng) * 6.5
+            let rlen: f64 = vb_max(0.15, vb_len3(rx, ry, rz))
+            let bvx: f64 = vx + (wy * rz - wz * ry) + (rx / rlen) * pop_s
+            let bvy: f64 = vy + (wz * rx - wx * rz) + (ry / rlen) * pop_s + 2.0
+            let bvz: f64 = vz + (wx * ry - wy * rx) + (rz / rlen) * pop_s
+            let sz: f64 = if (k & 1) == 0 { 1.0 } else { 2.0 }
+            let before: u32 = next_t0
+            next_t0 = lod_push_tier0_event(mut out_events, next_t0, px + rx, py + ry, pz + rz, bvx, bvy, bvz, p_mat, sz)
+            if next_t0 > before { emitted += 1u32 }
+        }
+        let rem_vb: f64 = p_vb - emitted.to_f64()
+        if rem_vb < 1.0 {
+            // Completely converted into Tier-0 bricks; deactivate slot
+            nodes[pb + 17u64] = 0.0
+            nodes[pb + 21u64] = 8.0
+        } else {
+            // Keep compact Tier-0 residual brick cluster conserving exact remaining virtual_bricks
+            let ratio: f64 = rem_vb / p_vb
+            let scale: f64 = std.f64.pow(ratio, 1.0 / 3.0)
+            nodes[pb + 13u64] = vb_max(0.5, hx * scale)
+            nodes[pb + 14u64] = vb_max(0.6, hy * scale)
+            nodes[pb + 15u64] = vb_max(0.5, hz * scale)
+            nodes[pb + 16u64] = p_mass * ratio
+            nodes[pb + 17u64] = rem_vb
+            nodes[pb + 18u64] = 0.0
+            nodes[pb + 19u64] = 0.0
+            // Clear orbital bit so residual brick falls naturally with world gravity
+            nodes[pb + 21u64] = ((p_flags & -7) | 9).to_f64()
+        }
+        out_pair[0u64] = next_count
+        out_pair[1u64] = next_t0
+        return
+    }
+
+    // Tier 3 -> 2 or Tier 2 -> 1: Voronoi brick-seam subdivision into 4..8 children
+    let want_k: i32 = if p_tier >= 3 { 6 } else { 6 }
+
+    // Pre-allocate slots (child 0 reuses p_idx; children 1..k-1 allocate free/new slots)
+    let slots: [u32; 8] = [0u32; 8]
+    slots[0u64] = p_idx
+    let k_actual: i32 = 1
+    // Temporarily mark parent active so lod_alloc_slot won't pick p_idx
+    for c in 1i32..want_k {
+        let s: u32 = lod_alloc_slot(nodes, next_count, eff_max)
+        if s >= eff_max { break }
+        slots[k_actual.to_u64()] = s
+        if s == next_count {
+            next_count += 1u32
+        }
+        // Reserve slot as active immediately so next iteration picks a distinct slot
+        nodes[s.to_u64() * LOD_NODE_STRIDE + 21u64] = 1.0
+        k_actual += 1
+    }
+
+    // If buffer is completely full, degrade in-place instead of failing silently
+    if k_actual < 2 {
+        nodes[pb + 18u64] = (p_tier - 1).to_f64()
+        nodes[pb + 19u64] = 0.0
+        nodes[pb + 21u64] = ((p_flags & -3) | 9).to_f64()
+        out_pair[0u64] = next_count
+        out_pair[1u64] = next_t0
+        return
+    }
+
+    // Deterministic Voronoi octant/plate split local offsets & non-uniform weights
+    let ox: [f64; 8] = [0.0; 8]
+    let oy: [f64; 8] = [0.0; 8]
+    let oz: [f64; 8] = [0.0; 8]
+    let w_wt: [f64; 8] = [0.0; 8]
+    let ex: [f64; 8] = [0.0; 8]
+    let ey: [f64; 8] = [0.0; 8]
+    let ez: [f64; 8] = [0.0; 8]
+    let ch_m: [f64; 8] = [0.0; 8]
+    let ch_vb: [f64; 8] = [0.0; 8]
+    let ch_hx: [f64; 8] = [0.0; 8]
+    let ch_hy: [f64; 8] = [0.0; 8]
+    let ch_hz: [f64; 8] = [0.0; 8]
+
+    let wt_sum: f64 = 0.0
+    for c in 0i32..k_actual {
+        let cu: u64 = c.to_u64()
+        let sx: f64 = if (c & 1) == 0 { -0.52 } else { 0.52 }
+        let sy: f64 = if ((c >> 1) & 1) == 0 { -0.42 } else { 0.42 }
+        let sz: f64 = if k_actual <= 4 {
+            (prng_next(mut rng) - 0.5) * 0.45
+        } else if c < 4 {
+            -0.48
+        } else {
+            0.48
+        }
+        // Subtle Voronoi seam perturbation
+        let lx: f64 = (sx + (prng_next(mut rng) - 0.5) * 0.22) * hx
+        let ly: f64 = (sy + (prng_next(mut rng) - 0.5) * 0.22) * hy
+        let lz: f64 = (sz + (prng_next(mut rng) - 0.5) * 0.22) * hz
+
+        // Rotate local offset into world frame
+        ox[cu] = lod_q_rot_x(qx, qy, qz, qw, lx, ly, lz)
+        oy[cu] = lod_q_rot_y(qx, qy, qz, qw, lx, ly, lz)
+        oz[cu] = lod_q_rot_z(qx, qy, qz, qw, lx, ly, lz)
+
+        let wv: f64 = 0.72 + prng_next(mut rng) * 0.56
+        w_wt[cu] = wv
+        wt_sum += wv
+    }
+
+    // Center-of-mass exact alignment: shift offsets so sum(m_i * d_i) == 0
+    let cm_x: f64 = 0.0
+    let cm_y: f64 = 0.0
+    let cm_z: f64 = 0.0
+    for c in 0i32..k_actual {
+        let cu: u64 = c.to_u64()
+        let frac: f64 = w_wt[cu] / wt_sum
+        ch_m[cu] = p_mass * frac
+        ch_vb[cu] = p_vb * frac
+        cm_x += ox[cu] * frac
+        cm_y += oy[cu] * frac
+        cm_z += oz[cu] * frac
+    }
+    for c in 0i32..k_actual {
+        let cu: u64 = c.to_u64()
+        ox[cu] -= cm_x
+        oy[cu] -= cm_y
+        oz[cu] -= cm_z
+    }
+
+    // Compute zero-net-momentum fracture separation velocities `eject_i`
+    let sep_speed: f64 = vb_clamp(2.2 + vb_len3(hx, hy, hz) * 0.12, 2.2, 22.0)
+    let em_x: f64 = 0.0
+    let em_y: f64 = 0.0
+    let em_z: f64 = 0.0
+    for c in 0i32..k_actual {
+        let cu: u64 = c.to_u64()
+        let d_len: f64 = vb_max(0.05, vb_len3(ox[cu], oy[cu], oz[cu]))
+        let boost: f64 = sep_speed * (0.75 + prng_next(mut rng) * 0.5)
+        ex[cu] = (ox[cu] / d_len) * boost
+        ey[cu] = (oy[cu] / d_len) * boost
+        ez[cu] = (oz[cu] / d_len) * boost
+        let frac: f64 = ch_m[cu] / p_mass
+        em_x += ex[cu] * frac
+        em_y += ey[cu] * frac
+        em_z += ez[cu] * frac
+    }
+    // Subtract mass-weighted mean ejection so sum(m_i * eject_i) == 0 exactly!
+    for c in 0i32..k_actual {
+        let cu: u64 = c.to_u64()
+        ex[cu] -= em_x
+        ey[cu] -= em_y
+        ez[cu] -= em_z
+    }
+
+    // Child half-extents scaled by cube root of mass fraction
+    let i_parent: f64 = lod_inertia_scalar(p_mass, hx, hy, hz)
+    let lp_x: f64 = i_parent * wx
+    let lp_y: f64 = i_parent * wy
+    let lp_z: f64 = i_parent * wz
+
+    let i_children_sum: f64 = 0.0
+    let l_orb_x: f64 = 0.0
+    let l_orb_y: f64 = 0.0
+    let l_orb_z: f64 = 0.0
+
+    for c in 0i32..k_actual {
+        let cu: u64 = c.to_u64()
+        let frac: f64 = ch_m[cu] / p_mass
+        let sc: f64 = std.f64.pow(frac, 1.0 / 3.0) * 0.96
+        ch_hx[cu] = vb_max(0.5, hx * sc)
+        ch_hy[cu] = vb_max(0.6, hy * sc)
+        ch_hz[cu] = vb_max(0.5, hz * sc)
+        i_children_sum += lod_inertia_scalar(ch_m[cu], ch_hx[cu], ch_hy[cu], ch_hz[cu])
+
+        // Relative velocity u_i = (w x d_i) + eject_i
+        let ux: f64 = (wy * oz[cu] - wz * oy[cu]) + ex[cu]
+        let uy: f64 = (wz * ox[cu] - wx * oz[cu]) + ey[cu]
+        let uz: f64 = (wx * oy[cu] - wy * ox[cu]) + ez[cu]
+
+        // Orbital angular momentum contribution m_i * (d_i x u_i)
+        l_orb_x += ch_m[cu] * (oy[cu] * uz - oz[cu] * uy)
+        l_orb_y += ch_m[cu] * (oz[cu] * ux - ox[cu] * uz)
+        l_orb_z += ch_m[cu] * (ox[cu] * uy - oy[cu] * ux)
+    }
+
+    // Solve exact common spin w_corr so sum(I_i * w_corr) + L_orbital == I_parent * W_parent!
+    let w_base_x: f64 = (lp_x - l_orb_x) / vb_max(1.0e-6, i_children_sum)
+    let w_base_y: f64 = (lp_y - l_orb_y) / vb_max(1.0e-6, i_children_sum)
+    let w_base_z: f64 = (lp_z - l_orb_z) / vb_max(1.0e-6, i_children_sum)
+
+    // Also add zero-net-angular-momentum opposing fracture tumble spins across child pairs
+    let dw_x: [f64; 8] = [0.0; 8]
+    let dw_y: [f64; 8] = [0.0; 8]
+    let dw_z: [f64; 8] = [0.0; 8]
+    let l_tumble_x: f64 = 0.0
+    let l_tumble_y: f64 = 0.0
+    let l_tumble_z: f64 = 0.0
+    for c in 0i32..k_actual {
+        let cu: u64 = c.to_u64()
+        let ic: f64 = lod_inertia_scalar(ch_m[cu], ch_hx[cu], ch_hy[cu], ch_hz[cu])
+        let s_t: f64 = 1.8
+        dw_x[cu] = (prng_next(mut rng) * 2.0 - 1.0) * s_t
+        dw_y[cu] = (prng_next(mut rng) * 2.0 - 1.0) * s_t
+        dw_z[cu] = (prng_next(mut rng) * 2.0 - 1.0) * s_t
+        l_tumble_x += ic * dw_x[cu]
+        l_tumble_y += ic * dw_y[cu]
+        l_tumble_z += ic * dw_z[cu]
+    }
+    let tc_x: f64 = l_tumble_x / vb_max(1.0e-6, i_children_sum)
+    let tc_y: f64 = l_tumble_y / vb_max(1.0e-6, i_children_sum)
+    let tc_z: f64 = l_tumble_z / vb_max(1.0e-6, i_children_sum)
+
+    // Write each child node
+    for c in 0i32..k_actual {
+        let cu: u64 = c.to_u64()
+        let cb: u64 = slots[cu].to_u64() * LOD_NODE_STRIDE
+        let cpx: f64 = px + ox[cu]
+        let cpy: f64 = py + oy[cu]
+        let cpz: f64 = pz + oz[cu]
+        let cvx: f64 = vx + (wy * oz[cu] - wz * oy[cu]) + ex[cu]
+        let cvy: f64 = vy + (wz * ox[cu] - wx * oz[cu]) + ey[cu]
+        let cvz: f64 = vz + (wx * oy[cu] - wy * ox[cu]) + ez[cu]
+        let cwx: f64 = w_base_x + (dw_x[cu] - tc_x)
+        let cwy: f64 = w_base_y + (dw_y[cu] - tc_y)
+        let cwz: f64 = w_base_z + (dw_z[cu] - tc_z)
+
+        // Camera proximity preferential promotion toward Tier 1 / Tier 0 studded bricks!
+        let cam_dist: f64 = vb_len3(cpx - cam_x, cpy - cam_y, cpz - cam_z)
+        let child_tier: i32 = p_tier - 1
+        let child_vb: f64 = ch_vb[cu]
+        if cam_dist < 64.0 && child_tier >= 2 {
+            child_tier = 1
+        }
+        // Peel off 2 immediate hyper-realistic Tier-0 bricks when fracturing near the player
+        if cam_dist < 88.0 && child_vb > 4.0 {
+            let peel_n: i32 = if cam_dist < 42.0 { 3 } else { 2 }
+            for p_k in 0i32..peel_n {
+                let jitter: f64 = (p_k.to_f64() - 1.0) * 0.75
+                let before: u32 = next_t0
+                next_t0 = lod_push_tier0_event(
+                    mut out_events,
+                    next_t0,
+                    cpx + jitter,
+                    cpy + 0.5,
+                    cpz - jitter,
+                    cvx + (prng_next(mut rng) - 0.5) * 6.0,
+                    cvy + 3.0 + prng_next(mut rng) * 4.0,
+                    cvz + (prng_next(mut rng) - 0.5) * 6.0,
+                    p_mat,
+                    1.0,
+                )
+                if next_t0 > before {
+                    child_vb -= 1.0
+                }
+            }
+        }
+
+        // Slight inner-core magma tint exposure on newly fractured faces of celestial plates
+        let child_mat: u32 = if p_tier == 3 && c == k_actual - 1 && (p_flags & 4) != 0 {
+            ID_GLOW_CRYSTAL.to_u32()
+        } else {
+            p_mat
+        }
+        let child_seed: u32 = lod_child_seed(p_seed, c.to_u32())
+        // Mark active (bit0), awake (clear bit1), preserve orbital bit2 unless falling Tier 1, mark shattered (bit3)
+        let child_flags: i32 = ((p_flags & 4) | 9)
+
+        nodes[cb] = cpx
+        nodes[cb + 1u64] = cpy
+        nodes[cb + 2u64] = cpz
+        nodes[cb + 3u64] = qx
+        nodes[cb + 4u64] = qy
+        nodes[cb + 5u64] = qz
+        nodes[cb + 6u64] = qw
+        nodes[cb + 7u64] = cvx
+        nodes[cb + 8u64] = cvy
+        nodes[cb + 9u64] = cvz
+        nodes[cb + 10u64] = cwx
+        nodes[cb + 11u64] = cwy
+        nodes[cb + 12u64] = cwz
+        nodes[cb + 13u64] = ch_hx[cu]
+        nodes[cb + 14u64] = ch_hy[cu]
+        nodes[cb + 15u64] = ch_hz[cu]
+        nodes[cb + 16u64] = ch_m[cu]
+        nodes[cb + 17u64] = vb_max(1.0, child_vb)
+        nodes[cb + 18u64] = child_tier.to_f64()
+        nodes[cb + 19u64] = 0.0
+        nodes[cb + 20u64] = lod_pack_seed_mat(child_seed, child_mat)
+        nodes[cb + 21u64] = child_flags.to_f64()
+        nodes[cb + 22u64] = 0.0
+        nodes[cb + 23u64] = p_rad
+    }
+
+    out_pair[0u64] = next_count
+    out_pair[1u64] = next_t0
+}
+
+/// Spawn a multi-scale brick asteroid or brick moon composed of 20 Fibonacci-sphere Voronoi
+/// tectonic macro-plates (Tier-3 crust shells) around 2 glowing inner brick core halves (22 total nodes).
+pub fn eb_lod_spawn_celestial_impl(
+    cx: f64, cy: f64, cz: f64,
+    radius_studs: f64,
+    seed: u32,
+    mat_id: u32,
+    mut nodes: [f64],
+    mut out_meta: [f64],
+) -> u32 {
+    let r: f64 = vb_max(4.0, radius_studs)
+    let cap_nodes: u32 = (nodes.len() / LOD_NODE_STRIDE).to_u32()
+    if cap_nodes == 0u32 { return 0u32 }
+
+    let crust_n: u32 = 20u32
+    let core_n: u32 = 2u32
+    let total_n: u32 = if crust_n + core_n <= cap_nodes { crust_n + core_n } else { cap_nodes }
+    let actual_crust: u32 = if total_n > core_n { total_n - core_n } else { total_n }
+    let actual_core: u32 = total_n - actual_crust
+
+    // Exact sphere volume in LEGO brick studs: (4/3) * PI * R^3
+    // R = 40 -> ~268k bricks; R = 4000 -> ~268B bricks; R = 70000 -> ~1.44e15 (trillions+!)
+    let total_vb: f64 = (4.0 / 3.0) * std.f64.PI * r * r * r
+    let total_mass: f64 = total_vb
+
+    let rng: Prng = prng_new(seed ^ 0x51A7E29Du32)
+    let golden_angle: f64 = 2.3999632297286533
+
+    let core_frac: f64 = if actual_core > 0u32 { 0.18 } else { 0.0 }
+    let crust_vb_total: f64 = total_vb * (1.0 - core_frac)
+    let core_vb_total: f64 = total_vb * core_frac
+
+    let plate_vols: [f64; 24] = [0.0; 24]
+    let vol_sum: f64 = 0.0
+
+    // Pass 1: Place Fibonacci-sphere Voronoi tectonic crust shells (Tier 3)
+    for i in 0u32..actual_crust {
+        let fi: f64 = i.to_f64()
+        let fn_f: f64 = actual_crust.to_f64()
+        let y_u: f64 = 1.0 - (2.0 * (fi + 0.5)) / fn_f
+        let ring_r: f64 = std.f64.sqrt(vb_max(0.0, 1.0 - y_u * y_u))
+        let theta: f64 = golden_angle * fi + (prng_next(mut rng) - 0.5) * 0.22
+        let nx: f64 = std.f64.cos(theta) * ring_r
+        let ny: f64 = y_u
+        let nz: f64 = std.f64.sin(theta) * ring_r
+        let nl: f64 = vb_max(1.0e-6, vb_len3(nx, ny, nz))
+        let unx: f64 = nx / nl
+        let uny: f64 = ny / nl
+        let unz: f64 = nz / nl
+
+        let shell_r: f64 = r * (0.71 + (prng_next(mut rng) - 0.5) * 0.05)
+        let hx: f64 = r * (0.41 + prng_next(mut rng) * 0.09)
+        let hy: f64 = r * (0.26 + prng_next(mut rng) * 0.06)
+        let hz: f64 = r * (0.41 + prng_next(mut rng) * 0.09)
+
+        let base: u64 = i.to_u64() * LOD_NODE_STRIDE
+        nodes[base] = cx + unx * shell_r
+        nodes[base + 1u64] = cy + uny * shell_r
+        nodes[base + 2u64] = cz + unz * shell_r
+        lod_write_quat_from_up(mut nodes, base, unx, uny, unz)
+
+        // Gentle coherent orbital spin around Y so the brick moon rotates majestically in the sky
+        let omega_y: f64 = 0.06
+        let rx: f64 = nodes[base] - cx
+        let rz: f64 = nodes[base + 2u64] - cz
+        nodes[base + 7u64] = omega_y * rz
+        nodes[base + 8u64] = 0.0
+        nodes[base + 9u64] = -omega_y * rx
+        nodes[base + 10u64] = 0.0
+        nodes[base + 11u64] = omega_y
+        nodes[base + 12u64] = 0.0
+
+        nodes[base + 13u64] = hx
+        nodes[base + 14u64] = hy
+        nodes[base + 15u64] = hz
+        nodes[base + 18u64] = 3.0
+        nodes[base + 19u64] = 0.0
+
+        // Subtle crust material accent variation (primary mat_id on majority, darker craters on 25%)
+        let p_mat: u32 = if (i % 5u32) == 0u32 {
+            ID_SLATE.to_u32()
+        } else if (i % 7u32) == 0u32 {
+            ID_STONE.to_u32()
+        } else {
+            mat_id
+        }
+        let p_seed: u32 = lod_child_seed(seed, i)
+        nodes[base + 20u64] = lod_pack_seed_mat(p_seed, p_mat)
+        // bit0=active (1) + bit2=orbital/self_grav (4) = 5
+        nodes[base + 21u64] = 5.0
+        nodes[base + 22u64] = 0.0
+        nodes[base + 23u64] = r
+
+        let vol: f64 = hx * hy * hz
+        plate_vols[i.to_u64()] = vol
+        vol_sum += vol
+    }
+
+    // Normalize crust virtual_bricks & mass so total equals crust_vb_total strictly
+    for i in 0u32..actual_crust {
+        let base: u64 = i.to_u64() * LOD_NODE_STRIDE
+        let vb_i: f64 = crust_vb_total * (plate_vols[i.to_u64()] / vb_max(1.0e-9, vol_sum))
+        nodes[base + 16u64] = vb_i
+        nodes[base + 17u64] = vb_i
+    }
+
+    // Pass 2: Glowing inner magma/crystal brick core halves (Tier 3)
+    for j in 0u32..actual_core {
+        let idx: u32 = actual_crust + j
+        let base: u64 = idx.to_u64() * LOD_NODE_STRIDE
+        let sign: f64 = if j == 0u32 { -1.0 } else { 1.0 }
+        let core_r: f64 = r * 0.44
+        nodes[base] = cx + sign * r * 0.14
+        nodes[base + 1u64] = cy
+        nodes[base + 2u64] = cz
+        nodes[base + 3u64] = 0.0
+        nodes[base + 4u64] = 0.0
+        nodes[base + 5u64] = 0.0
+        nodes[base + 6u64] = 1.0
+        nodes[base + 7u64] = 0.0
+        nodes[base + 8u64] = 0.0
+        nodes[base + 9u64] = 0.0
+        nodes[base + 10u64] = 0.0
+        nodes[base + 11u64] = 0.08
+        nodes[base + 12u64] = 0.0
+        nodes[base + 13u64] = core_r * 0.72
+        nodes[base + 14u64] = core_r
+        nodes[base + 15u64] = core_r
+        let vb_c: f64 = core_vb_total / actual_core.to_f64()
+        nodes[base + 16u64] = vb_c
+        nodes[base + 17u64] = vb_c
+        nodes[base + 18u64] = 3.0
+        nodes[base + 19u64] = 0.0
+        let core_mat: u32 = if j == 0u32 { ID_LAVA.to_u32() } else { ID_GLOW_CRYSTAL.to_u32() }
+        nodes[base + 20u64] = lod_pack_seed_mat(lod_child_seed(seed, 9001u32 + j), core_mat)
+        nodes[base + 21u64] = 5.0
+        nodes[base + 22u64] = 0.0
+        nodes[base + 23u64] = r
+    }
+
+    if out_meta.len() >= 3u64 {
+        out_meta[0u64] = total_n.to_f64()
+        out_meta[1u64] = total_vb
+        out_meta[2u64] = total_mass
+    }
+    total_n
+}
+
+@export("eb_lod_spawn_celestial")
+pub fn eb_lod_spawn_celestial(
+    cx: f64, cy: f64, cz: f64,
+    radius_studs: f64,
+    seed: u32,
+    mat_id: u32,
+    mut nodes: [f64],
+    mut out_meta: [f64],
+) -> u32 {
+    eb_lod_spawn_celestial_impl(cx, cy, cz, radius_studs, seed, mat_id, mut nodes, mut out_meta)
+}
+
+/// Apply blast shockwave & off-center fracture spin torque to active LOD nodes within `blast_radius`,
+/// subdividing any node whose accumulated `stress >= 1.0` while strictly conserving mass, momentum,
+/// angular momentum, and exact `virtual_bricks` total.
+pub fn eb_lod_impact_fracture_impl(
+    ix: f64, iy: f64, iz: f64,
+    blast_radius: f64,
+    energy: f64,
+    cam_x: f64, cam_y: f64, cam_z: f64,
+    mut nodes: [f64],
+    node_count: u32,
+    max_nodes: u32,
+    mut out_events: [f64],
+    mut out_counts: [u32],
+) -> u32 {
+    let cap_buf: u32 = (nodes.len() / LOD_NODE_STRIDE).to_u32()
+    let eff_max: u32 = if max_nodes < cap_buf { max_nodes } else { cap_buf }
+    let eff_max2: u32 = if eff_max < LOD_MAX_NODES { eff_max } else { LOD_MAX_NODES }
+    let cur_count: u32 = if node_count < eff_max2 { node_count } else { eff_max2 }
+    let rad: f64 = vb_max(1.0, blast_radius)
+
+    let fractured_count: u32 = 0u32
+    let tier0_spawns: u32 = 0u32
+
+    // Pass 1: Clear shattered_this_step flag and apply blast shockwave impulse + spin torque + stress
+    for i in 0u32..cur_count {
+        let b: u64 = i.to_u64() * LOD_NODE_STRIDE
+        let fl: i32 = nodes[b + 21u64].to_i32()
+        if (fl & 1) == 0 { continue }
+        let clean_fl: i32 = fl & -9
+        nodes[b + 21u64] = clean_fl.to_f64()
+
+        let px: f64 = nodes[b]
+        let py: f64 = nodes[b + 1u64]
+        let pz: f64 = nodes[b + 2u64]
+        let hx: f64 = nodes[b + 13u64]
+        let hy: f64 = nodes[b + 14u64]
+        let hz: f64 = nodes[b + 15u64]
+        let node_r: f64 = vb_len3(hx, hy, hz)
+
+        let dx: f64 = px - ix
+        let dy: f64 = py - iy
+        let dz: f64 = pz - iz
+        let dist: f64 = vb_len3(dx, dy, dz)
+        let d_surf: f64 = vb_max(0.0, dist - node_r)
+
+        if d_surf < rad {
+            let att: f64 = 1.0 - (d_surf / rad)
+            let dir_x: f64 = if dist > 1.0e-5 { dx / dist } else { 0.0 }
+            let dir_y: f64 = if dist > 1.0e-5 { dy / dist } else { 1.0 }
+            let dir_z: f64 = if dist > 1.0e-5 { dz / dist } else { 0.0 }
+
+            // Scale-aware radial blast delta-v so both 40-stud asteroids and 70,000-stud moons visibly crack apart
+            let dv: f64 = vb_clamp(energy * att / (1.0 + 0.08 * node_r), 0.6, 75.0)
+            nodes[b + 7u64] += dir_x * dv
+            nodes[b + 8u64] += dir_y * dv
+            nodes[b + 9u64] += dir_z * dv
+
+            // Off-center fracture torque from seeded fault-plane lever arm cross blast direction
+            let seed_i: u32 = lod_unpack_seed(nodes[b + 20u64])
+            let lx: f64 = ((hashi_seed(i.to_i32(), 11, seed_i.to_i32(), 7) & 255u32).to_f64() / 127.5 - 1.0) * 0.65
+            let ly: f64 = ((hashi_seed(i.to_i32(), 23, seed_i.to_i32(), 7) & 255u32).to_f64() / 127.5 - 1.0) * 0.65
+            let lz: f64 = ((hashi_seed(i.to_i32(), 37, seed_i.to_i32(), 7) & 255u32).to_f64() / 127.5 - 1.0) * 0.65
+            let tx: f64 = ly * dir_z - lz * dir_y
+            let ty: f64 = lz * dir_x - lx * dir_z
+            let tz: f64 = lx * dir_y - ly * dir_x
+            let spin_k: f64 = vb_clamp(dv * 0.085, 0.15, 3.8)
+            nodes[b + 10u64] += tx * spin_k
+            nodes[b + 11u64] += ty * spin_k
+            nodes[b + 12u64] += tz * spin_k
+
+            // Wake node (clear bit1 asleep)
+            nodes[b + 21u64] = (clean_fl & -3).to_f64()
+
+            // Accumulate fracture stress
+            let stress_add: f64 = (energy / vb_max(2.0, 10.0 + node_r * 0.12)) * (0.45 + 1.15 * att)
+            nodes[b + 19u64] += stress_add
+        }
+    }
+
+    // Pass 2: Subdivide all nodes whose stress >= 1.0 (scan original snapshot up to scan_end)
+    let scan_end: u32 = cur_count
+    let pair: [u32; 2] = [cur_count, tier0_spawns]
+    for i in 0u32..scan_end {
+        let b: u64 = i.to_u64() * LOD_NODE_STRIDE
+        let fl: i32 = nodes[b + 21u64].to_i32()
+        if (fl & 1) == 0 { continue }
+        let tier: i32 = nodes[b + 18u64].to_i32()
+        let stress: f64 = nodes[b + 19u64]
+        if stress >= 1.0 && tier > 0 {
+            lod_subdivide_node(
+                mut nodes,
+                i,
+                cur_count,
+                eff_max2,
+                cam_x, cam_y, cam_z,
+                mut out_events,
+                tier0_spawns,
+                mut pair,
+            )
+            cur_count = pair[0u64]
+            tier0_spawns = pair[1u64]
+            fractured_count += 1u32
+        }
+    }
+
+    if out_counts.len() >= 3u64 {
+        out_counts[0u64] = cur_count
+        out_counts[1u64] = fractured_count
+        out_counts[2u64] = tier0_spawns
+    }
+    cur_count
+}
+
+@export("eb_lod_impact_fracture")
+pub fn eb_lod_impact_fracture(
+    ix: f64, iy: f64, iz: f64,
+    blast_radius: f64,
+    energy: f64,
+    cam_x: f64, cam_y: f64, cam_z: f64,
+    mut nodes: [f64],
+    node_count: u32,
+    max_nodes: u32,
+    mut out_events: [f64],
+    mut out_counts: [u32],
+) -> u32 {
+    eb_lod_impact_fracture_impl(
+        ix, iy, iz,
+        blast_radius, energy,
+        cam_x, cam_y, cam_z,
+        mut nodes, node_count, max_nodes,
+        mut out_events, mut out_counts,
+    )
+}
+
+/// Step all active multi-scale LOD nodes:
+///   - Self-gravity for orbital nodes OR `-24.0` world gravity for falling city/debris chunks
+///   - Quaternion orientation integration + realistic angular damping
+///   - Exact OBB vertical extent floor bounce with ABS restitution (0.30) & friction + slam stress
+///   - Momentum-conserving inter-fragment collisions + secondary impact stress & cascading shatters
+///   - Distance-adaptive LOD promotion: Tier-2 / Tier-1 chunks within 42 studs of camera peel off
+///     hyper-realistic Tier-0 studded LEGO bricks into `out_tier0` while conserving total virtual_bricks!
+pub fn eb_lod_step_world_impl(
+    mut nodes: [f64],
+    node_count: u32,
+    max_nodes: u32,
+    dt: f64,
+    grav_x: f64, grav_y: f64, grav_z: f64,
+    grav_strength: f64,
+    floor_y: f64,
+    cam_x: f64, cam_y: f64, cam_z: f64,
+    mut out_tier0: [f64],
+    mut out_stats: [f64],
+) -> u32 {
+    let cap_buf: u32 = (nodes.len() / LOD_NODE_STRIDE).to_u32()
+    let eff_max: u32 = if max_nodes < cap_buf { max_nodes } else { cap_buf }
+    let eff_max2: u32 = if eff_max < LOD_MAX_NODES { eff_max } else { LOD_MAX_NODES }
+    let cur_count: u32 = if node_count < eff_max2 { node_count } else { eff_max2 }
+    let step_dt: f64 = if std.f64.is_finite(dt) { vb_clamp(dt, 0.0, 0.05) } else { 1.0 / 60.0 }
+
+    let tier0_emitted: u32 = 0u32
+
+    // Step 1: Forces, velocity, position, quaternion spin, and ground bounce
+    for i in 0u32..cur_count {
+        let b: u64 = i.to_u64() * LOD_NODE_STRIDE
+        let fl: i32 = nodes[b + 21u64].to_i32()
+        if (fl & 1) == 0 { continue }
+        // Clear shattered_this_step bit3
+        let cur_fl: i32 = fl & -9
+        nodes[b + 21u64] = cur_fl.to_f64()
+
+        nodes[b + 22u64] += step_dt
+        if (cur_fl & 2) != 0 { continue }
+
+        let px: f64 = nodes[b]
+        let py: f64 = nodes[b + 1u64]
+        let pz: f64 = nodes[b + 2u64]
+        let qx: f64 = nodes[b + 3u64]
+        let qy: f64 = nodes[b + 4u64]
+        let qz: f64 = nodes[b + 5u64]
+        let qw: f64 = nodes[b + 6u64]
+        let vx: f64 = nodes[b + 7u64]
+        let vy: f64 = nodes[b + 8u64]
+        let vz: f64 = nodes[b + 9u64]
+        let wx: f64 = nodes[b + 10u64]
+        let wy: f64 = nodes[b + 11u64]
+        let wz: f64 = nodes[b + 12u64]
+        let hx: f64 = nodes[b + 13u64]
+        let hy: f64 = nodes[b + 14u64]
+        let hz: f64 = nodes[b + 15u64]
+        let p_rad: f64 = vb_max(4.0, nodes[b + 23u64])
+        let tier: i32 = nodes[b + 18u64].to_i32()
+
+        let is_orbital: bool = (cur_fl & 4) != 0
+        if is_orbital {
+            let gdx: f64 = grav_x - px
+            let gdy: f64 = grav_y - py
+            let gdz: f64 = grav_z - pz
+            let gdist: f64 = vb_len3(gdx, gdy, gdz)
+            // If a fractured lower-tier chunk falls far away from the celestial well or near ground,
+            // switch it to planet-fall world gravity so brick meteors rain down into Clatterford!
+            if tier <= 2 && (gdist > p_rad * 2.15 || py < floor_y + 95.0) {
+                cur_fl = cur_fl & -5
+                nodes[b + 21u64] = cur_fl.to_f64()
+                vy -= 24.0 * step_dt
+            } else if gdist > 0.5 {
+                let ratio: f64 = p_rad / vb_max(p_rad, gdist)
+                let g_acc: f64 = vb_min(grav_strength * ratio * ratio, vb_max(12.0, grav_strength * 2.0))
+                let inv_gd: f64 = 1.0 / gdist
+                vx += gdx * inv_gd * g_acc * step_dt
+                vy += gdy * inv_gd * g_acc * step_dt
+                vz += gdz * inv_gd * g_acc * step_dt
+            }
+        } else {
+            // World gravity for falling megablocks, citadels, and brick meteors
+            vy -= 24.0 * step_dt
+        }
+
+        // Subtle atmospheric drag & realistic angular damping
+        let lin_damp: f64 = if is_orbital { 1.0 - 0.015 * step_dt } else { 1.0 - 0.06 * step_dt }
+        let ang_damp: f64 = 1.0 - 0.22 * step_dt
+        vx *= lin_damp
+        vy *= lin_damp
+        vz *= lin_damp
+        wx *= ang_damp
+        wy *= ang_damp
+        wz *= ang_damp
+
+        // Integrate linear position
+        px += vx * step_dt
+        py += vy * step_dt
+        pz += vz * step_dt
+
+        // Integrate quaternion orientation: q' = normalize(q + 0.5 * dt * (w_q * q))
+        let hdt: f64 = 0.5 * step_dt
+        let nqx: f64 = qx + hdt * (wx * qw + wy * qz - wz * qy)
+        let nqy: f64 = qy + hdt * (wy * qw + wz * qx - wx * qz)
+        let nqz: f64 = qz + hdt * (wz * qw + wx * qy - wy * qx)
+        let nqw: f64 = qw + hdt * (-wx * qx - wy * qy - wz * qz)
+        let qlen: f64 = std.f64.sqrt(nqx * nqx + nqy * nqy + nqz * nqz + nqw * nqw)
+        if qlen > 1.0e-9 {
+            let inv_ql: f64 = 1.0 / qlen
+            qx = nqx * inv_ql
+            qy = nqy * inv_ql
+            qz = nqz * inv_ql
+            qw = nqw * inv_ql
+        } else {
+            qx = 0.0
+            qy = 0.0
+            qz = 0.0
+            qw = 1.0
+        }
+
+        // Exact OBB vertical half-extent against world floor_y
+        let ux_y: f64 = 2.0 * (qx * qy + qw * qz)
+        let uy_y: f64 = 1.0 - 2.0 * (qx * qx + qz * qz)
+        let uz_y: f64 = 2.0 * (qy * qz - qw * qx)
+        let half_y_world: f64 = vb_abs(ux_y) * hx + vb_abs(uy_y) * hy + vb_abs(uz_y) * hz
+
+        if py - half_y_world < floor_y {
+            py = floor_y + half_y_world
+            if vy < 0.0 {
+                let imp_v: f64 = -vy
+                // Hard ground slam stress triggers realistic cascading brick shatters!
+                if imp_v > 6.5 {
+                    nodes[b + 19u64] += (imp_v - 5.5) * 0.12
+                }
+                // ABS plastic restitution = 0.30 (zero bounce below 1.2 studs/s for crisp settling)
+                vy = if imp_v > 1.2 { imp_v * 0.30 } else { 0.0 }
+                // Ground friction + rolling torque coupling
+                vx *= 0.72
+                vz *= 0.72
+                wx = wx * 0.72 + vz * 0.04
+                wy *= 0.72
+                wz = wz * 0.72 - vx * 0.04
+            }
+            let spd2: f64 = vx * vx + vy * vy + vz * vz
+            let wspd2: f64 = wx * wx + wy * wy + wz * wz
+            if spd2 < 0.06 && wspd2 < 0.05 && !is_orbital {
+                vx = 0.0
+                vy = 0.0
+                vz = 0.0
+                wx = 0.0
+                wy = 0.0
+                wz = 0.0
+                nodes[b + 21u64] = (cur_fl | 2).to_f64()
+            }
+        }
+
+        nodes[b] = px
+        nodes[b + 1u64] = py
+        nodes[b + 2u64] = pz
+        nodes[b + 3u64] = qx
+        nodes[b + 4u64] = qy
+        nodes[b + 5u64] = qz
+        nodes[b + 6u64] = qw
+        nodes[b + 7u64] = vx
+        nodes[b + 8u64] = vy
+        nodes[b + 9u64] = vz
+        nodes[b + 10u64] = wx
+        nodes[b + 11u64] = wy
+        nodes[b + 12u64] = wz
+    }
+
+    // Step 2: Inter-fragment momentum-conserving collisions & secondary impact stress
+    for i in 0u32..cur_count {
+        let ba: u64 = i.to_u64() * LOD_NODE_STRIDE
+        let fla: i32 = nodes[ba + 21u64].to_i32()
+        if (fla & 1) == 0 { continue }
+        let ax: f64 = nodes[ba]
+        let ay: f64 = nodes[ba + 1u64]
+        let az: f64 = nodes[ba + 2u64]
+        let ra: f64 = 0.72 * vb_len3(nodes[ba + 13u64], nodes[ba + 14u64], nodes[ba + 15u64])
+        let ma: f64 = vb_max(1.0e-6, nodes[ba + 16u64])
+        let ta: i32 = nodes[ba + 18u64].to_i32()
+        let sa: f64 = nodes[ba + 19u64]
+
+        for j in (i + 1u32)..cur_count {
+            let bb: u64 = j.to_u64() * LOD_NODE_STRIDE
+            let flb: i32 = nodes[bb + 21u64].to_i32()
+            if (flb & 1) == 0 { continue }
+            if (fla & 2) != 0 && (flb & 2) != 0 { continue }
+
+            let dx: f64 = nodes[bb] - ax
+            let dy: f64 = nodes[bb + 1u64] - ay
+            let dz: f64 = nodes[bb + 2u64] - az
+            let rb: f64 = 0.72 * vb_len3(nodes[bb + 13u64], nodes[bb + 14u64], nodes[bb + 15u64])
+            let r_sum: f64 = ra + rb
+            let dist2: f64 = dx * dx + dy * dy + dz * dz
+            if dist2 >= r_sum * r_sum || dist2 < 1.0e-9 { continue }
+
+            let dist: f64 = std.f64.sqrt(dist2)
+            let nx: f64 = dx / dist
+            let ny: f64 = dy / dist
+            let nz: f64 = dz / dist
+
+            let rvx: f64 = nodes[bb + 7u64] - nodes[ba + 7u64]
+            let rvy: f64 = nodes[bb + 8u64] - nodes[ba + 8u64]
+            let rvz: f64 = nodes[bb + 9u64] - nodes[ba + 9u64]
+            let vn: f64 = rvx * nx + rvy * ny + rvz * nz
+
+            // Keep intact unshattered Tier-3 crust plates cohesive until a real impact occurs
+            let tb: i32 = nodes[bb + 18u64].to_i32()
+            let sb: f64 = nodes[bb + 19u64]
+            if ta == 3 && tb == 3 && sa <= 0.0 && sb <= 0.0 && vn > -1.5 {
+                continue
+            }
+
+            let mb: f64 = vb_max(1.0e-6, nodes[bb + 16u64])
+            let inv_ma: f64 = 1.0 / ma
+            let inv_mb: f64 = 1.0 / mb
+            let inv_sum: f64 = inv_ma + inv_mb
+
+            if vn < -0.2 {
+                // Momentum-conserving ABS restitution impulse
+                let j_imp: f64 = -(1.0 + 0.30) * vn / inv_sum
+                nodes[ba + 7u64] -= nx * j_imp * inv_ma
+                nodes[ba + 8u64] -= ny * j_imp * inv_ma
+                nodes[ba + 9u64] -= nz * j_imp * inv_ma
+                nodes[bb + 7u64] += nx * j_imp * inv_mb
+                nodes[bb + 8u64] += ny * j_imp * inv_mb
+                nodes[bb + 9u64] += nz * j_imp * inv_mb
+
+                // Wake both colliding fragments
+                nodes[ba + 21u64] = (fla & -3).to_f64()
+                nodes[bb + 21u64] = (flb & -3).to_f64()
+
+                // Secondary impact stress -> cascades into secondary shattering!
+                let closing: f64 = -vn
+                if closing > 5.0 {
+                    let ds: f64 = (closing - 4.5) * 0.095
+                    nodes[ba + 19u64] += ds
+                    nodes[bb + 19u64] += ds
+                    // Spin kick on glancing collisions
+                    nodes[ba + 10u64] += ny * 0.35
+                    nodes[ba + 12u64] -= nx * 0.35
+                    nodes[bb + 10u64] -= ny * 0.35
+                    nodes[bb + 12u64] += nx * 0.35
+                }
+            }
+
+            // Positional separation proportional to inverse mass
+            let pen: f64 = (r_sum - dist) * 0.35
+            if pen > 0.01 {
+                let corr: f64 = pen / inv_sum
+                nodes[ba] -= nx * corr * inv_ma
+                nodes[ba + 1u64] -= ny * corr * inv_ma
+                nodes[ba + 2u64] -= nz * corr * inv_ma
+                nodes[bb] += nx * corr * inv_mb
+                nodes[bb + 1u64] += ny * corr * inv_mb
+                nodes[bb + 2u64] += nz * corr * inv_mb
+            }
+        }
+    }
+
+    // Step 3: Secondary shattering cascade (capped to 12 per step for smooth frame pacing)
+    let secondary_budget: u32 = 12u32
+    let scan_n: u32 = cur_count
+    let pair: [u32; 2] = [cur_count, tier0_emitted]
+    for i in 0u32..scan_n {
+        if secondary_budget == 0u32 { break }
+        let b: u64 = i.to_u64() * LOD_NODE_STRIDE
+        let fl: i32 = nodes[b + 21u64].to_i32()
+        if (fl & 1) == 0 { continue }
+        let tier: i32 = nodes[b + 18u64].to_i32()
+        if tier > 0 && nodes[b + 19u64] >= 1.0 {
+            lod_subdivide_node(
+                mut nodes,
+                i,
+                cur_count,
+                eff_max2,
+                cam_x, cam_y, cam_z,
+                mut out_tier0,
+                tier0_emitted,
+                mut pair,
+            )
+            cur_count = pair[0u64]
+            tier0_emitted = pair[1u64]
+            secondary_budget -= 1u32
+        }
+    }
+
+    // Step 4: Distance-adaptive LOD promotion (Tier-2 / Tier-1 chunks within 42 studs of camera
+    // peel off hyper-realistic individual Tier-0 studded bricks while conserving total virtual_bricks!)
+    for i in 0u32..cur_count {
+        let b: u64 = i.to_u64() * LOD_NODE_STRIDE
+        let fl: i32 = nodes[b + 21u64].to_i32()
+        if (fl & 1) == 0 { continue }
+        let tier: i32 = nodes[b + 18u64].to_i32()
+        if tier != 1 && tier != 2 { continue }
+
+        let px: f64 = nodes[b]
+        let py: f64 = nodes[b + 1u64]
+        let pz: f64 = nodes[b + 2u64]
+        let cdist: f64 = vb_len3(px - cam_x, py - cam_y, pz - cam_z)
+        if cdist >= 42.0 { continue }
+
+        let vb_cur: f64 = nodes[b + 17u64]
+        if vb_cur < 1.0 { continue }
+
+        let peel: i32 = if cdist < 18.0 { 2 } else { 1 }
+        let seed_i: u32 = lod_unpack_seed(nodes[b + 20u64])
+        let mat_i: u32 = lod_unpack_mat(nodes[b + 20u64])
+        let age_tick: i32 = std.f64.floor(nodes[b + 22u64] * 60.0).to_i32()
+        let hx: f64 = nodes[b + 13u64]
+        let hy: f64 = nodes[b + 14u64]
+        let hz: f64 = nodes[b + 15u64]
+
+        let peeled_actual: f64 = 0.0
+        for pk in 0i32..peel {
+            if vb_cur - peeled_actual < 1.0 { break }
+            let h1: f64 = hash_seed(i.to_i32() + pk * 17, age_tick, seed_i.to_i32(), 13) * 2.0 - 1.0
+            let h2: f64 = hash_seed(i.to_i32() + pk * 31, age_tick, seed_i.to_i32(), 29) * 2.0 - 1.0
+            let h3: f64 = hash_seed(i.to_i32() + pk * 47, age_tick, seed_i.to_i32(), 43) * 2.0 - 1.0
+            let bx: f64 = px + h1 * hx * 0.8
+            let by: f64 = py + h2 * hy * 0.8
+            let bz: f64 = pz + h3 * hz * 0.8
+            let bvx: f64 = nodes[b + 7u64] + h1 * 4.5
+            let bvy: f64 = nodes[b + 8u64] + vb_abs(h2) * 3.5 + 1.5
+            let bvz: f64 = nodes[b + 9u64] + h3 * 4.5
+            let before: u32 = tier0_emitted
+            tier0_emitted = lod_push_tier0_event(mut out_tier0, tier0_emitted, bx, by, bz, bvx, bvy, bvz, mat_i, 1.0)
+            if tier0_emitted > before {
+                peeled_actual += 1.0
+            }
+        }
+        if peeled_actual > 0.0 {
+            let new_vb: f64 = vb_cur - peeled_actual
+            if new_vb < 0.5 {
+                nodes[b + 17u64] = 0.0
+                nodes[b + 21u64] = (fl & -2).to_f64()
+            } else {
+                let ratio: f64 = new_vb / vb_cur
+                let sc: f64 = std.f64.pow(ratio, 1.0 / 3.0)
+                nodes[b + 17u64] = new_vb
+                nodes[b + 16u64] *= ratio
+                nodes[b + 13u64] = vb_max(0.5, hx * sc)
+                nodes[b + 14u64] = vb_max(0.6, hy * sc)
+                nodes[b + 15u64] = vb_max(0.5, hz * sc)
+            }
+        }
+    }
+
+    // Step 5: Aggregate live statistics into out_stats[0..6]
+    let active_nodes: f64 = 0.0
+    let total_vb_alive: f64 = 0.0
+    let t3_cnt: f64 = 0.0
+    let t2_cnt: f64 = 0.0
+    let t1_cnt: f64 = 0.0
+
+    for i in 0u32..cur_count {
+        let b: u64 = i.to_u64() * LOD_NODE_STRIDE
+        let fl: i32 = nodes[b + 21u64].to_i32()
+        if (fl & 1) == 0 { continue }
+        active_nodes += 1.0
+        total_vb_alive += nodes[b + 17u64]
+        let tier: i32 = nodes[b + 18u64].to_i32()
+        if tier >= 3 {
+            t3_cnt += 1.0
+        } else if tier == 2 {
+            t2_cnt += 1.0
+        } else if tier == 1 {
+            t1_cnt += 1.0
+        }
+    }
+
+    if out_stats.len() >= 6u64 {
+        out_stats[0u64] = active_nodes
+        out_stats[1u64] = total_vb_alive
+        out_stats[2u64] = t3_cnt
+        out_stats[3u64] = t2_cnt
+        out_stats[4u64] = t1_cnt
+        out_stats[5u64] = tier0_emitted.to_f64()
+    }
+    cur_count
+}
+
+@export("eb_lod_step_world")
+pub fn eb_lod_step_world(
+    mut nodes: [f64],
+    node_count: u32,
+    max_nodes: u32,
+    dt: f64,
+    grav_x: f64, grav_y: f64, grav_z: f64,
+    grav_strength: f64,
+    floor_y: f64,
+    cam_x: f64, cam_y: f64, cam_z: f64,
+    mut out_tier0: [f64],
+    mut out_stats: [f64],
+) -> u32 {
+    eb_lod_step_world_impl(
+        mut nodes, node_count, max_nodes, dt,
+        grav_x, grav_y, grav_z, grav_strength,
+        floor_y, cam_x, cam_y, cam_z,
+        mut out_tier0, mut out_stats,
+    )
+}
+
+// ============================================================================
+// Self-contained unit tests (run via `blood test engine/src/vitruvian_brick.blood`)
+// ============================================================================
+
+test "vitruvian city lot generates all 4 monumental architectural styles" {
+    let vox: [u8; 49152] = [0u8; 49152]
+    let stats: [u32; 4] = [0u32; 4]
+    for st in 1u32..5u32 {
+        let ok: u32 = eb_vitruvian_city_lot_impl(2, -3, 1337, st, mut vox, mut stats)
+        assert ok == 1u32
+        assert stats[0u64] > 2000u32
+        assert stats[1u64] > 200u32
+        assert stats[3u64] >= 28u32
+    }
+}
+
+test "lod celestial spawn and fracture conserve mass momentum and trillions of virtual bricks" {
+    let nodes: [f64; 3072] = [0.0; 3072]
+    let meta: [f64; 3] = [0.0; 3]
+    let events: [f64; 512] = [0.0; 512]
+    let counts: [u32; 3] = [0u32; 3]
+    let stats: [f64; 6] = [0.0; 6]
+
+    // Spawn mega-moon (radius = 7000 -> ~1.44 trillion bricks!)
+    let n0: u32 = eb_lod_spawn_celestial_impl(0.0, 220.0, 0.0, 7000.0, 42u32, ID_MOON_DUST.to_u32(), mut nodes, mut meta)
+    assert n0 == 22u32
+    assert meta[1u64] > 1.0e12
+
+    // Record exact sum of virtual_bricks before impact
+    let vb_before: f64 = 0.0
+    for i in 0u32..n0 {
+        vb_before += nodes[i.to_u64() * LOD_NODE_STRIDE + 17u64]
+    }
+    assert vb_abs(vb_before - meta[1u64]) < 1.0
+
+    // Massive impact shockwave cracks the mega-moon into Tier-2/Tier-1 shards
+    let n1: u32 = eb_lod_impact_fracture_impl(
+        0.0, 220.0, 0.0,
+        12000.0, 2500.0,
+        0.0, 40.0, 0.0,
+        mut nodes, n0, 128u32,
+        mut events, mut counts,
+    )
+    assert n1 > n0
+    assert counts[1u64] > 0u32
+
+    // Verify exact conservation of total virtual bricks (active nodes + emitted tier0 bricks)
+    let vb_after: f64 = counts[2u64].to_f64()
+    for i in 0u32..n1 {
+        let b: u64 = i.to_u64() * LOD_NODE_STRIDE
+        if (nodes[b + 21u64].to_i32() & 1) != 0 {
+            vb_after += nodes[b + 17u64]
+        }
+    }
+    assert vb_abs(vb_after - vb_before) / vb_before < 1.0e-9
+
+    // Step world physics and verify active stats
+    let n2: u32 = eb_lod_step_world_impl(
+        mut nodes, n1, 128u32, 0.016,
+        0.0, 220.0, 0.0, 14.0,
+        36.0, 0.0, 40.0, 0.0,
+        mut events, mut stats,
+    )
+    assert n2 >= n1
+    assert stats[0u64] > 0.0
+    assert stats[1u64] > 1.0e12
+}

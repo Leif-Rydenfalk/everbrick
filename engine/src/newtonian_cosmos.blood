@@ -1,0 +1,1364 @@
+namespace everbrick
+
+// ============================================================================
+// Everbrick Pure-Blood (0.0.26) Newtonian Arbitrary-Gravity & Square Flat-Earth
+// + Real Spherical Planets/Moons Core (`newtonian_cosmos.blood`, `caps: []`)
+// ============================================================================
+//
+// Zero heap allocations (`@budget(max_heap_allocs: 0)`), zero external deps,
+// exact conservative gravitational potentials (`curl(g) == 0` per body),
+// full 7-body Newtonian gravity + RK4 orbital integrator + 12-region Flat-Earth
+// terrain & spherical crater/canyon/volcano/ice heightfields.
+//
+// Units: studs (length), seconds (time), studs/s^2 (acceleration).
+// Reference 1.0 G = 24.0 studs/s^2.
+
+// ----------------------------------------------------------------------------
+// 1. Canonical Body IDs, Region IDs & Physical Constants
+// ----------------------------------------------------------------------------
+
+pub const NC_BODY_COUNT: u32 = 7u32
+pub const NC_BODY_FLAT_EARTH: u32 = 0u32
+pub const NC_BODY_MOON: u32 = 1u32
+pub const NC_BODY_MARS: u32 = 2u32
+pub const NC_BODY_GAS_GIANT: u32 = 3u32
+pub const NC_BODY_EUROPA: u32 = 4u32
+pub const NC_BODY_IO: u32 = 5u32
+pub const NC_BODY_SUN: u32 = 6u32
+
+pub const NC_KIND_FLAT_SLAB: f64 = 0.0
+pub const NC_KIND_MOON: f64 = 1.0
+pub const NC_KIND_TERRESTRIAL: f64 = 2.0
+pub const NC_KIND_GAS_GIANT: f64 = 3.0
+pub const NC_KIND_ICE_MOON: f64 = 4.0
+pub const NC_KIND_VOLCANIC_MOON: f64 = 5.0
+pub const NC_KIND_STAR: f64 = 6.0
+
+pub const NC_ONE_G: f64 = 24.0
+
+// Square Flat Earth slab geometry:
+// 2048 x 2048 top surface (x, z in [-1024, +1024]), thickness 160 (y in [-160, 0]),
+// centered horizontally at (0, 0, 0) with top datum plane at y = 0.0.
+pub const NC_FLAT_HALF_X: f64 = 1024.0
+pub const NC_FLAT_HALF_Z: f64 = 1024.0
+pub const NC_FLAT_HALF_Y: f64 = 80.0
+pub const NC_FLAT_THICKNESS: f64 = 160.0
+pub const NC_FLAT_Y_MID: f64 = -80.0
+
+// 27-point (3x3x3) Gauss-Legendre finite rectangular slab quadrature constants
+// using exact conservative Miyamoto-Nagai oblate tile kernels (a = 300, b = 50)
+// and dense central continental crust tapering smoothly to 0.45 at outer rim.
+// Calibrated so nc_flat_earth_gravity(0.0, 40.0, 0.0) == (0.0, -24.0, 0.0) (1.0 G).
+priv const NC_GL_XI: f64 = 0.7745966692414834
+priv const NC_GL_W_OUTER: f64 = 0.27777777777777779
+priv const NC_GL_W_CENTER: f64 = 0.44444444444444442
+priv const NC_SLAB_WH_OUTER: f64 = 0.18
+priv const NC_SLAB_WH_CENTER: f64 = 0.64
+priv const NC_MN_A: f64 = 300.0
+priv const NC_MN_B: f64 = 50.0
+pub const NC_FLAT_EARTH_GM: f64 = 10696177.858653432
+
+// Spherical body radii, surface gravities, gravitational parameters & orbits
+pub const NC_MOON_RADIUS: f64 = 240.0
+pub const NC_MOON_SURF_G: f64 = 3.96
+pub const NC_MOON_GM: f64 = 228096.0
+pub const NC_MOON_ORBIT_R: f64 = 2200.0
+priv const NC_MOON_OMEGA: f64 = 0.031881240985809557
+priv const NC_MOON_INCLINATION: f64 = 0.08
+
+pub const NC_MARS_RADIUS: f64 = 320.0
+pub const NC_MARS_SURF_G: f64 = 9.12
+pub const NC_MARS_GM: f64 = 933888.0
+pub const NC_MARS_ORBIT_R: f64 = 6400.0
+priv const NC_MARS_OMEGA: f64 = 0.00638
+priv const NC_MARS_PHASE: f64 = 1.15
+
+pub const NC_GAS_RADIUS: f64 = 680.0
+pub const NC_GAS_SURF_G: f64 = 44.4
+pub const NC_GAS_GM: f64 = 20530560.0
+pub const NC_GAS_RING_IN: f64 = 860.0
+pub const NC_GAS_RING_OUT: f64 = 1380.0
+pub const NC_GAS_ORBIT_R: f64 = 18000.0
+priv const NC_GAS_OMEGA: f64 = 0.00135
+priv const NC_GAS_PHASE: f64 = 2.65
+
+pub const NC_EUROPA_RADIUS: f64 = 190.0
+pub const NC_EUROPA_SURF_G: f64 = 3.12
+pub const NC_EUROPA_GM: f64 = 112632.0
+pub const NC_EUROPA_ORBIT_R: f64 = 3600.0
+priv const NC_EUROPA_OMEGA: f64 = 0.02096
+priv const NC_EUROPA_PHASE: f64 = 0.45
+
+pub const NC_IO_RADIUS: f64 = 170.0
+pub const NC_IO_SURF_G: f64 = 4.32
+pub const NC_IO_GM: f64 = 124848.0
+pub const NC_IO_ORBIT_R: f64 = 2700.0
+priv const NC_IO_OMEGA: f64 = 0.03229
+priv const NC_IO_PHASE: f64 = 3.40
+
+pub const NC_SUN_RADIUS: f64 = 900.0
+pub const NC_SUN_SURF_G: f64 = 192.0
+pub const NC_SUN_GM: f64 = 155520000.0
+priv const NC_SUN_X: f64 = 0.0
+priv const NC_SUN_Y: f64 = 6000.0
+priv const NC_SUN_Z: f64 = -42000.0
+
+// 12 Square Flat-Earth Regions
+pub const NC_FLAT_REGION_COUNT: u32 = 12u32
+pub const NC_REG_METROPOLIS: u32 = 0u32
+pub const NC_REG_VITRUVIAN: u32 = 1u32
+pub const NC_REG_CRYSTAL_HARBOR: u32 = 2u32
+pub const NC_REG_SNOW_ALPINE: u32 = 3u32
+pub const NC_REG_EMERALD_FOREST: u32 = 4u32
+pub const NC_REG_GOLDEN_DUNES: u32 = 5u32
+pub const NC_REG_RED_CANYON: u32 = 6u32
+pub const NC_REG_VOLCANIC_CALDERA: u32 = 7u32
+pub const NC_REG_POLAR_ICE: u32 = 8u32
+pub const NC_REG_CORAL_ARCHIPELAGO: u32 = 9u32
+pub const NC_REG_SPACEPORT_PLATEAU: u32 = 10u32
+pub const NC_REG_EDGE_WATERFALL_RIM: u32 = 11u32
+
+// ----------------------------------------------------------------------------
+// 2. Value Types (`@derive(Copy)`, Zero Heap Allocation)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct NcVec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub struct NcBody {
+    pub cx: f64
+    pub cy: f64
+    pub cz: f64
+    pub radius: f64
+    pub surf_g: f64
+    pub mass_gm: f64
+    pub is_flat_slab: f64
+    pub ring_in: f64
+    pub ring_out: f64
+    pub kind: f64
+}
+
+@derive(Copy)
+pub struct NcDomFrame {
+    pub body_id: u32
+    pub alt: f64
+    pub up_x: f64
+    pub up_y: f64
+    pub up_z: f64
+    pub escape_vel: f64
+}
+
+@derive(Copy)
+pub struct NcFlatSample {
+    pub height: f64
+    pub region_id: u32
+    pub city_density: f64
+    pub water_depth: f64
+}
+
+// ----------------------------------------------------------------------------
+// 3. Private Math & Validation Helpers
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn nc_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nc_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nc_smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let t: f64 = nc_clamp((x - e0) / (e1 - e0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nc_vec_len(x: f64, y: f64, z: f64) -> f64 {
+    std.f64.sqrt(x * x + y * y + z * z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nc_normalize(x: f64, y: f64, z: f64) -> NcVec3 {
+    let len: f64 = nc_vec_len(x, y, z)
+    if len <= 1.0e-12 || !std.f64.is_finite(len) {
+        return NcVec3 { x: 0.0, y: 1.0, z: 0.0 }
+    }
+    let inv: f64 = 1.0 / len
+    NcVec3 { x: x * inv, y: y * inv, z: z * inv }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nc_gl_node(i: u32) -> f64 {
+    match i {
+        0u32 => -NC_GL_XI,
+        1u32 => 0.0,
+        _ => NC_GL_XI,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nc_gl_weight_y(i: u32) -> f64 {
+    match i {
+        1u32 => NC_GL_W_CENTER,
+        _ => NC_GL_W_OUTER,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nc_slab_weight_h(i: u32) -> f64 {
+    match i {
+        1u32 => NC_SLAB_WH_CENTER,
+        _ => NC_SLAB_WH_OUTER,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nc_slice_finite(s: [f64], n: u64) -> bool {
+    if s.len() < n { return false }
+    for i in 0u64..n {
+        if !std.f64.is_finite(s[i]) { return false }
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 4. Body Ephemeris & Descriptors (All 7 Bodies)
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+pub fn nc_body_info(idx: u32, time_s: f64) -> NcBody {
+    let t: f64 = if std.f64.is_finite(time_s) { time_s } else { 0.0 }
+    if idx == NC_BODY_FLAT_EARTH {
+        return NcBody {
+            cx: 0.0,
+            cy: 0.0,
+            cz: 0.0,
+            radius: NC_FLAT_HALF_X,
+            surf_g: NC_ONE_G,
+            mass_gm: NC_FLAT_EARTH_GM,
+            is_flat_slab: 1.0,
+            ring_in: 0.0,
+            ring_out: 0.0,
+            kind: NC_KIND_FLAT_SLAB,
+        }
+    }
+    if idx == NC_BODY_MOON {
+        let th: f64 = NC_MOON_OMEGA * t
+        let c: f64 = std.f64.cos(th)
+        let s: f64 = std.f64.sin(th)
+        return NcBody {
+            cx: NC_MOON_ORBIT_R * c,
+            cy: NC_MOON_ORBIT_R * std.f64.sin(NC_MOON_INCLINATION) * s,
+            cz: NC_MOON_ORBIT_R * std.f64.cos(NC_MOON_INCLINATION) * s,
+            radius: NC_MOON_RADIUS,
+            surf_g: NC_MOON_SURF_G,
+            mass_gm: NC_MOON_GM,
+            is_flat_slab: 0.0,
+            ring_in: 0.0,
+            ring_out: 0.0,
+            kind: NC_KIND_MOON,
+        }
+    }
+    if idx == NC_BODY_MARS {
+        let th: f64 = NC_MARS_PHASE + NC_MARS_OMEGA * t
+        return NcBody {
+            cx: NC_MARS_ORBIT_R * std.f64.cos(th),
+            cy: 220.0 * std.f64.sin(th),
+            cz: NC_MARS_ORBIT_R * std.f64.sin(th),
+            radius: NC_MARS_RADIUS,
+            surf_g: NC_MARS_SURF_G,
+            mass_gm: NC_MARS_GM,
+            is_flat_slab: 0.0,
+            ring_in: 0.0,
+            ring_out: 0.0,
+            kind: NC_KIND_TERRESTRIAL,
+        }
+    }
+    if idx == NC_BODY_GAS_GIANT {
+        let th: f64 = NC_GAS_PHASE + NC_GAS_OMEGA * t
+        return NcBody {
+            cx: NC_GAS_ORBIT_R * std.f64.cos(th),
+            cy: 480.0 * std.f64.cos(th * 0.5),
+            cz: NC_GAS_ORBIT_R * std.f64.sin(th),
+            radius: NC_GAS_RADIUS,
+            surf_g: NC_GAS_SURF_G,
+            mass_gm: NC_GAS_GM,
+            is_flat_slab: 0.0,
+            ring_in: NC_GAS_RING_IN,
+            ring_out: NC_GAS_RING_OUT,
+            kind: NC_KIND_GAS_GIANT,
+        }
+    }
+    if idx == NC_BODY_EUROPA {
+        let gas: NcBody = nc_body_info(NC_BODY_GAS_GIANT, t)
+        let th: f64 = NC_EUROPA_PHASE + NC_EUROPA_OMEGA * t
+        return NcBody {
+            cx: gas.cx + NC_EUROPA_ORBIT_R * std.f64.cos(th),
+            cy: gas.cy + 140.0 * std.f64.sin(th),
+            cz: gas.cz + NC_EUROPA_ORBIT_R * std.f64.sin(th),
+            radius: NC_EUROPA_RADIUS,
+            surf_g: NC_EUROPA_SURF_G,
+            mass_gm: NC_EUROPA_GM,
+            is_flat_slab: 0.0,
+            ring_in: 0.0,
+            ring_out: 0.0,
+            kind: NC_KIND_ICE_MOON,
+        }
+    }
+    if idx == NC_BODY_IO {
+        let gas: NcBody = nc_body_info(NC_BODY_GAS_GIANT, t)
+        let th: f64 = NC_IO_PHASE + NC_IO_OMEGA * t
+        return NcBody {
+            cx: gas.cx + NC_IO_ORBIT_R * std.f64.cos(th),
+            cy: gas.cy - 90.0 * std.f64.sin(th),
+            cz: gas.cz + NC_IO_ORBIT_R * std.f64.sin(th),
+            radius: NC_IO_RADIUS,
+            surf_g: NC_IO_SURF_G,
+            mass_gm: NC_IO_GM,
+            is_flat_slab: 0.0,
+            ring_in: 0.0,
+            ring_out: 0.0,
+            kind: NC_KIND_VOLCANIC_MOON,
+        }
+    }
+    NcBody {
+        cx: NC_SUN_X,
+        cy: NC_SUN_Y,
+        cz: NC_SUN_Z,
+        radius: NC_SUN_RADIUS,
+        surf_g: NC_SUN_SURF_G,
+        mass_gm: NC_SUN_GM,
+        is_flat_slab: 0.0,
+        ring_in: 0.0,
+        ring_out: 0.0,
+        kind: NC_KIND_STAR,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. Real Square Flat-Earth 27-Point (3x3x3) Gauss-Legendre Slab Gravity
+// ----------------------------------------------------------------------------
+
+// Exact conservative gravitational potential of the Square Flat Earth slab:
+//   Phi(x, y, z) = -GM_flat * sum_{i,j,k=0..2} w_ijk / sqrt(dx^2 + dz^2 + (a + sqrt(dy^2 + b^2))^2)
+// Smooth (C^infinity) everywhere, zero singularities, exact -GM_flat / r far field.
+@budget(max_heap_allocs: 0)
+pub fn nc_flat_earth_potential(x: f64, y: f64, z: f64) -> f64 {
+    let phi: f64 = 0.0
+    for i in 0u32..3u32 {
+        let nx: f64 = NC_FLAT_HALF_X * nc_gl_node(i)
+        let wx: f64 = nc_slab_weight_h(i)
+        let dx: f64 = x - nx
+        let dx2: f64 = dx * dx
+        for j in 0u32..3u32 {
+            let ny: f64 = NC_FLAT_Y_MID + NC_FLAT_HALF_Y * nc_gl_node(j)
+            let wxy: f64 = wx * nc_gl_weight_y(j)
+            let dy: f64 = y - ny
+            let s: f64 = std.f64.sqrt(dy * dy + NC_MN_B * NC_MN_B)
+            let ap: f64 = NC_MN_A + s
+            let ap2: f64 = ap * ap
+            for k in 0u32..3u32 {
+                let nz: f64 = NC_FLAT_HALF_Z * nc_gl_node(k)
+                let ww: f64 = wxy * nc_slab_weight_h(k)
+                let dz: f64 = z - nz
+                let d2: f64 = dx2 + dz * dz + ap2
+                phi -= ww / std.f64.sqrt(d2)
+            }
+        }
+    }
+    NC_FLAT_EARTH_GM * phi
+}
+
+// Exact negative gradient of nc_flat_earth_potential: g = -grad(Phi).
+// - Over continent center (0, 40, 0): exactly (0, -24.0, 0) (1.0 G downward).
+// - Near +/-1024 cliff edges: pulls smoothly downward and inward toward center.
+// - Far out in space (r >> 1024): smoothly becomes exact -GM_flat * r / r^3.
+@budget(max_heap_allocs: 0)
+pub fn nc_flat_earth_gravity(x: f64, y: f64, z: f64) -> NcVec3 {
+    let gx: f64 = 0.0
+    let gy: f64 = 0.0
+    let gz: f64 = 0.0
+    for i in 0u32..3u32 {
+        let nx: f64 = NC_FLAT_HALF_X * nc_gl_node(i)
+        let wx: f64 = nc_slab_weight_h(i)
+        let dx: f64 = x - nx
+        let dx2: f64 = dx * dx
+        for j in 0u32..3u32 {
+            let ny: f64 = NC_FLAT_Y_MID + NC_FLAT_HALF_Y * nc_gl_node(j)
+            let wxy: f64 = wx * nc_gl_weight_y(j)
+            let dy: f64 = y - ny
+            let s: f64 = std.f64.sqrt(dy * dy + NC_MN_B * NC_MN_B)
+            let ap: f64 = NC_MN_A + s
+            let ap2: f64 = ap * ap
+            let y_factor: f64 = dy * ap / s
+            for k in 0u32..3u32 {
+                let nz: f64 = NC_FLAT_HALF_Z * nc_gl_node(k)
+                let ww: f64 = wxy * nc_slab_weight_h(k)
+                let dz: f64 = z - nz
+                let d2: f64 = dx2 + dz * dz + ap2
+                let inv_d3: f64 = ww / (d2 * std.f64.sqrt(d2))
+                gx -= dx * inv_d3
+                gy -= y_factor * inv_d3
+                gz -= dz * inv_d3
+            }
+        }
+    }
+    NcVec3 {
+        x: NC_FLAT_EARTH_GM * gx,
+        y: NC_FLAT_EARTH_GM * gy,
+        z: NC_FLAT_EARTH_GM * gz,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 6. Spherical & Multi-Body Total Gravity + Earth-Moon L1 Solver
+// ----------------------------------------------------------------------------
+
+// True spherical radial inverse-square gravity outside R, smoothly linear
+// interior solid-sphere gravity inside R (exact Newton shell theorem, zero singularity).
+@budget(max_heap_allocs: 0)
+priv fn nc_sphere_gravity(b: NcBody, x: f64, y: f64, z: f64) -> NcVec3 {
+    let dx: f64 = x - b.cx
+    let dy: f64 = y - b.cy
+    let dz: f64 = z - b.cz
+    let r2: f64 = dx * dx + dy * dy + dz * dz
+    if r2 <= 1.0e-18 {
+        return NcVec3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+    let r: f64 = std.f64.sqrt(r2)
+    let r_core: f64 = b.radius * 0.1
+    let coeff: f64 = if r >= r_core {
+        -b.mass_gm / (r2 * r)
+    } else {
+        -b.mass_gm / (r_core * r_core * r_core)
+    }
+    NcVec3 { x: dx * coeff, y: dy * coeff, z: dz * coeff }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn nc_body_gravity(idx: u32, x: f64, y: f64, z: f64, time_s: f64) -> NcVec3 {
+    if idx >= NC_BODY_COUNT {
+        return NcVec3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+    if idx == NC_BODY_FLAT_EARTH {
+        return nc_flat_earth_gravity(x, y, z)
+    }
+    let b: NcBody = nc_body_info(idx, time_s)
+    nc_sphere_gravity(b, x, y, z)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn nc_total_gravity(x: f64, y: f64, z: f64, time_s: f64) -> NcVec3 {
+    let g: NcVec3 = nc_flat_earth_gravity(x, y, z)
+    let gx: f64 = g.x
+    let gy: f64 = g.y
+    let gz: f64 = g.z
+    for idx in 1u32..NC_BODY_COUNT {
+        let b: NcBody = nc_body_info(idx, time_s)
+        let gi: NcVec3 = nc_sphere_gravity(b, x, y, z)
+        gx += gi.x
+        gy += gi.y
+        gz += gi.z
+    }
+    NcVec3 { x: gx, y: gy, z: gz }
+}
+
+// Bisection solver for the Earth-Moon L1 static gravity null point along the
+// Earth-Moon center line at `time_s`, strictly in open space outside both bodies.
+@budget(max_heap_allocs: 0)
+pub fn nc_earth_moon_l1(time_s: f64) -> NcVec3 {
+    let moon: NcBody = nc_body_info(NC_BODY_MOON, time_s)
+    let dist: f64 = nc_vec_len(moon.cx, moon.cy, moon.cz)
+    let dir: NcVec3 = nc_normalize(moon.cx, moon.cy, moon.cz)
+    let lo: f64 = NC_FLAT_HALF_X + 20.0
+    let hi: f64 = dist - moon.radius - 1.0
+    for _iter in 0u32..60u32 {
+        let mid: f64 = 0.5 * (lo + hi)
+        let px: f64 = dir.x * mid
+        let py: f64 = dir.y * mid
+        let pz: f64 = dir.z * mid
+        let ge: NcVec3 = nc_flat_earth_gravity(px, py, pz)
+        let gm: NcVec3 = nc_sphere_gravity(moon, px, py, pz)
+        let proj: f64 = (ge.x + gm.x) * dir.x + (ge.y + gm.y) * dir.y + (ge.z + gm.z) * dir.z
+        if proj < 0.0 {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let s: f64 = 0.5 * (lo + hi)
+    NcVec3 { x: dir.x * s, y: dir.y * s, z: dir.z * s }
+}
+
+// ----------------------------------------------------------------------------
+// 7. Square Flat-Earth 12-Region Biome & Elevation Generator
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn nc_wave2(x: f64, z: f64, fx: f64, fz: f64, phase: f64) -> f64 {
+    std.f64.sin(x * fx + z * fz + phase) * std.f64.cos(x * fz * 0.7 - z * fx * 0.8 + phase * 1.3)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nc_fbm2(x: f64, z: f64) -> f64 {
+    let a: f64 = nc_wave2(x, z, 0.008, 0.006, 0.3) * 0.55
+    let b: f64 = nc_wave2(x, z, 0.019, -0.015, 1.7) * 0.28
+    let c: f64 = nc_wave2(x, z, 0.043, 0.037, 2.9) * 0.17
+    a + b + c
+}
+
+@budget(max_heap_allocs: 0)
+pub fn nc_flat_earth_region(x: f64, z: f64) -> NcFlatSample {
+    let ax: f64 = std.f64.abs(x)
+    let az: f64 = std.f64.abs(z)
+    let edge: f64 = nc_max(ax, az)
+    let r: f64 = std.f64.sqrt(x * x + z * z)
+    let n: f64 = nc_fbm2(x, z)
+
+    // 11: Edge Waterfall Rim around the +/-1024 flat-earth perimeter
+    if edge >= 920.0 {
+        let rim_t: f64 = nc_clamp((edge - 920.0) / 104.0, 0.0, 1.0)
+        let river_band: f64 = std.f64.abs(std.f64.sin(x * 0.018) * std.f64.cos(z * 0.018))
+        let is_fall: bool = river_band > 0.72
+        let h_raw: f64 = if edge <= NC_FLAT_HALF_X {
+            8.0 * (1.0 - 0.65 * rim_t) + n * 2.5
+        } else {
+            -nc_clamp((edge - NC_FLAT_HALF_X) * 0.8, 0.0, NC_FLAT_THICKNESS)
+        }
+        let water: f64 = if is_fall && edge <= NC_FLAT_HALF_X + 16.0 { 4.5 + 3.0 * rim_t } else { 0.0 }
+        return NcFlatSample {
+            height: h_raw,
+            region_id: NC_REG_EDGE_WATERFALL_RIM,
+            city_density: 0.02,
+            water_depth: water,
+        }
+    }
+
+    // 0: Metropolis Capital (central core)
+    if r < 240.0 {
+        let core_t: f64 = 1.0 - nc_smoothstep(140.0, 240.0, r)
+        let canal: bool = std.f64.abs(x - 18.0 * std.f64.sin(z * 0.015)) < 14.0 && z > 40.0
+        let height: f64 = if canal { -2.0 } else { 14.0 + 2.0 * core_t + 1.2 * n }
+        let water: f64 = if canal { 5.0 } else { 0.0 }
+        return NcFlatSample {
+            height,
+            region_id: NC_REG_METROPOLIS,
+            city_density: nc_clamp(0.75 + 0.25 * core_t, 0.0, 1.0),
+            water_depth: water,
+        }
+    }
+
+    // Inner ring (240 <= r < 440): Vitruvian, Crystal Harbor, Emerald Forest
+    if r < 440.0 {
+        let ang: f64 = std.f64.atan2(z, x)
+        let pi: f64 = std.f64.PI
+        if ang >= -0.25 * pi && ang < pi / 3.0 {
+            // 1: Vitruvian Classical District (terraced acropolis)
+            let raw_h: f64 = 16.0 + 10.0 * nc_smoothstep(240.0, 400.0, r) + 4.0 * n
+            let terraced: f64 = std.f64.floor(raw_h / 2.0) * 2.0
+            return NcFlatSample {
+                height: terraced,
+                region_id: NC_REG_VITRUVIAN,
+                city_density: 0.72,
+                water_depth: 0.0,
+            }
+        }
+        if ang >= pi / 3.0 && ang < (5.0 * pi) / 6.0 {
+            // 2: Crystal Harbor (sheltered coastal bay)
+            let bay_h: f64 = 4.0 - 12.0 * nc_smoothstep(255.0, 390.0, r) + 2.5 * n
+            let water: f64 = if bay_h < 0.0 { -bay_h } else { 0.0 }
+            return NcFlatSample {
+                height: bay_h,
+                region_id: NC_REG_CRYSTAL_HARBOR,
+                city_density: if bay_h >= 0.0 { 0.55 } else { 0.10 },
+                water_depth: water,
+            }
+        }
+        // 4: Emerald Forest (inner north/west greenbelt)
+        return NcFlatSample {
+            height: 15.0 + 9.0 * n + 4.0 * std.f64.sin(x * 0.011),
+            region_id: NC_REG_EMERALD_FOREST,
+            city_density: 0.12,
+            water_depth: 0.0,
+        }
+    }
+
+    // Outer continent sectors (r >= 440, edge < 920)
+    // 8: Polar Ice Shelf (far north)
+    if z < -560.0 && x > -420.0 && x < 420.0 {
+        let ridge: f64 = std.f64.abs(std.f64.sin(x * 0.025 + z * 0.015))
+        let h: f64 = 6.0 + 10.0 * ridge + 2.5 * n
+        let crack: bool = ridge < 0.12
+        return NcFlatSample {
+            height: if crack { -3.0 } else { h },
+            region_id: NC_REG_POLAR_ICE,
+            city_density: 0.04,
+            water_depth: if crack { 4.0 } else { 0.0 },
+        }
+    }
+
+    // 3: Snow Alpine Range (northwest towering peaks)
+    if x <= 0.0 && z <= -120.0 {
+        let peak1: f64 = 1.0 - std.f64.abs(std.f64.sin(x * 0.009 + 0.5) * std.f64.sin(z * 0.009 - 0.4))
+        let peak2: f64 = 1.0 - std.f64.abs(std.f64.cos(x * 0.017 - z * 0.014))
+        let h: f64 = 34.0 + 58.0 * peak1 * peak1 + 26.0 * peak2 + 8.0 * n
+        return NcFlatSample {
+            height: h,
+            region_id: NC_REG_SNOW_ALPINE,
+            city_density: 0.05,
+            water_depth: 0.0,
+        }
+    }
+
+    // 4: Emerald Forest (west rolling hills)
+    if x <= 0.0 && z > -120.0 && z < 260.0 {
+        let h: f64 = 18.0 + 11.0 * n + 5.0 * std.f64.cos(x * 0.012 + z * 0.009)
+        return NcFlatSample {
+            height: h,
+            region_id: NC_REG_EMERALD_FOREST,
+            city_density: 0.14,
+            water_depth: 0.0,
+        }
+    }
+
+    // 6: Red Canyon Mesa (west-southwest stepped sandstone mesas & gorges)
+    if x <= -220.0 && z >= 260.0 {
+        let raw_h: f64 = 32.0 + 24.0 * std.f64.sin(x * 0.011 - z * 0.008) + 10.0 * n
+        let mesa: f64 = std.f64.floor(raw_h / 8.0) * 8.0
+        let gorge: f64 = std.f64.abs(std.f64.sin((x + z) * 0.014))
+        let h: f64 = if gorge < 0.14 { 4.0 } else { nc_max(mesa, 8.0) }
+        return NcFlatSample {
+            height: h,
+            region_id: NC_REG_RED_CANYON,
+            city_density: 0.06,
+            water_depth: if gorge < 0.08 { 3.0 } else { 0.0 },
+        }
+    }
+
+    // 5: Golden Dunes (south-southwest wind-rippled desert)
+    if x > -220.0 && x <= 200.0 && z >= 260.0 {
+        let dune: f64 = std.f64.sin(x * 0.022 + z * 0.016 + 1.5 * std.f64.sin(z * 0.007))
+        let h: f64 = 16.0 + 12.0 * dune + 5.0 * n
+        return NcFlatSample {
+            height: h,
+            region_id: NC_REG_GOLDEN_DUNES,
+            city_density: 0.04,
+            water_depth: 0.0,
+        }
+    }
+
+    // 9: Coral Archipelago (southeast lagoon islands & reefs)
+    if x > 200.0 && z >= 260.0 {
+        let atoll: f64 = std.f64.sin(x * 0.015) * std.f64.sin(z * 0.015)
+        let h: f64 = -4.0 + 13.0 * atoll + 4.0 * n
+        let water: f64 = if h < 0.0 { -h } else { 0.0 }
+        return NcFlatSample {
+            height: h,
+            region_id: NC_REG_CORAL_ARCHIPELAGO,
+            city_density: if h > 2.0 { 0.18 } else { 0.0 },
+            water_depth: water,
+        }
+    }
+
+    // 10: Spaceport Plateau (east flat elevated rocket launchpad plateau)
+    if x > 0.0 && z > -220.0 && z < 260.0 {
+        let pad_flat: bool = x > 500.0 && x < 840.0 && z > -140.0 && z < 160.0
+        let h: f64 = if pad_flat { 32.0 } else { 28.0 + 4.0 * nc_smoothstep(440.0, 520.0, x) + 1.5 * n }
+        return NcFlatSample {
+            height: h,
+            region_id: NC_REG_SPACEPORT_PLATEAU,
+            city_density: if pad_flat { 0.80 } else { 0.45 },
+            water_depth: 0.0,
+        }
+    }
+
+    // 7: Volcanic Caldera (northeast volcano cone & sunken caldera)
+    let vx: f64 = x - 640.0
+    let vz: f64 = z + 560.0
+    let vr: f64 = std.f64.sqrt(vx * vx + vz * vz)
+    let cone: f64 = 88.0 * (1.0 - nc_smoothstep(40.0, 320.0, vr))
+    let crater_drop: f64 = 48.0 * (1.0 - nc_smoothstep(18.0, 75.0, vr))
+    let h_volc: f64 = 18.0 + cone - crater_drop + 6.0 * n
+    NcFlatSample {
+        height: h_volc,
+        region_id: NC_REG_VOLCANIC_CALDERA,
+        city_density: 0.03,
+        water_depth: 0.0,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 8. Spherical Planet & Moon Heightfields (Moon, Mars, Gas Giant, Europa, Io, Sun)
+// ----------------------------------------------------------------------------
+
+// Single spherical crater profile: parabolic bowl + raised ejecta rim + central peak.
+@budget(max_heap_allocs: 0)
+priv fn nc_crater_stamp(
+    ux: f64, uy: f64, uz: f64,
+    cx: f64, cy: f64, cz: f64,
+    ang_r: f64, depth: f64, rim_h: f64,
+) -> f64 {
+    let dot: f64 = nc_clamp(ux * cx + uy * cy + uz * cz, -1.0, 1.0)
+    // Chord distance squared proxy: 2*(1 - dot) ~ theta^2
+    let d: f64 = std.f64.sqrt(nc_max(2.0 * (1.0 - dot), 0.0))
+    let q: f64 = d / ang_r
+    if q >= 1.45 { return 0.0 }
+    if q < 1.0 {
+        let bowl: f64 = -depth * (1.0 - q * q)
+        let peak: f64 = if q < 0.25 { depth * 0.28 * (1.0 - (q / 0.25) * (q / 0.25)) } else { 0.0 }
+        return bowl + peak
+    }
+    let rt: f64 = (q - 1.0) / 0.45
+    let fall: f64 = 1.0 - rt
+    rim_h * fall * fall
+}
+
+// Real Huge Sphere Moon: terraced impact craters + highland/mare undulations.
+@budget(max_heap_allocs: 0)
+pub fn nc_moon_height(nx: f64, ny: f64, nz: f64) -> f64 {
+    let u: NcVec3 = nc_normalize(nx, ny, nz)
+    let base: f64 = 4.5 * std.f64.sin(u.x * 3.1 + u.z * 2.4) * std.f64.cos(u.y * 2.7)
+        + 2.2 * std.f64.sin(u.x * 7.3 - u.y * 6.1 + u.z * 5.2)
+    let c: f64 = 0.0
+    // 7 deterministic craters distributed across all hemispheres
+    c += nc_crater_stamp(u.x, u.y, u.z, 0.80, 0.36, 0.48, 0.34, 11.0, 4.2)
+    c += nc_crater_stamp(u.x, u.y, u.z, -0.72, 0.48, -0.50, 0.28, 9.5, 3.6)
+    c += nc_crater_stamp(u.x, u.y, u.z, 0.20, -0.88, 0.43, 0.36, 12.0, 4.5)
+    c += nc_crater_stamp(u.x, u.y, u.z, -0.30, -0.40, 0.866, 0.24, 8.0, 3.0)
+    c += nc_crater_stamp(u.x, u.y, u.z, 0.15, 0.94, -0.30, 0.22, 7.5, 2.8)
+    c += nc_crater_stamp(u.x, u.y, u.z, -0.92, -0.25, 0.30, 0.26, 8.5, 3.1)
+    c += nc_crater_stamp(u.x, u.y, u.z, 0.45, -0.20, -0.87, 0.30, 9.0, 3.4)
+    // LEGO plate terracing (1.0 stud step quantization blended smoothly)
+    let raw: f64 = base + c
+    let stepped: f64 = std.f64.floor(raw + 0.5)
+    0.7 * stepped + 0.3 * raw
+}
+
+// Red Mars: Valles Marineris equatorial canyon + Olympus Mons giant shield volcano.
+@budget(max_heap_allocs: 0)
+pub fn nc_mars_height(nx: f64, ny: f64, nz: f64) -> f64 {
+    let u: NcVec3 = nc_normalize(nx, ny, nz)
+    let highlands: f64 = 6.0 * std.f64.sin(u.x * 2.5 - u.z * 3.0) * std.f64.cos(u.y * 2.2)
+        + 2.5 * std.f64.sin(u.x * 8.0 + u.y * 7.0 - u.z * 6.0)
+
+    // Olympus Mons giant shield volcano centered at (-0.60, 0.35, 0.7193747)
+    let ox: f64 = -0.60
+    let oy: f64 = 0.35
+    let oz: f64 = 0.7193747284969079
+    let odot: f64 = nc_clamp(u.x * ox + u.y * oy + u.z * oz, -1.0, 1.0)
+    let od: f64 = std.f64.sqrt(nc_max(2.0 * (1.0 - odot), 0.0))
+    let olympus_cone: f64 = 38.0 * (1.0 - nc_smoothstep(0.05, 0.42, od))
+    let olympus_caldera: f64 = 10.0 * (1.0 - nc_smoothstep(0.02, 0.08, od))
+
+    // Valles Marineris massive equatorial canyon (along y ~ 0, x > 0.25, |z| < 0.85)
+    let canyon_lat: f64 = 1.0 - nc_smoothstep(0.03, 0.16, std.f64.abs(u.y - 0.06 * std.f64.sin(u.z * 4.0)))
+    let canyon_lon: f64 = nc_smoothstep(0.15, 0.45, u.x) * (1.0 - nc_smoothstep(0.65, 0.90, std.f64.abs(u.z)))
+    let valles: f64 = -26.0 * canyon_lat * canyon_lon
+
+    let craters: f64 = nc_crater_stamp(u.x, u.y, u.z, -0.35, -0.78, -0.52, 0.30, 10.0, 3.5)
+        + nc_crater_stamp(u.x, u.y, u.z, 0.65, 0.60, -0.46, 0.22, 7.0, 2.5)
+    highlands + olympus_cone - olympus_caldera + valles + craters
+}
+
+// Ice Europa: fractured tectonic ice ridges (lineae) over smooth icy shell.
+@budget(max_heap_allocs: 0)
+pub fn nc_europa_height(nx: f64, ny: f64, nz: f64) -> f64 {
+    let u: NcVec3 = nc_normalize(nx, ny, nz)
+    let r1: f64 = 1.0 - std.f64.abs(std.f64.sin(u.x * 7.5 + u.y * 5.2 - u.z * 4.8))
+    let r2: f64 = 1.0 - std.f64.abs(std.f64.sin(u.x * 4.3 - u.y * 8.1 + u.z * 6.4))
+    let r3: f64 = 1.0 - std.f64.abs(std.f64.cos(u.x * 9.2 + u.z * 7.7 - u.y * 3.1))
+    let lineae: f64 = 5.5 * r1 * r1 * r1 + 4.5 * r2 * r2 * r2 + 3.0 * r3 * r3 * r3
+    let chaos: f64 = 1.8 * std.f64.sin(u.x * 13.0 + u.y * 11.0 + u.z * 9.0)
+    lineae + chaos - 2.5
+}
+
+// Volcanic Io: sunken glowing lava calderas (paterae) + sulfur shield domes.
+@budget(max_heap_allocs: 0)
+pub fn nc_io_height(nx: f64, ny: f64, nz: f64) -> f64 {
+    let u: NcVec3 = nc_normalize(nx, ny, nz)
+    let plains: f64 = 4.0 * std.f64.sin(u.x * 5.0 + u.y * 4.0) * std.f64.cos(u.z * 5.5)
+    let calderas: f64 = nc_crater_stamp(u.x, u.y, u.z, 0.78, 0.45, -0.43, 0.25, 11.0, 7.5)
+        + nc_crater_stamp(u.x, u.y, u.z, -0.64, -0.52, 0.56, 0.28, 12.0, 8.0)
+        + nc_crater_stamp(u.x, u.y, u.z, 0.12, -0.82, -0.56, 0.22, 9.5, 6.5)
+        + nc_crater_stamp(u.x, u.y, u.z, -0.25, 0.76, 0.60, 0.24, 10.5, 7.0)
+    plains + calderas
+}
+
+@budget(max_heap_allocs: 0)
+pub fn nc_sphere_height(body_id: u32, nx: f64, ny: f64, nz: f64) -> f64 {
+    if !std.f64.is_finite(nx) || !std.f64.is_finite(ny) || !std.f64.is_finite(nz) {
+        return 0.0
+    }
+    if nc_vec_len(nx, ny, nz) <= 1.0e-12 {
+        return 0.0
+    }
+    if body_id == NC_BODY_MOON {
+        return nc_moon_height(nx, ny, nz)
+    }
+    if body_id == NC_BODY_MARS {
+        return nc_mars_height(nx, ny, nz)
+    }
+    if body_id == NC_BODY_GAS_GIANT {
+        let u: NcVec3 = nc_normalize(nx, ny, nz)
+        return 2.5 * std.f64.sin(u.y * 14.0) + 0.8 * std.f64.cos(u.x * 6.0 - u.z * 6.0)
+    }
+    if body_id == NC_BODY_EUROPA {
+        return nc_europa_height(nx, ny, nz)
+    }
+    if body_id == NC_BODY_IO {
+        return nc_io_height(nx, ny, nz)
+    }
+    if body_id == NC_BODY_SUN {
+        let u: NcVec3 = nc_normalize(nx, ny, nz)
+        return 4.5 * std.f64.sin(u.x * 11.0 + u.y * 9.0) * std.f64.cos(u.z * 11.0)
+    }
+    0.0
+}
+
+// ----------------------------------------------------------------------------
+// 9. Dominant Body Frame, Terrain Altitude, Surface Up-Vector & Escape Velocity
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+pub fn nc_dominant_body(x: f64, y: f64, z: f64, time_s: f64) -> NcDomFrame {
+    let best_id: u32 = NC_BODY_FLAT_EARTH
+    let g0: NcVec3 = nc_flat_earth_gravity(x, y, z)
+    let best_mag2: f64 = g0.x * g0.x + g0.y * g0.y + g0.z * g0.z
+
+    for idx in 1u32..NC_BODY_COUNT {
+        let b: NcBody = nc_body_info(idx, time_s)
+        let gi: NcVec3 = nc_sphere_gravity(b, x, y, z)
+        let mag2: f64 = gi.x * gi.x + gi.y * gi.y + gi.z * gi.z
+        if mag2 > best_mag2 {
+            best_mag2 = mag2
+            best_id = idx
+        }
+    }
+
+    if best_id == NC_BODY_FLAT_EARTH {
+        let ax: f64 = std.f64.abs(x)
+        let az: f64 = std.f64.abs(z)
+        let over_top: bool = ax <= NC_FLAT_HALF_X && az <= NC_FLAT_HALF_Z && y >= -40.0
+        let up: NcVec3 = if over_top {
+            NcVec3 { x: 0.0, y: 1.0, z: 0.0 }
+        } else {
+            nc_normalize(-g0.x, -g0.y, -g0.z)
+        }
+        let alt: f64 = if over_top {
+            let sample: NcFlatSample = nc_flat_earth_region(x, z)
+            y - sample.height
+        } else {
+            let cx: f64 = nc_clamp(x, -NC_FLAT_HALF_X, NC_FLAT_HALF_X)
+            let cy: f64 = nc_clamp(y, -NC_FLAT_THICKNESS, 0.0)
+            let cz: f64 = nc_clamp(z, -NC_FLAT_HALF_Z, NC_FLAT_HALF_Z)
+            nc_vec_len(x - cx, y - cy, z - cz)
+        }
+        let phi: f64 = nc_flat_earth_potential(x, y, z)
+        let v_esc: f64 = std.f64.sqrt(nc_max(-2.0 * phi, 0.0))
+        return NcDomFrame {
+            body_id: NC_BODY_FLAT_EARTH,
+            alt,
+            up_x: up.x,
+            up_y: up.y,
+            up_z: up.z,
+            escape_vel: v_esc,
+        }
+    }
+
+    let dom: NcBody = nc_body_info(best_id, time_s)
+    let dx: f64 = x - dom.cx
+    let dy: f64 = y - dom.cy
+    let dz: f64 = z - dom.cz
+    let r: f64 = nc_vec_len(dx, dy, dz)
+    let up: NcVec3 = nc_normalize(dx, dy, dz)
+    let h_surf: f64 = nc_sphere_height(best_id, up.x, up.y, up.z)
+    let alt: f64 = r - (dom.radius + h_surf)
+    let r_eff: f64 = nc_max(r, dom.radius * 0.1)
+    let v_esc: f64 = std.f64.sqrt(2.0 * dom.mass_gm / r_eff)
+    NcDomFrame {
+        body_id: best_id,
+        alt,
+        up_x: up.x,
+        up_y: up.y,
+        up_z: up.z,
+        escape_vel: v_esc,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 10. 4th-Order Runge-Kutta (RK4) Newtonian Orbital Integrators
+// ----------------------------------------------------------------------------
+
+// Full 7-body RK4 step on state `[x, y, z, vx, vy, vz]` over `[time_s, time_s + dt]`.
+@budget(max_heap_allocs: 0)
+pub fn nc_orbit_step_rk4(mut state: [f64], dt: f64, time_s: f64) -> bool {
+    if !nc_slice_finite(state, 6u64) || !std.f64.is_finite(dt) || !std.f64.is_finite(time_s) {
+        return false
+    }
+    if dt == 0.0 || std.f64.abs(dt) > 60.0 {
+        return false
+    }
+    let x0: f64 = state[0]
+    let y0: f64 = state[1]
+    let z0: f64 = state[2]
+    let vx0: f64 = state[3]
+    let vy0: f64 = state[4]
+    let vz0: f64 = state[5]
+
+    let half: f64 = 0.5 * dt
+    let t_mid: f64 = time_s + half
+    let t_end: f64 = time_s + dt
+
+    let a1: NcVec3 = nc_total_gravity(x0, y0, z0, time_s)
+
+    let x2: f64 = x0 + half * vx0
+    let y2: f64 = y0 + half * vy0
+    let z2: f64 = z0 + half * vz0
+    let vx2: f64 = vx0 + half * a1.x
+    let vy2: f64 = vy0 + half * a1.y
+    let vz2: f64 = vz0 + half * a1.z
+    let a2: NcVec3 = nc_total_gravity(x2, y2, z2, t_mid)
+
+    let x3: f64 = x0 + half * vx2
+    let y3: f64 = y0 + half * vy2
+    let z3: f64 = z0 + half * vz2
+    let vx3: f64 = vx0 + half * a2.x
+    let vy3: f64 = vy0 + half * a2.y
+    let vz3: f64 = vz0 + half * a2.z
+    let a3: NcVec3 = nc_total_gravity(x3, y3, z3, t_mid)
+
+    let x4: f64 = x0 + dt * vx3
+    let y4: f64 = y0 + dt * vy3
+    let z4: f64 = z0 + dt * vz3
+    let vx4: f64 = vx0 + dt * a3.x
+    let vy4: f64 = vy0 + dt * a3.y
+    let vz4: f64 = vz0 + dt * a3.z
+    let a4: NcVec3 = nc_total_gravity(x4, y4, z4, t_end)
+
+    let sixth: f64 = dt / 6.0
+    state[0] = x0 + sixth * (vx0 + 2.0 * vx2 + 2.0 * vx3 + vx4)
+    state[1] = y0 + sixth * (vy0 + 2.0 * vy2 + 2.0 * vy3 + vy4)
+    state[2] = z0 + sixth * (vz0 + 2.0 * vz2 + 2.0 * vz3 + vz4)
+    state[3] = vx0 + sixth * (a1.x + 2.0 * a2.x + 2.0 * a3.x + a4.x)
+    state[4] = vy0 + sixth * (a1.y + 2.0 * a2.y + 2.0 * a3.y + a4.y)
+    state[5] = vz0 + sixth * (a1.z + 2.0 * a2.z + 2.0 * a3.z + a4.z)
+    true
+}
+
+// Single-body RK4 orbital integrator (useful for two-body orbital propagation
+// and local moon/planet frame conservation checks).
+@budget(max_heap_allocs: 0)
+pub fn nc_orbit_step_body_rk4(body_id: u32, mut state: [f64], dt: f64, time_s: f64) -> bool {
+    if body_id >= NC_BODY_COUNT || !nc_slice_finite(state, 6u64)
+        || !std.f64.is_finite(dt) || !std.f64.is_finite(time_s)
+        || dt == 0.0 || std.f64.abs(dt) > 60.0 {
+        return false
+    }
+    let x0: f64 = state[0]
+    let y0: f64 = state[1]
+    let z0: f64 = state[2]
+    let vx0: f64 = state[3]
+    let vy0: f64 = state[4]
+    let vz0: f64 = state[5]
+
+    let half: f64 = 0.5 * dt
+    let a1: NcVec3 = nc_body_gravity(body_id, x0, y0, z0, time_s)
+
+    let vx2: f64 = vx0 + half * a1.x
+    let vy2: f64 = vy0 + half * a1.y
+    let vz2: f64 = vz0 + half * a1.z
+    let a2: NcVec3 = nc_body_gravity(body_id, x0 + half * vx0, y0 + half * vy0, z0 + half * vz0, time_s)
+
+    let vx3: f64 = vx0 + half * a2.x
+    let vy3: f64 = vy0 + half * a2.y
+    let vz3: f64 = vz0 + half * a2.z
+    let a3: NcVec3 = nc_body_gravity(body_id, x0 + half * vx2, y0 + half * vy2, z0 + half * vz2, time_s)
+
+    let vx4: f64 = vx0 + dt * a3.x
+    let vy4: f64 = vy0 + dt * a3.y
+    let vz4: f64 = vz0 + dt * a3.z
+    let a4: NcVec3 = nc_body_gravity(body_id, x0 + dt * vx3, y0 + dt * vy3, z0 + dt * vz3, time_s)
+
+    let sixth: f64 = dt / 6.0
+    state[0] = x0 + sixth * (vx0 + 2.0 * vx2 + 2.0 * vx3 + vx4)
+    state[1] = y0 + sixth * (vy0 + 2.0 * vy2 + 2.0 * vy3 + vy4)
+    state[2] = z0 + sixth * (vz0 + 2.0 * vz2 + 2.0 * vz3 + vz4)
+    state[3] = vx0 + sixth * (a1.x + 2.0 * a2.x + 2.0 * a3.x + a4.x)
+    state[4] = vy0 + sixth * (a1.y + 2.0 * a2.y + 2.0 * a3.y + a4.y)
+    state[5] = vz0 + sixth * (a1.z + 2.0 * a2.z + 2.0 * a3.z + a4.z)
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 11. C-ABI Exports (`@export("eb_nc_*")`) for Unified `everbrick.wasm`
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@export("eb_nc_body_count")
+pub fn eb_nc_body_count() -> u32 {
+    NC_BODY_COUNT
+}
+
+// Writes [cx, cy, cz, radius, surf_g, mass_gm, is_flat_slab, ring_in, ring_out, kind].
+@budget(max_heap_allocs: 0)
+@export("eb_nc_body_info")
+pub fn eb_nc_body_info(idx: u32, time_s: f64, mut out: [f64]) -> u32 {
+    if idx >= NC_BODY_COUNT || !std.f64.is_finite(time_s) || out.len() < 10u64 {
+        return 0u32
+    }
+    let b: NcBody = nc_body_info(idx, time_s)
+    out[0] = b.cx
+    out[1] = b.cy
+    out[2] = b.cz
+    out[3] = b.radius
+    out[4] = b.surf_g
+    out[5] = b.mass_gm
+    out[6] = b.is_flat_slab
+    out[7] = b.ring_in
+    out[8] = b.ring_out
+    out[9] = b.kind
+    1u32
+}
+
+// Writes [gx, gy, gz, dom_id, alt, up_x, up_y, up_z].
+@budget(max_heap_allocs: 0)
+@export("eb_nc_gravity_at")
+pub fn eb_nc_gravity_at(x: f64, y: f64, z: f64, time_s: f64, mut out: [f64]) -> u32 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z)
+        || !std.f64.is_finite(time_s) || out.len() < 8u64 {
+        return 0u32
+    }
+    let g: NcVec3 = nc_total_gravity(x, y, z, time_s)
+    let dom: NcDomFrame = nc_dominant_body(x, y, z, time_s)
+    out[0] = g.x
+    out[1] = g.y
+    out[2] = g.z
+    out[3] = dom.body_id.to_f64()
+    out[4] = dom.alt
+    out[5] = dom.up_x
+    out[6] = dom.up_y
+    out[7] = dom.up_z
+    1u32
+}
+
+// RK4 Newtonian integrator on `[x, y, z, vx, vy, vz]`.
+@budget(max_heap_allocs: 0)
+@export("eb_nc_orbit_step")
+pub fn eb_nc_orbit_step(mut state: [f64], dt: f64, time_s: f64) -> u32 {
+    if nc_orbit_step_rk4(mut state, dt, time_s) { 1u32 } else { 0u32 }
+}
+
+// Writes [height, region_id, city_density, water_depth].
+@budget(max_heap_allocs: 0)
+@export("eb_nc_flat_earth_sample")
+pub fn eb_nc_flat_earth_sample(x: f64, z: f64, mut out: [f64]) -> u32 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(z) || out.len() < 4u64 {
+        return 0u32
+    }
+    let s: NcFlatSample = nc_flat_earth_region(x, z)
+    out[0] = s.height
+    out[1] = s.region_id.to_f64()
+    out[2] = s.city_density
+    out[3] = s.water_depth
+    1u32
+}
+
+// Radial terrain height offset in studs for spherical bodies.
+@budget(max_heap_allocs: 0)
+@export("eb_nc_sphere_height")
+pub fn eb_nc_sphere_height(body_id: u32, nx: f64, ny: f64, nz: f64) -> f64 {
+    if body_id >= NC_BODY_COUNT {
+        return 0.0
+    }
+    nc_sphere_height(body_id, nx, ny, nz)
+}
+
+// ----------------------------------------------------------------------------
+// 12. Verification Test Suite (VM & Native Release)
+// ----------------------------------------------------------------------------
+
+test "nc body catalog returns all 7 bodies with exact radii, surface g and rings" {
+    assert eb_nc_body_count() == 7u32
+    let info: [f64; 10] = [0.0; 10]
+    for i in 0u32..7u32 {
+        assert eb_nc_body_info(i, 0.0, mut info) == 1u32
+        assert nc_slice_finite(info, 10u64)
+        assert info[3] > 0.0 && info[4] > 0.0 && info[5] > 0.0
+    }
+    // Body 0: Square Flat Earth
+    assert eb_nc_body_info(NC_BODY_FLAT_EARTH, 0.0, mut info) == 1u32
+    assert info[3] == 1024.0 && info[4] == 24.0 && info[6] == 1.0 && info[9] == 0.0
+    // Body 1: Real Sphere Moon (R=240, d=2200, 0.165G)
+    assert eb_nc_body_info(NC_BODY_MOON, 0.0, mut info) == 1u32
+    assert std.f64.abs(info[0] - 2200.0) < 1.0e-9 && info[3] == 240.0
+    assert std.f64.abs(info[4] - 0.165 * 24.0) < 1.0e-9 && info[6] == 0.0
+    // Body 3: Ringed Gas Giant (R=680, 1.85G, rings 860..1380)
+    assert eb_nc_body_info(NC_BODY_GAS_GIANT, 0.0, mut info) == 1u32
+    assert info[3] == 680.0 && std.f64.abs(info[4] - 1.85 * 24.0) < 1.0e-9
+    assert info[7] == 860.0 && info[8] == 1380.0
+    // Moon moves cleanly along its orbit as time advances
+    let info_t: [f64; 10] = [0.0; 10]
+    assert eb_nc_body_info(NC_BODY_MOON, 25.0, mut info_t) == 1u32
+    let r_t: f64 = nc_vec_len(info_t[0], info_t[1], info_t[2])
+    assert std.f64.abs(r_t - 2200.0) < 1.0e-9 && info_t[2] > 0.0
+}
+
+test "nc flat earth 1G center calibration, downward continent pull and inward edge bend" {
+    let gc: NcVec3 = nc_flat_earth_gravity(0.0, 40.0, 0.0)
+    assert std.f64.abs(gc.x) < 1.0e-12
+    assert std.f64.abs(gc.z) < 1.0e-12
+    assert std.f64.abs(gc.y + 24.0) < 1.0e-10
+
+    // Monotonic inward bend across +X half-axis from center to cliff edge
+    for step in 1i32..17i32 {
+        let px: f64 = step.to_f64() * 64.0
+        let g: NcVec3 = nc_flat_earth_gravity(px, 40.0, 0.0)
+        assert g.y < -5.0
+        assert g.x < -0.5
+        assert std.f64.abs(g.z) < 1.0e-12
+    }
+
+    // All 4 square cliff edges pull inward and downward symmetrically
+    let g_px: NcVec3 = nc_flat_earth_gravity(1024.0, 40.0, 0.0)
+    let g_nx: NcVec3 = nc_flat_earth_gravity(-1024.0, 40.0, 0.0)
+    let g_pz: NcVec3 = nc_flat_earth_gravity(0.0, 40.0, 1024.0)
+    let g_nz: NcVec3 = nc_flat_earth_gravity(0.0, 40.0, -1024.0)
+    assert g_px.x < -5.0 && g_px.y < -4.0
+    assert std.f64.abs(g_px.x + g_nx.x) < 1.0e-12 && std.f64.abs(g_px.y - g_nx.y) < 1.0e-12
+    assert std.f64.abs(g_pz.z + g_nz.z) < 1.0e-12 && std.f64.abs(g_pz.z - g_px.x) < 1.0e-12
+}
+
+test "nc flat earth transitions smoothly to exact 1/r^2 Newtonian gravity in far field" {
+    let g5: NcVec3 = nc_flat_earth_gravity(5000.0, 0.0, 0.0)
+    let g10: NcVec3 = nc_flat_earth_gravity(10000.0, 0.0, 0.0)
+    let g20: NcVec3 = nc_flat_earth_gravity(20000.0, 0.0, 0.0)
+    let m5: f64 = nc_vec_len(g5.x, g5.y, g5.z)
+    let m10: f64 = nc_vec_len(g10.x, g10.y, g10.z)
+    let m20: f64 = nc_vec_len(g20.x, g20.y, g20.z)
+
+    // Inverse-square law: doubling radius divides gravity by 4
+    let ratio_10_20: f64 = m10 / m20
+    assert std.f64.abs(ratio_10_20 - 4.0) < 0.05
+    // Matches exact point-mass GM_flat / r^2 at r = 20000 within 0.5%
+    let exact_20: f64 = NC_FLAT_EARTH_GM / (20000.0 * 20000.0)
+    assert std.f64.abs(m20 - exact_20) / exact_20 < 0.005
+    // Also matches along +Y polar axis at r = 20000 & r = 40000 (accounting for slab thickness/datum)
+    let gy20: NcVec3 = nc_flat_earth_gravity(0.0, 20000.0, 0.0)
+    let gy40: NcVec3 = nc_flat_earth_gravity(0.0, 40000.0, 0.0)
+    let exact_40: f64 = NC_FLAT_EARTH_GM / (40000.0 * 40000.0)
+    assert std.f64.abs(-gy20.y - exact_20) / exact_20 < 0.05
+    assert std.f64.abs(-gy40.y - exact_40) / exact_40 < 0.025
+    assert std.f64.abs((-gy20.y / -gy40.y) - 4.0) < 0.1
+    assert m5 > m10 && m10 > m20
+}
+
+test "nc real sphere moon 0.165G radial gravity on all 6 poles and equator directions" {
+    let moon: NcBody = nc_body_info(NC_BODY_MOON, 0.0)
+    let dirs_x: [f64; 6] = [1.0, -1.0, 0.0, 0.0, 0.0, 0.0]
+    let dirs_y: [f64; 6] = [0.0, 0.0, 1.0, -1.0, 0.0, 0.0]
+    let dirs_z: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 1.0, -1.0]
+    let out: [f64; 8] = [0.0; 8]
+
+    for i in 0u64..6u64 {
+        let ux: f64 = dirs_x[i]
+        let uy: f64 = dirs_y[i]
+        let uz: f64 = dirs_z[i]
+        let px: f64 = moon.cx + ux * NC_MOON_RADIUS
+        let py: f64 = moon.cy + uy * NC_MOON_RADIUS
+        let pz: f64 = moon.cz + uz * NC_MOON_RADIUS
+
+        // Moon's own field is exact 0.165G radially inward
+        let gm: NcVec3 = nc_body_gravity(NC_BODY_MOON, px, py, pz, 0.0)
+        let mag: f64 = nc_vec_len(gm.x, gm.y, gm.z)
+        assert std.f64.abs(mag - 3.96) < 1.0e-10
+        let inward: f64 = -(gm.x * ux + gm.y * uy + gm.z * uz)
+        assert std.f64.abs(inward - 3.96) < 1.0e-10
+
+        // Full 7-body field still pulls inward on all 6 faces & identifies Moon as dominant
+        assert eb_nc_gravity_at(px, py, pz, 0.0, mut out) == 1u32
+        assert out[3] == 1.0
+        let net_inward: f64 = -(out[0] * ux + out[1] * uy + out[2] * uz)
+        assert net_inward > 1.0
+        assert std.f64.abs(out[5] - ux) < 1.0e-10
+        assert std.f64.abs(out[6] - uy) < 1.0e-10
+        assert std.f64.abs(out[7] - uz) < 1.0e-10
+
+        // Moon cratered terrain height is finite and realistic
+        let h: f64 = eb_nc_sphere_height(NC_BODY_MOON, ux, uy, uz)
+        assert std.f64.is_finite(h) && h > -25.0 && h < 25.0
+    }
+}
+
+test "nc earth-moon L1 gravity null point exists in open space and flips dominance" {
+    let l1: NcVec3 = nc_earth_moon_l1(0.0)
+    // Strictly between Flat-Earth cliff edge (1024) and Moon near surface (2200 - 240 = 1960)
+    assert l1.x > 1100.0 && l1.x < 1955.0
+    assert std.f64.abs(l1.y) < 1.0e-9 && std.f64.abs(l1.z) < 1.0e-9
+
+    let ge: NcVec3 = nc_flat_earth_gravity(l1.x, l1.y, l1.z)
+    let gm: NcVec3 = nc_body_gravity(NC_BODY_MOON, l1.x, l1.y, l1.z, 0.0)
+    let net_x: f64 = ge.x + gm.x
+    assert std.f64.abs(net_x) < 1.0e-5
+
+    // 25 studs Earthward of L1 -> Flat Earth dominates; 25 studs Moonward -> Moon dominates
+    let dom_earth: NcDomFrame = nc_dominant_body(l1.x - 25.0, l1.y, l1.z, 0.0)
+    let dom_moon: NcDomFrame = nc_dominant_body(l1.x + 25.0, l1.y, l1.z, 0.0)
+    assert dom_earth.body_id == NC_BODY_FLAT_EARTH
+    assert dom_moon.body_id == NC_BODY_MOON
+}
+
+test "nc circular lunar orbit and flat-earth orbit RK4 energy conservation < 0.5% drift" {
+    // 1) Circular lunar orbit at r = 300 studs (60 studs above Moon surface)
+    let moon: NcBody = nc_body_info(NC_BODY_MOON, 0.0)
+    let r_orb: f64 = 300.0
+    let v_orb: f64 = std.f64.sqrt(NC_MOON_GM / r_orb)
+    let st: [f64; 6] = [moon.cx + r_orb, moon.cy, moon.cz, 0.0, v_orb, 0.0]
+    let e0: f64 = 0.5 * v_orb * v_orb - NC_MOON_GM / r_orb
+    let dt: f64 = 0.25
+    let max_drift: f64 = 0.0
+    for _step in 0i32..300i32 {
+        assert nc_orbit_step_body_rk4(NC_BODY_MOON, mut st, dt, 0.0)
+        assert nc_slice_finite(st, 6u64)
+        let r: f64 = nc_vec_len(st[0] - moon.cx, st[1] - moon.cy, st[2] - moon.cz)
+        let v2: f64 = st[3] * st[3] + st[4] * st[4] + st[5] * st[5]
+        let e: f64 = 0.5 * v2 - NC_MOON_GM / r
+        let drift: f64 = std.f64.abs(e - e0) / std.f64.abs(e0)
+        if drift > max_drift { max_drift = drift }
+        assert std.f64.abs(r - r_orb) < 0.5
+    }
+    assert max_drift < 0.005
+
+    // 2) Circular orbit around the Square Flat Earth at r = 3800 studs
+    let r_fe: f64 = 3800.0
+    let g_fe: NcVec3 = nc_flat_earth_gravity(r_fe, 0.0, 0.0)
+    let v_fe: f64 = std.f64.sqrt(-g_fe.x * r_fe)
+    let sfe: [f64; 6] = [r_fe, 0.0, 0.0, 0.0, 0.0, v_fe]
+    let e0_fe: f64 = 0.5 * v_fe * v_fe + nc_flat_earth_potential(r_fe, 0.0, 0.0)
+    let max_drift_fe: f64 = 0.0
+    for _step in 0i32..400i32 {
+        assert nc_orbit_step_body_rk4(NC_BODY_FLAT_EARTH, mut sfe, 1.0, 0.0)
+        let v2: f64 = sfe[3] * sfe[3] + sfe[4] * sfe[4] + sfe[5] * sfe[5]
+        let e: f64 = 0.5 * v2 + nc_flat_earth_potential(sfe[0], sfe[1], sfe[2])
+        let drift: f64 = std.f64.abs(e - e0_fe) / std.f64.abs(e0_fe)
+        if drift > max_drift_fe { max_drift_fe = drift }
+    }
+    assert max_drift_fe < 0.005
+
+    // 3) Full 7-body eb_nc_orbit_step advances cleanly without NaNs
+    let full_st: [f64; 6] = [r_fe, 0.0, 0.0, 0.0, 0.0, v_fe]
+    let t: f64 = 0.0
+    for _step in 0i32..60i32 {
+        assert eb_nc_orbit_step(mut full_st, 0.5, t) == 1u32
+        assert nc_slice_finite(full_st, 6u64)
+        t += 0.5
+    }
+}
+
+test "nc all 12 square flat-earth regions are reachable with valid elevation and water" {
+    let sample_x: [f64; 12] = [
+        0.0, 320.0, 0.0, -600.0, -600.0, 0.0, -600.0, 640.0, 0.0, 600.0, 650.0, 980.0,
+    ]
+    let sample_z: [f64; 12] = [
+        0.0, 0.0, 340.0, -500.0, 0.0, 600.0, 600.0, -560.0, -700.0, 600.0, 0.0, 0.0,
+    ]
+    let out: [f64; 4] = [0.0; 4]
+    let seen: [u32; 12] = [0u32; 12]
+    for i in 0u64..12u64 {
+        assert eb_nc_flat_earth_sample(sample_x[i], sample_z[i], mut out) == 1u32
+        assert nc_slice_finite(out, 4u64)
+        let rid: u32 = out[1].to_u32()
+        assert rid == i.to_u32()
+        seen[i] = 1u32
+        assert out[2] >= 0.0 && out[2] <= 1.0
+        assert out[3] >= 0.0
+    }
+    for i in 0u64..12u64 {
+        assert seen[i] == 1u32
+    }
+    // Spaceport Plateau is razor-flat at y = 32.0; Snow Alpine is elevated; Crystal Harbor has water
+    let sp: NcFlatSample = nc_flat_earth_region(650.0, 0.0)
+    let alp: NcFlatSample = nc_flat_earth_region(-600.0, -500.0)
+    let harb: NcFlatSample = nc_flat_earth_region(0.0, 360.0)
+    assert std.f64.abs(sp.height - 32.0) < 1.0e-9
+    assert alp.height > 30.0
+    assert harb.water_depth > 0.0
+}
+
+test "nc mars olympus mons and valles marineris, gas giant, europa, io and sun physics" {
+    // Mars: Olympus Mons peak > +20, Valles Marineris equatorial canyon < -15
+    let h_olympus: f64 = eb_nc_sphere_height(NC_BODY_MARS, -0.60, 0.35, 0.7193747)
+    let h_valles: f64 = eb_nc_sphere_height(NC_BODY_MARS, 1.0, 0.0, 0.0)
+    assert h_olympus > 20.0
+    assert h_valles < -15.0
+
+    // Verify surface gravity and dominance on Mars, Gas Giant, Europa, Io and Sun
+    let ids: [u32; 5] = [
+        NC_BODY_MARS, NC_BODY_GAS_GIANT, NC_BODY_EUROPA, NC_BODY_IO, NC_BODY_SUN,
+    ]
+    let out: [f64; 8] = [0.0; 8]
+    for i in 0u64..5u64 {
+        let id: u32 = ids[i]
+        let b: NcBody = nc_body_info(id, 0.0)
+        let h_surf: f64 = eb_nc_sphere_height(id, 0.0, 1.0, 0.0)
+        assert std.f64.is_finite(h_surf)
+        let r_surf: f64 = b.radius + h_surf
+        // At exact surface along +Y, dominant body is `id`, alt == 0, up == (0, 1, 0)
+        assert eb_nc_gravity_at(b.cx, b.cy + r_surf, b.cz, 0.0, mut out) == 1u32
+        assert nc_slice_finite(out, 8u64)
+        assert out[3].to_u32() == id
+        assert std.f64.abs(out[4]) < 1.0e-9
+        assert std.f64.abs(out[5]) < 1.0e-9 && std.f64.abs(out[6] - 1.0) < 1.0e-9
+        // Body's own gravity at mean radius matches surf_g exactly
+        let gb: NcVec3 = nc_body_gravity(id, b.cx, b.cy + b.radius, b.cz, 0.0)
+        assert std.f64.abs(-gb.y - b.surf_g) < 1.0e-9
+        // Escape velocity is positive and matches sqrt(2*GM/r)
+        let dom: NcDomFrame = nc_dominant_body(b.cx, b.cy + b.radius, b.cz, 0.0)
+        let v_esc_expected: f64 = std.f64.sqrt(2.0 * b.mass_gm / b.radius)
+        assert std.f64.abs(dom.escape_vel - v_esc_expected) < 1.0e-9
+    }
+}
+
+test "nc flat earth top surface up-vector is +Y and terrain altitude is exact" {
+    let out: [f64; 8] = [0.0; 8]
+    let sample: NcFlatSample = nc_flat_earth_region(650.0, 0.0)
+    assert eb_nc_gravity_at(650.0, sample.height + 12.5, 0.0, 0.0, mut out) == 1u32
+    assert out[3] == 0.0
+    assert std.f64.abs(out[4] - 12.5) < 1.0e-9
+    assert out[5] == 0.0 && out[6] == 1.0 && out[7] == 0.0
+}
+
+test "nc fail-closed C-ABI validation rejects NaN, Inf, bad indices and short buffers" {
+    let nan: f64 = 0.0 / 0.0
+    let inf: f64 = 1.0 / 0.0
+    let short4: [f64; 4] = [0.0; 4]
+    let info: [f64; 10] = [0.0; 10]
+    let grav: [f64; 8] = [0.0; 8]
+    let samp: [f64; 4] = [0.0; 4]
+    let st: [f64; 6] = [100.0, 50.0, 0.0, 1.0, 0.0, 0.0]
+
+    assert eb_nc_body_info(7u32, 0.0, mut info) == 0u32
+    assert eb_nc_body_info(0u32, nan, mut info) == 0u32
+    assert eb_nc_body_info(0u32, 0.0, mut short4) == 0u32
+
+    assert eb_nc_gravity_at(nan, 0.0, 0.0, 0.0, mut grav) == 0u32
+    assert eb_nc_gravity_at(0.0, inf, 0.0, 0.0, mut grav) == 0u32
+    assert eb_nc_gravity_at(0.0, 40.0, 0.0, 0.0, mut short4) == 0u32
+
+    assert eb_nc_orbit_step(mut st, 0.0, 0.0) == 0u32 && st[0] == 100.0
+    assert eb_nc_orbit_step(mut st, nan, 0.0) == 0u32 && st[0] == 100.0
+    assert eb_nc_orbit_step(mut st, 120.0, 0.0) == 0u32 && st[0] == 100.0
+    assert eb_nc_orbit_step(mut short4, 0.1, 0.0) == 0u32
+
+    assert eb_nc_flat_earth_sample(nan, 0.0, mut samp) == 0u32
+    assert eb_nc_sphere_height(99u32, 1.0, 0.0, 0.0) == 0.0
+    assert eb_nc_sphere_height(NC_BODY_MOON, 0.0, 0.0, 0.0) == 0.0
+    assert eb_nc_sphere_height(NC_BODY_MOON, nan, 1.0, 0.0) == 0.0
+}

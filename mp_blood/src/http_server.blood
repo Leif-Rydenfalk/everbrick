@@ -1,0 +1,1057 @@
+namespace everbrick_mp
+
+pub linear struct WsHandoff {
+    fd: std.os.Fd,
+    room: str,
+    player_id: str,
+    who: u64,
+    last_seq: u64,
+    last_version: u64,
+    initial_rx: std.bytes.Bytes,
+}
+
+pub linear struct WsConn {
+    conn_id: u64,
+    fd: std.os.Fd,
+    room: str,
+    player_id: str,
+    who: u64,
+    last_seq: u64,
+    last_version: u64,
+    last_activity_ms: u64,
+    last_ping_ms: u64,
+    rx_buf: std.bytes.Bytes,
+    tx_buf: std.bytes.Bytes,
+    tx_off: u64,
+    frag_opcode: u8,
+    frag_buf: std.bytes.Bytes,
+    want_write: bool,
+    closed: bool,
+}
+
+priv enum HttpReadStatus {
+    Ok { req: str, leftover: std.bytes.Bytes },
+    TooLarge,
+    HeaderTooLarge,
+    BadRequest,
+    Empty,
+}
+
+priv fn now_ms_mono() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+priv fn build_cors_headers(mut out: std.bytes.Bytes) {
+    out.push_str("Server: ")
+    out.push_str(SERVER_BANNER)
+    out.push_str("\r\nX-Everbrick-Engine: ")
+    out.push_str(ENGINE_TAG)
+    out.push_str("\r\nAccess-Control-Allow-Origin: *\r\n")
+    out.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+    out.push_str("Access-Control-Allow-Headers: Content-Type, X-Player-Id, X-Room-Code\r\n")
+    out.push_str("Access-Control-Max-Age: 86400\r\n")
+    out.push_str("Cache-Control: no-store\r\n")
+    out.push_str("Connection: close\r\n")
+}
+
+priv fn build_json_response(status: str, body: str, head_only: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 384)
+    out.push_str("HTTP/1.1 ")
+    out.push_str(status)
+    out.push_str("\r\n")
+    build_cors_headers(mut out)
+    out.push_str("Content-Type: application/json; charset=utf-8\r\n")
+    out.push_str("Content-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\n\r\n")
+    if !head_only {
+        out.push_str(body)
+    }
+    out
+}
+
+priv fn build_204_preflight() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_str("HTTP/1.1 204 No Content\r\n")
+    build_cors_headers(mut out)
+    out.push_str("Content-Length: 0\r\n\r\n")
+    out
+}
+
+priv fn build_error_response(status: str, err: str, detail: str) -> std.bytes.Bytes {
+    let body = std.json.encode(ErrorResp { ok: false, error: err.clone(), detail: detail.clone() })
+    build_json_response(status, body, false)
+}
+
+priv fn send_all_quiet(conn: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.send(conn, data) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4 {
+        return .None
+    }
+    let last = buf.len - 4
+    for i in 0..=last {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_http_request(conn: std.os.Fd, mut buf: std.bytes.Bytes, mut tmp: std.bytes.Bytes) -> HttpReadStatus needs { std.sys.Net } {
+    buf.clear()
+    let headers_done = false
+    let content_len: u64 = 0
+    let expected_total: u64 = 0
+
+    loop (reads: u64 = 0) {
+        if reads >= 64 {
+            break
+        }
+        tmp.clear()
+        let n = std.sys.Net.recv_upto(conn, mut tmp, 8192) catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 {
+            break
+        }
+        buf.push_bytes(tmp.view_of())
+
+        if !headers_done {
+            if find_header_end(buf.view_of()) is .Some(hpos) {
+                if hpos > MAX_HTTP_HEADER_BYTES {
+                    return .HeaderTooLarge
+                }
+                headers_done = true
+                let hdr_bytes = buf.view_of()[0..(hpos + 4)]
+                let hdr_str = std.text.from_utf8_slice(hdr_bytes) catch {
+                    std.Malformed { .. } => return .BadRequest,
+                }
+                content_len = parse_content_length(hdr_str)
+                if content_len > MAX_FRAME_BYTES {
+                    return .TooLarge
+                }
+                expected_total = hpos + 4 + content_len
+            } else if buf.len() > MAX_HTTP_HEADER_BYTES {
+                return .HeaderTooLarge
+            }
+        }
+        if headers_done && buf.len() >= expected_total {
+            break
+        }
+        continue(reads + 1)
+    }
+
+    if buf.is_empty() {
+        return .Empty
+    }
+    if !headers_done {
+        return .BadRequest
+    }
+    if buf.len() < expected_total {
+        return .BadRequest
+    }
+
+    let req_slice = buf.view_of()[0..expected_total]
+    let req_str = std.text.from_utf8_slice(req_slice) catch {
+        std.Malformed { .. } => return .BadRequest,
+    }
+    let leftover = std.bytes.Bytes.new()
+    if buf.len() > expected_total {
+        leftover.push_bytes(buf.view_of()[expected_total..buf.len()])
+    }
+    .Ok { req: move req_str, leftover: move leftover }
+}
+
+priv fn parse_request_line(req: str) -> Option<(str, str)> {
+    let line_end = req.find("\r\n") catch { NotFound { .. } => req.len() }
+    let first = req[0..line_end].clone()
+    let parts = first.split(" ")
+    if parts.len() < 3 {
+        return .None
+    }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let proto = parts[2].clone()
+    if !proto.starts_with("HTTP/1.") {
+        return .None
+    }
+    if method != "GET" && method != "POST" && method != "HEAD" && method != "OPTIONS" {
+        return .None
+    }
+    .Some((move method, move target))
+}
+
+priv fn extract_body(req: str) -> str {
+    let pos = req.find("\r\n\r\n") catch { NotFound { .. } => return "" }
+    if pos + 4 >= req.len() {
+        return ""
+    }
+    req[(pos + 4)..req.len()].clone()
+}
+
+priv fn is_ws_upgrade(req: str) -> bool {
+    let up = ascii_lower(extract_header_val(req, "upgrade"))
+    let conn = ascii_lower(extract_header_val(req, "connection"))
+    let key = extract_header_val(req, "sec-websocket-key")
+    up == "websocket" && conn.contains("upgrade") && key.len() >= 16 && key.len() <= 64
+}
+
+priv fn build_join_from_query(query: str) -> JoinInput {
+    let out = default_join_input()
+    out.room = sanitize_room_code(parse_query_param(query, "room"))
+    out.player_id = sanitize_id(parse_query_param(query, "player_id"), MAX_ID_LEN)
+    out.who = parse_query_u64(query, "who", 0)
+    out.name = sanitize_text(parse_query_param(query, "name"), MAX_NAME_LEN, "Builder")
+    let wp = sanitize_id(parse_query_param(query, "wardrobe"), MAX_ID_LEN)
+    if !wp.is_empty() {
+        out.wardrobe_preset = wp
+    }
+    let eq = sanitize_id(parse_query_param(query, "item"), MAX_ID_LEN)
+    if !eq.is_empty() {
+        out.equipped_item_id = eq
+    }
+    out
+}
+
+priv fn handle_http_or_ws(
+    move conn: std.os.Fd,
+    mgr_sh: std.sync.Shared<std.sync.Mutex<RoomManager>>,
+    ws_count: std.sync.Shared<std.sync.Atomic<u64>>,
+    ws_tx: std.sync.Sink<WsHandoff>,
+    port: u16,
+    mut buf: std.bytes.Bytes,
+    mut tmp: std.bytes.Bytes,
+) needs { std.sys.Net, std.sys.Clock } {
+    let read_res = read_http_request(conn, mut buf, mut tmp)
+    let (raw_req, leftover) = match read_res {
+        .Ok { req, leftover } => (move req, move leftover),
+        .TooLarge => {
+            std.sync.Shared.with_mutex(mgr_sh) { mut m => m.record_rejected_frame() }
+            let resp = build_error_response("413 Payload Too Large", "PayloadTooLarge", "frame exceeds 64 KB limit")
+            let _ = send_all_quiet(conn, resp.view_of())
+            std.sys.Net.close_quiet(move conn)
+            return
+        },
+        .HeaderTooLarge => {
+            std.sync.Shared.with_mutex(mgr_sh) { mut m => m.record_rejected_frame() }
+            let resp = build_error_response("431 Request Header Fields Too Large", "HeaderTooLarge", "HTTP headers exceed 16 KB limit")
+            let _ = send_all_quiet(conn, resp.view_of())
+            std.sys.Net.close_quiet(move conn)
+            return
+        },
+        .BadRequest => {
+            std.sync.Shared.with_mutex(mgr_sh) { mut m => m.record_rejected_frame() }
+            let resp = build_error_response("400 Bad Request", "BadRequest", "malformed HTTP/1.1 request")
+            let _ = send_all_quiet(conn, resp.view_of())
+            std.sys.Net.close_quiet(move conn)
+            return
+        },
+        .Empty => {
+            std.sys.Net.close_quiet(move conn)
+            return
+        },
+    }
+
+    let (method, raw_target) = match parse_request_line(raw_req) {
+        .Some(pair) => pair,
+        .None => {
+            std.sync.Shared.with_mutex(mgr_sh) { mut m => m.record_rejected_frame() }
+            let resp = build_error_response("400 Bad Request", "MalformedRequestLine", "invalid HTTP request line")
+            let _ = send_all_quiet(conn, resp.view_of())
+            std.sys.Net.close_quiet(move conn)
+            return
+        },
+    }
+
+    if method == "OPTIONS" {
+        let resp = build_204_preflight()
+        let _ = send_all_quiet(conn, resp.view_of())
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+
+    let (raw_path, query) = split_path_query(raw_target)
+    let path = strip_mp_prefix(raw_path)
+    let head_only = method == "HEAD"
+    let now_ms = now_ms_mono()
+
+    // 1. Native RFC-6455 WebSocket upgrade at /ws
+    if method == "GET" && (path == "/ws" || path == "/ws/") && is_ws_upgrade(raw_req) {
+        let cur_ws = std.sync.Shared.with(ws_count) { a => a.load(.Relaxed) }
+        if cur_ws >= WS_MAX_CONNS {
+            let resp = build_error_response("503 Service Unavailable", "WsCapacityReached", "too many concurrent WebSocket peers")
+            let _ = send_all_quiet(conn, resp.view_of())
+            std.sys.Net.close_quiet(move conn)
+            return
+        }
+        let ws_key = extract_header_val(raw_req, "sec-websocket-key")
+        let join_in = build_join_from_query(query)
+        let join_res: std.Result<(DeltaResp, u64), str> = std.sync.Shared.with_mutex(mgr_sh) { mut m =>
+            match m.join_room(join_in, now_ms) {
+                .Ok(d) => {
+                    let ver = m.room_version(d.room)
+                    std.Result.Ok((d, ver))
+                },
+                .Err(e) => std.Result.Err(e),
+            }
+        }
+        match join_res {
+            .Err(err_code) => {
+                let status = if err_code == "RoomFull" || err_code == "RoomLimitReached" {
+                    "429 Too Many Requests"
+                } else {
+                    "400 Bad Request"
+                }
+                let resp = build_error_response(status, err_code, "could not join room")
+                let _ = send_all_quiet(conn, resp.view_of())
+                std.sys.Net.close_quiet(move conn)
+                return
+            },
+            .Ok((welcome, room_ver)) => {
+                let hs = ws_build_handshake_response(ws_key)
+                let welcome_json = std.json.encode(welcome)
+                ws_encode_text(welcome_json, mut hs)
+                if !send_all_quiet(conn, hs.view_of()) {
+                    std.sync.Shared.with_mutex(mgr_sh) { mut m =>
+                        let _ = m.leave_room(welcome.room, welcome.player_id, now_ms)
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                    return
+                }
+                let nb_ok = match try std.sys.Net.set_nonblocking(conn, true) {
+                    .Ok(()) => true,
+                    .Err(_) => false,
+                }
+                if !nb_ok {
+                    std.sync.Shared.with_mutex(mgr_sh) { mut m =>
+                        let _ = m.leave_room(welcome.room, welcome.player_id, now_ms)
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                    return
+                }
+                let handoff = WsHandoff {
+                    fd: move conn,
+                    room: welcome.room.clone(),
+                    player_id: welcome.player_id.clone(),
+                    who: welcome.who,
+                    last_seq: welcome.seq,
+                    last_version: room_ver,
+                    initial_rx: move leftover,
+                }
+                match ws_tx.try_send(move handoff) {
+                    .Ok(()) => return,
+                    .Err(.Full { item }) => {
+                        let WsHandoff { fd, room, player_id, .. } = move item
+                        std.sync.Shared.with_mutex(mgr_sh) { mut m =>
+                            let _ = m.leave_room(room, player_id, now_ms)
+                        }
+                        std.sys.Net.close_quiet(move fd)
+                        return
+                    },
+                    .Err(.Closed { item }) => {
+                        let WsHandoff { fd, room, player_id, .. } = move item
+                        std.sync.Shared.with_mutex(mgr_sh) { mut m =>
+                            let _ = m.leave_room(room, player_id, now_ms)
+                        }
+                        std.sys.Net.close_quiet(move fd)
+                        return
+                    },
+                }
+            },
+        }
+    }
+
+    // 2. GET /health
+    if (method == "GET" || head_only) && (path == "/health" || path == "/api/health" || path == "/") {
+        let cur_ws = std.sync.Shared.with(ws_count) { a => a.load(.Relaxed) }
+        let health = std.sync.Shared.with_mutex(mgr_sh) { mut m =>
+            let _ = m.reap_all_stale(now_ms)
+            m.health_snapshot(port, cur_ws, now_ms)
+        }
+        let resp = build_json_response("200 OK", std.json.encode(health), head_only)
+        let _ = send_all_quiet(conn, resp.view_of())
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+
+    // 3. GET /rooms
+    if (method == "GET" || head_only) && (path == "/rooms" || path == "/api/rooms") {
+        let rooms = std.sync.Shared.with_mutex(mgr_sh) { mut m => m.list_rooms(now_ms) }
+        let resp = build_json_response("200 OK", std.json.encode(rooms), head_only)
+        let _ = send_all_quiet(conn, resp.view_of())
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+
+    // 4. POST /room/create (also POST /rooms)
+    if (method == "POST" || method == "GET") && (path == "/room/create" || path == "/api/room/create" || (method == "POST" && path == "/rooms")) {
+        let res = std.sync.Shared.with_mutex(mgr_sh) { mut m => m.create_private_room(now_ms) }
+        let resp = match res {
+            .Ok(cr) => build_json_response("200 OK", std.json.encode(cr), false),
+            .Err(err_code) => build_error_response("429 Too Many Requests", err_code, "room limit reached"),
+        }
+        let _ = send_all_quiet(conn, resp.view_of())
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+
+    // 5. POST/GET /join
+    if (method == "POST" || method == "GET") && (path == "/join" || path == "/api/join") {
+        let join_parsed: std.Result<JoinInput, str> = if method == "POST" {
+            parse_join_json(extract_body(raw_req))
+        } else {
+            .Ok(build_join_from_query(query))
+        }
+        let resp = match join_parsed {
+            .Err(err_code) => {
+                std.sync.Shared.with_mutex(mgr_sh) { mut m => m.record_rejected_frame() }
+                build_error_response("400 Bad Request", err_code, "invalid join payload")
+            },
+            .Ok(jin) => {
+                let res = std.sync.Shared.with_mutex(mgr_sh) { mut m => m.join_room(jin, now_ms) }
+                match res {
+                    .Ok(delta) => build_json_response("200 OK", std.json.encode(delta), false),
+                    .Err(err_code) => {
+                        let status = if err_code == "RoomFull" || err_code == "RoomLimitReached" {
+                            "429 Too Many Requests"
+                        } else {
+                            "400 Bad Request"
+                        }
+                        build_error_response(status, err_code, "join rejected")
+                    },
+                }
+            },
+        }
+        let _ = send_all_quiet(conn, resp.view_of())
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+
+    // 6. POST/GET /sync (20 Hz HTTP JSON-delta exchange & fallback!)
+    if (method == "POST" || method == "GET") && (path == "/sync" || path == "/api/sync") {
+        let sync_parsed: std.Result<SyncInput, str> = if method == "POST" {
+            parse_sync_json(extract_body(raw_req))
+        } else {
+            let s = default_sync_input()
+            s.room = sanitize_room_code(parse_query_param(query, "room"))
+            s.player_id = sanitize_id(parse_query_param(query, "player_id"), MAX_ID_LEN)
+            s.who = parse_query_u64(query, "who", 0)
+            s.name = sanitize_text(parse_query_param(query, "name"), MAX_NAME_LEN, "")
+            s.since_seq = parse_query_u64(query, "since_seq", 0)
+            .Ok(move s)
+        }
+        let resp = match sync_parsed {
+            .Err(err_code) => {
+                std.sync.Shared.with_mutex(mgr_sh) { mut m => m.record_rejected_frame() }
+                let status = if err_code == "PayloadTooLarge" { "413 Payload Too Large" } else { "400 Bad Request" }
+                build_error_response(status, err_code, "invalid sync payload")
+            },
+            .Ok(sin) => {
+                let res = std.sync.Shared.with_mutex(mgr_sh) { mut m => m.apply_sync(sin, now_ms) }
+                match res {
+                    .Ok(delta) => build_json_response("200 OK", std.json.encode(delta), false),
+                    .Err(err_code) => {
+                        let status = if err_code == "RoomFull" || err_code == "RoomLimitReached" {
+                            "429 Too Many Requests"
+                        } else {
+                            "400 Bad Request"
+                        }
+                        build_error_response(status, err_code, "sync rejected")
+                    },
+                }
+            },
+        }
+        let _ = send_all_quiet(conn, resp.view_of())
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+
+    // 7. POST /leave
+    if method == "POST" && (path == "/leave" || path == "/api/leave") {
+        let parsed = parse_sync_json(extract_body(raw_req))
+        let resp = match parsed {
+            .Err(err_code) => build_error_response("400 Bad Request", err_code, "invalid leave payload"),
+            .Ok(sin) => {
+                std.sync.Shared.with_mutex(mgr_sh) { mut m =>
+                    let _ = m.leave_room(sin.room, sin.player_id, now_ms)
+                }
+                build_json_response("200 OK", std.json.encode(LeaveResp { ok: true, room: sin.room, player_id: sin.player_id }), false)
+            },
+        }
+        let _ = send_all_quiet(conn, resp.view_of())
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+
+    let resp = build_error_response("404 Not Found", "NotFound", "unknown multiplayer endpoint")
+    let _ = send_all_quiet(conn, resp.view_of())
+    std.sys.Net.close_quiet(move conn)
+}
+
+priv fn run_http_worker(
+    move rx: std.sync.Receiver<std.os.Fd>,
+    move mgr_sh: std.sync.Shared<std.sync.Mutex<RoomManager>>,
+    move ws_count: std.sync.Shared<std.sync.Atomic<u64>>,
+    move ws_tx: std.sync.Sink<WsHandoff>,
+    port: u16,
+) needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+    loop (handled: u64 = 0) {
+        let conn = rx.recv() catch {
+            std.sync.ChannelClosed { .. } => break,
+        }
+        handle_http_or_ws(move conn, mgr_sh, ws_count, ws_tx, port, mut buf, mut tmp)
+        continue(handled + 1)
+    }
+    std.sync.Receiver.release(move rx)
+    std.sync.Sink.release(move ws_tx)
+    std.sync.Shared.release_atomic(move ws_count)
+    std.sync.Shared.release_mutex(move mgr_sh)
+}
+
+// -----------------------------------------------------------------------------
+// Non-Blocking epoll (std.sys.Poll) Full-Duplex WebSocket Reactor
+// -----------------------------------------------------------------------------
+
+priv fn compact_bytes_prefix(mut b: std.bytes.Bytes, consumed: u64) {
+    if consumed == 0 {
+        return
+    }
+    if consumed >= b.len() {
+        b.clear()
+        return
+    }
+    let rem = b.len() - consumed
+    let next = std.bytes.Bytes.with_capacity(rem)
+    next.push_bytes(b.view_of()[consumed..b.len()])
+    b = move next
+}
+
+priv fn ws_queue_bytes(mut c: WsConn, data: [u8]) {
+    if c.tx_buf.len() - c.tx_off + data.len > WS_MAX_TX_QUEUE {
+        // Backpressure: slow peer cannot OOM the server
+        c.closed = true
+        return
+    }
+    c.tx_buf.push_bytes(data)
+}
+
+priv fn ws_flush_tx(mut c: WsConn, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if c.closed || c.tx_off >= c.tx_buf.len() {
+        if c.want_write && !c.closed {
+            c.want_write = false
+            std.sys.Poll.modify_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: c.conn_id }, std.sys.Interest.of(.Readable)) catch {
+                std.sys.IoError { .. } => { c.closed = true },
+            }
+        }
+        return
+    }
+    loop (iters: u64 = 0) {
+        if iters >= 16 || c.tx_off >= c.tx_buf.len() {
+            break
+        }
+        match try std.sys.Net.send_from(c.fd, c.tx_buf, c.tx_off) {
+            .Ok(sent) => {
+                if sent == 0 {
+                    break
+                }
+                c.tx_off += sent
+            },
+            .Err(err) => {
+                if err.kind == .WouldBlock {
+                    break
+                }
+                c.closed = true
+                return
+            },
+        }
+        continue(iters + 1)
+    }
+    if c.tx_off >= c.tx_buf.len() {
+        c.tx_buf.clear()
+        c.tx_off = 0
+        if c.want_write {
+            c.want_write = false
+            std.sys.Poll.modify_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: c.conn_id }, std.sys.Interest.of(.Readable)) catch {
+                std.sys.IoError { .. } => { c.closed = true },
+            }
+        }
+    } else {
+        if c.tx_off > 4096 {
+            compact_bytes_prefix(mut c.tx_buf, c.tx_off)
+            c.tx_off = 0
+        }
+        if !c.want_write {
+            c.want_write = true
+            let interest = std.sys.Interest.of(.Readable).with(.Writable)
+            std.sys.Poll.modify_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: c.conn_id }, interest) catch {
+                std.sys.IoError { .. } => { c.closed = true },
+            }
+        }
+    }
+}
+
+priv fn ws_handle_text_message(
+    mut c: WsConn,
+    text: str,
+    mgr_sh: std.sync.Shared<std.sync.Mutex<RoomManager>>,
+    now_ms: u64,
+) {
+    match parse_sync_json(text) {
+        .Err(err_code) => {
+            std.sync.Shared.with_mutex(mgr_sh) { mut m => m.record_rejected_frame() }
+            let err_json = std.json.encode(ErrorResp { ok: false, error: err_code, detail: "ignored invalid ws payload" })
+            let frame = std.bytes.Bytes.with_capacity(err_json.len() + 16)
+            ws_encode_text(err_json, mut frame)
+            ws_queue_bytes(mut c, frame.view_of())
+            return
+        },
+        .Ok(sin_raw) => {
+            let sin = move sin_raw
+            if sin.msg_type == "ping" {
+                let pong_json = "{\"ok\":true,\"kind\":\"pong\",\"server_ms\":$now_ms}"
+                let frame = std.bytes.Bytes.with_capacity(pong_json.len() + 16)
+                ws_encode_text(pong_json, mut frame)
+                ws_queue_bytes(mut c, frame.view_of())
+                return
+            }
+            // Pin room & player_id to this WS connection's authenticated identity
+            sin.room = c.room.clone()
+            sin.player_id = c.player_id.clone()
+            sin.who = c.who
+            sin.since_seq = c.last_seq
+            if sin.leave {
+                c.closed = true
+                return
+            }
+            let _ = std.sync.Shared.with_mutex(mgr_sh) { mut m =>
+                m.apply_sync(sin, now_ms)
+            }
+        },
+    }
+}
+
+priv fn ws_process_rx_frames(
+    mut c: WsConn,
+    mgr_sh: std.sync.Shared<std.sync.Mutex<RoomManager>>,
+    now_ms: u64,
+) {
+    loop (frames: u64 = 0) {
+        if c.closed || frames >= 32 || c.rx_buf.is_empty() {
+            break
+        }
+        match ws_try_decode_frame(c.rx_buf.view_of()) {
+            .Incomplete => break,
+            .ProtocolError { close_code, .. } => {
+                std.sync.Shared.with_mutex(mgr_sh) { mut m => m.record_rejected_frame() }
+                let cf = std.bytes.Bytes.with_capacity(8)
+                ws_encode_close(close_code, mut cf)
+                ws_queue_bytes(mut c, cf.view_of())
+                c.closed = true
+                break
+            },
+            .Frame { opcode, fin, payload, consumed } => {
+                compact_bytes_prefix(mut c.rx_buf, consumed)
+                c.last_activity_ms = now_ms
+
+                if opcode == WS_OP_CLOSE {
+                    let cf = std.bytes.Bytes.with_capacity(8)
+                    ws_encode_close(1000, mut cf)
+                    ws_queue_bytes(mut c, cf.view_of())
+                    c.closed = true
+                    break
+                } else if opcode == WS_OP_PING {
+                    let pf = std.bytes.Bytes.with_capacity(payload.len() + 8)
+                    ws_encode_pong(payload.view_of(), mut pf)
+                    ws_queue_bytes(mut c, pf.view_of())
+                } else if opcode == WS_OP_PONG {
+                    // Heartbeat ack
+                } else if opcode == WS_OP_TEXT || opcode == WS_OP_BINARY {
+                    if fin {
+                        c.frag_opcode = 0
+                        c.frag_buf.clear()
+                        let txt = std.text.from_utf8_slice(payload.view_of()) catch {
+                            std.Malformed { .. } => {
+                                std.sync.Shared.with_mutex(mgr_sh) { mut m => m.record_rejected_frame() }
+                                continue(frames + 1)
+                            },
+                        }
+                        ws_handle_text_message(mut c, txt, mgr_sh, now_ms)
+                    } else {
+                        c.frag_opcode = opcode
+                        c.frag_buf.clear()
+                        c.frag_buf.push_bytes(payload.view_of())
+                    }
+                } else if opcode == WS_OP_CONT {
+                    if c.frag_opcode == 0 {
+                        c.closed = true
+                        break
+                    }
+                    if c.frag_buf.len() + payload.len() > MAX_FRAME_BYTES {
+                        std.sync.Shared.with_mutex(mgr_sh) { mut m => m.record_rejected_frame() }
+                        let cf = std.bytes.Bytes.with_capacity(8)
+                        ws_encode_close(1009, mut cf)
+                        ws_queue_bytes(mut c, cf.view_of())
+                        c.closed = true
+                        break
+                    }
+                    c.frag_buf.push_bytes(payload.view_of())
+                    if fin {
+                        let txt = c.frag_buf.to_str() catch {
+                            std.Malformed { .. } => {
+                                c.frag_opcode = 0
+                                c.frag_buf.clear()
+                                continue(frames + 1)
+                            },
+                        }
+                        c.frag_opcode = 0
+                        c.frag_buf.clear()
+                        ws_handle_text_message(mut c, txt, mgr_sh, now_ms)
+                    }
+                }
+            },
+        }
+        continue(frames + 1)
+    }
+}
+
+priv fn run_ws_reactor(
+    move ws_rx: std.sync.Receiver<WsHandoff>,
+    move mgr_sh: std.sync.Shared<std.sync.Mutex<RoomManager>>,
+    move ws_count: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("everbrick-mp: failed to open epoll poller")
+            std.sync.Receiver.release(move ws_rx)
+            std.sync.Shared.release_atomic(move ws_count)
+            std.sync.Shared.release_mutex(move mgr_sh)
+            return
+        },
+    }
+
+    let conns: Vec<WsConn> = Vec.new_linear()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(128)
+    let tmp = std.bytes.Bytes.with_capacity(8192)
+    let next_conn_id: u64 = 1
+    let last_reap_ms = now_ms_mono()
+
+    loop (tick: u64 = 1) {
+        if tick == 0 {
+            break
+        }
+        let now_ms = now_ms_mono()
+
+        // 1. Drain newly upgraded WebSocket handoffs from HTTP workers
+        let shutting_down = false
+        loop (drained: u64 = 0) {
+            if drained >= 64 {
+                break
+            }
+            match ws_rx.try_recv() {
+                .Ok(h) => {
+                    let WsHandoff { fd, room, player_id, who, last_seq, last_version, initial_rx } = move h
+                    let cid = next_conn_id
+                    next_conn_id += 1
+                    let reg_ok = match try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: cid }, std.sys.Interest.of(.Readable)) {
+                        .Ok(()) => true,
+                        .Err(_) => false,
+                    }
+                    if reg_ok {
+                        let wc = WsConn {
+                            conn_id: cid,
+                            fd: move fd,
+                            room: move room,
+                            player_id: move player_id,
+                            who: who,
+                            last_seq: last_seq,
+                            last_version: last_version,
+                            last_activity_ms: now_ms,
+                            last_ping_ms: now_ms,
+                            rx_buf: move initial_rx,
+                            tx_buf: std.bytes.Bytes.with_capacity(2048),
+                            tx_off: 0,
+                            frag_opcode: 0,
+                            frag_buf: std.bytes.Bytes.new(),
+                            want_write: false,
+                            closed: false,
+                        }
+                        if !wc.rx_buf.is_empty() {
+                            ws_process_rx_frames(mut wc, mgr_sh, now_ms)
+                        }
+                        conns.push_linear(move wc)
+                    } else {
+                        std.sync.Shared.with_mutex(mgr_sh) { mut m =>
+                            let _ = m.leave_room(room, player_id, now_ms)
+                        }
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                },
+                .Err(.Empty) => break,
+                .Err(.Closed) => {
+                    shutting_down = true
+                    break
+                },
+            }
+            continue(drained + 1)
+        }
+        if shutting_down {
+            break
+        }
+
+        // Update atomic WS connection gauge
+        let cur_len = conns.len_linear()
+        std.sync.Shared.with(ws_count) { a => a.store(cur_len, .Relaxed) }
+
+        // 2. Wait up to 2 ms on epoll (wakes instantaneously in microseconds when any WS sends data!)
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(2000000)) catch {
+            std.sys.IoError { .. } => 0,
+        }
+
+        let after_ms = now_ms_mono()
+
+        // 3. Process readable / writable / hangup socket events
+        if !events.is_empty() {
+            for ev in events {
+                let target_id = ev.token.raw
+                for c in mut conns {
+                    if c.conn_id == target_id {
+                        if ev.error || ev.hangup {
+                            // Drain any remaining bytes before marking closed
+                            if ev.readable {
+                                tmp.clear()
+                                let n = std.sys.Net.recv_upto(c.fd, mut tmp, 8192) catch {
+                                    std.sys.IoError { .. } => 0,
+                                }
+                                if n > 0 && c.rx_buf.len() + n <= MAX_FRAME_BYTES + 16 {
+                                    c.rx_buf.push_bytes(tmp.view_of())
+                                    ws_process_rx_frames(mut c, mgr_sh, after_ms)
+                                }
+                            }
+                            c.closed = true
+                        } else {
+                            if ev.readable && !c.closed {
+                                loop (r_it: u64 = 0) {
+                                    if r_it >= 8 || c.closed {
+                                        break
+                                    }
+                                    tmp.clear()
+                                    match try std.sys.Net.recv_upto(c.fd, mut tmp, 16384) {
+                                        .Ok(0) => {
+                                            c.closed = true
+                                            break
+                                        },
+                                        .Ok(n) => {
+                                            if c.rx_buf.len() + n > MAX_FRAME_BYTES + 64 {
+                                                std.sync.Shared.with_mutex(mgr_sh) { mut m => m.record_rejected_frame() }
+                                                let cf = std.bytes.Bytes.with_capacity(8)
+                                                ws_encode_close(1009, mut cf)
+                                                ws_queue_bytes(mut c, cf.view_of())
+                                                c.closed = true
+                                                break
+                                            }
+                                            c.rx_buf.push_bytes(tmp.view_of())
+                                            ws_process_rx_frames(mut c, mgr_sh, after_ms)
+                                        },
+                                        .Err(err) => {
+                                            if err.kind != .WouldBlock {
+                                                c.closed = true
+                                            }
+                                            break
+                                        },
+                                    }
+                                    continue(r_it + 1)
+                                }
+                            }
+                            if ev.writable && !c.closed {
+                                ws_flush_tx(mut c, mut poller)
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
+        // 4. Instant Room Delta Fan-Out (pushes to ALL WS peers in any modified room within < 2 ms!)
+        if cur_len > 0 {
+            let frame_buf = std.bytes.Bytes.with_capacity(2048)
+            std.sync.Shared.with_mutex(mgr_sh) { mut m =>
+                if after_ms >= last_reap_ms + 1000 {
+                    let _ = m.reap_all_stale(after_ms)
+                    last_reap_ms = after_ms
+                }
+                for c in mut conns {
+                    if c.closed {
+                        continue
+                    }
+                    if m.ws_delta_if_dirty(c.room, c.player_id, c.who, c.last_seq, c.last_version, after_ms) is .Some((new_seq, new_ver, json)) {
+                        c.last_seq = new_seq
+                        c.last_version = new_ver
+                        frame_buf.clear()
+                        ws_encode_text(json, mut frame_buf)
+                        ws_queue_bytes(mut c, frame_buf.view_of())
+                    }
+                    // Keepalive Ping every 10s if idle so Safari/iPad & Cloudflare proxies stay warm!
+                    if after_ms >= c.last_ping_ms + 10000 {
+                        c.last_ping_ms = after_ms
+                        frame_buf.clear()
+                        ws_encode_ping(mut frame_buf)
+                        ws_queue_bytes(mut c, frame_buf.view_of())
+                    }
+                }
+            }
+
+            // Flush outbound bytes outside the RoomManager mutex!
+            for c in mut conns {
+                if c.tx_off < c.tx_buf.len() {
+                    ws_flush_tx(mut c, mut poller)
+                }
+            }
+        } else if after_ms >= last_reap_ms + 2000 {
+            std.sync.Shared.with_mutex(mgr_sh) { mut m =>
+                let _ = m.reap_all_stale(after_ms)
+            }
+            last_reap_ms = after_ms
+        }
+
+        // 5. Clean up any closed connections (deregister epoll, remove from room, close linear Fd)
+        let dead_ids: Vec<u64> = []
+        for c in conns {
+            if c.closed {
+                dead_ids.push(c.conn_id)
+            }
+        }
+        for did in dead_ids {
+            let found_idx: Option<u64> = .None
+            let idx: u64 = 0
+            for c in conns {
+                if c.conn_id == did {
+                    found_idx = .Some(idx)
+                    break
+                }
+                idx += 1
+            }
+            if found_idx is .Some(di) {
+                if conns.try_remove(di) is .Some(dead) {
+                    let WsConn { fd, room, player_id, .. } = move dead
+                    std.sys.Poll.deregister_fd(mut poller, fd.borrow()) catch {
+                        std.sys.IoError { .. } => std.sys.Stdio.eprintln("everbrick-mp: epoll deregister skipped on closed fd"),
+                    }
+                    std.sync.Shared.with_mutex(mgr_sh) { mut m =>
+                        let _ = m.leave_room(room, player_id, after_ms)
+                    }
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+        }
+
+        continue(tick + 1)
+    }
+
+    // Shutdown cleanup: cleanly close all live linear Fds
+    conns.drain_with { move c =>
+        let WsConn { fd, .. } = move c
+        std.sys.Poll.deregister_fd(mut poller, fd.borrow()) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("everbrick-mp: epoll shutdown deregister skipped"),
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sys.Poll.close(mut poller) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("everbrick-mp: epoll shutdown close skipped"),
+    }
+    std.sync.Receiver.release(move ws_rx)
+    std.sync.Shared.release_atomic(move ws_count)
+    std.sync.Shared.release_mutex(move mgr_sh)
+}
+
+pub fn serve_mp(port: u16) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 256 }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("everbrick-mp: failed to bind 127.0.0.1:$port")
+            return 1
+        },
+    }
+
+    let now_ms = now_ms_mono()
+    let mgr_sh = std.sync.Shared.new_mutex(RoomManager.new(now_ms))
+    let ws_count = std.sync.Shared.new_atomic(0u64)
+
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(256)
+    let conn_sink = conn_ch.sink()
+    let ws_ch: std.sync.Channel<WsHandoff> = std.sync.Channel.new(256)
+    let ws_sink = ws_ch.sink()
+
+    std.sys.Stdio.eprintln("everbrick-mp v$SERVER_VERSION ($ENGINE_TAG, $HTTP_WORKERS HTTP workers + epoll WS reactor) listening on 127.0.0.1:$port (default room $DEFAULT_ROOM, max $MAX_ROOMS rooms x $MAX_PLAYERS_PER_ROOM players)")
+
+    std.sync.Channel.with_receiver(conn_ch) { conn_rx =>
+        std.sync.Channel.with_receiver(ws_ch) { ws_rx =>
+            scope {
+                let reactor_task = fork {
+                    let r_rx = ws_rx.share()
+                    let r_mgr = mgr_sh.share()
+                    let r_cnt = ws_count.share()
+                    run_ws_reactor(move r_rx, move r_mgr, move r_cnt)
+                }
+
+                let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                for _w in 0..HTTP_WORKERS {
+                    let t = fork {
+                        let w_rx = conn_rx.share()
+                        let w_mgr = mgr_sh.share()
+                        let w_cnt = ws_count.share()
+                        let w_ws_tx = ws_sink.share()
+                        run_http_worker(move w_rx, move w_mgr, move w_cnt, move w_ws_tx, port)
+                    }
+                    workers.push_linear(move t)
+                }
+
+                loop (accepted: u64 = 1) {
+                    if accepted == 0 {
+                        break
+                    }
+                    let conn = std.sys.Net.accept(listener) catch {
+                        std.sys.IoError { .. } => continue(accepted + 1),
+                    }
+                    match conn_sink.send(move conn) {
+                        .Ok(()) => {},
+                        .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                        .Err(.Closed { item }) => {
+                            std.sys.Net.close_quiet(move item)
+                            break
+                        },
+                    }
+                    continue(accepted + 1)
+                }
+
+                std.sync.Sink.close(conn_sink)
+                std.sync.Sink.close(ws_sink)
+                workers.drain_with { move t =>
+                    std.tasks.Task.join_ok(move t)
+                }
+                std.tasks.Task.join_ok(move reactor_task)
+            }
+        }
+    }
+
+    std.sync.Sink.release(move conn_sink)
+    std.sync.Sink.release(move ws_sink)
+    std.sync.Channel.close_drain(move conn_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Channel.close_drain(move ws_ch) { move h =>
+        let WsHandoff { fd, .. } = move h
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sync.Shared.release_atomic(move ws_count)
+    std.sync.Shared.release_mutex(move mgr_sh)
+    std.sys.Net.close_quiet(move listener)
+    0
+}

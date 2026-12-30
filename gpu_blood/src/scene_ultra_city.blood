@@ -1,0 +1,2889 @@
+namespace everbrick_gpu
+
+// Pure Blood 0.0.23 V3 Ultra-High-Detail LEGO Metropolis, Living Waterfront Boulevard,
+// Harbor Fleet, Grand Suspension Bridge, Classical Vitruvian Capitol & Fiery LEGO Asteroid
+//
+// 100% ABI-compatible with V3 gpu_blood (scene_mode = 1u, MAX_BRICKS = 250K, MAX_STATIC = 120K,
+// MAX_CHUNKS = 4096, BrickBody 112B, ChunkBody 128B, RenderInst 64B, HDR FLAG_EMISSIVE = 4u / 0x200u)
+// PLUS explicit Stud-Clutch Bond graph (ClutchBond / bonds_gpu) & 5-Shot Camera Waypoints!
+//
+// COORDINATE SYSTEM (exact match to gpu_shaders.blood scene_mode == 1u):
+//   z < 18.0       : Endless Multi-Brick LEGO Ocean (-192..+18 interactive, -768..+16 horizon ring)
+//   z in [18, 24)  : Stepped Stone Waterfront Seawall (y=2.4 at 18..21, y=4.4 at 21..24)
+//   z in [24, 34)  : Waterfront Promenade (y=6.0) with bollards, benches, trees, minifigures
+//   z in [34, 46)  : Grand Harbor Boulevard (y=6.0) with 4-lane asphalt, crosswalks, raised sidewalks,
+//                    24 movable LEGO vehicles, 32 breakable glowing streetlamps & 6 traffic lights
+//   z in [46, 185) : Hero Downtown (z=46..68), Central Avenue Vista -> Vitruvian Capitol (z=118),
+//                    Midtown & Harbor Warehouses (z=84..122), Uptown Financial Skyline (z=132..176)
+//   z in [185, 240): Elevated Horizon Supertall Ridge (y=10.8) crowning the sprawling 45-building metropolis!
+//   Sun            : (+0.62, +0.56, -0.55) illuminating ocean-facing (-Z) facades with golden-hour light!
+
+// =============================================================================
+// PUBLIC CONSTANTS & V3 GPU ABI FLAGS (Zero-conflict UC_ namespace prefix)
+// =============================================================================
+pub const UC_MAX_DYNAMIC_BRICKS: u32 = 240000u32
+pub const UC_MAX_STATIC_BRICKS: u32  = 110000u32
+pub const UC_MAX_CHUNKS: u32         = 2048u32
+
+// Dynamic BrickBody.col_flags_chunk.y bit flags (exact match to V3 gpu_shaders.blood!)
+pub const UC_FLAG_TRANS: u32         = 1u32
+pub const UC_FLAG_LOOSE: u32         = 2u32
+pub const UC_FLAG_EMISSIVE: u32      = 4u32
+
+// Static RenderInst.col_flags.y bit flags (exact match to V3 gpu_shaders.blood!)
+pub const UC_STATIC_FLAG_TRANS: u32    = 256u32
+pub const UC_STATIC_FLAG_EMISSIVE: u32 = 512u32
+pub const UC_MAT_EMISSIVE: f32         = 5.0f32
+
+// Stud-Clutch Bond Type Flags
+pub const UC_BOND_VERTICAL: u32      = 1u32
+pub const UC_BOND_LATERAL: u32       = 2u32
+pub const UC_BOND_FOUNDATION: u32    = 4u32
+pub const UC_BOND_ASTEROID: u32      = 8u32
+
+// Well-known Asteroid Chunk IDs & Exact Trajectory Constants
+pub const UC_CID_ASTEROID_ROOT: u32      = 1u32
+pub const UC_CID_ASTEROID_SUB_START: u32 = 2u32
+pub const UC_CID_ASTEROID_SUB_END: u32   = 17u32
+
+pub const UC_ASTEROID_START_X: f32   = -62.0f32
+pub const UC_ASTEROID_START_Y: f32   = 120.0f32
+pub const UC_ASTEROID_START_Z: f32   = -76.0f32
+pub const UC_ASTEROID_IMPACT_X: f32  = 12.0f32
+pub const UC_ASTEROID_IMPACT_Y: f32  = 6.0f32
+pub const UC_ASTEROID_IMPACT_Z: f32  = 24.0f32
+pub const UC_ASTEROID_VEL_X: f32     = 49.0f32
+pub const UC_ASTEROID_VEL_Y: f32     = -66.0f32
+pub const UC_ASTEROID_VEL_Z: f32     = 66.0f32
+pub const UC_ASTEROID_RADIUS: f32    = 13.5f32
+
+// Recommended V3 SceneConfig Shockwave & Tsunami Tuning
+pub const UC_REC_LAUNCH_FRAME: u32   = 240u32
+pub const UC_REC_SHOCK_ENERGY: f32   = 115000.0f32
+pub const UC_REC_SHOCK_SPEED: f32    = 145.0f32
+pub const UC_REC_TSUNAMI_STR: f32    = 2.15f32
+pub const UC_REC_CRATER_RAD: f32     = 20.0f32
+
+// Extended Authentic Saturated LEGO ABS + Translucent + HDR Emissive Palette (0xAARRGGBB)
+pub const UC_COL_WARM_CREAM: u32       = 0xFFF0E4C8u32
+pub const UC_COL_ARTDECO_TAN: u32      = 0xFFD9BE8Au32
+pub const UC_COL_SAND_GREEN: u32       = 0xFF789E82u32
+pub const UC_COL_DARK_RED: u32         = 0xFF7A1419u32
+pub const UC_COL_MEDIUM_BLUE: u32      = 0xFF4A8CC7u32
+pub const UC_COL_STEEL_BLUE: u32       = 0xFF3E5872u32
+pub const UC_COL_BRIGHT_ORANGE: u32    = 0xFFFE8A18u32
+pub const UC_COL_TAXI_YELLOW: u32      = 0xFFFFC814u32
+pub const UC_COL_BRIGHT_GREEN: u32     = 0xFF2EA043u32
+pub const UC_COL_DARK_GREEN: u32       = 0xFF184632u32
+pub const UC_COL_REDDISH_BROWN: u32    = 0xFF6B3A24u32
+pub const UC_COL_PEARL_SILVER: u32     = 0xFFBCC4CCu32
+pub const UC_COL_ASPHALT: u32          = 0xFF34383Eu32
+pub const UC_COL_SIDEWALK: u32         = 0xFFB4BAC0u32
+pub const UC_COL_FLOWER_PINK: u32      = 0xFFEC548Cu32
+pub const UC_COL_GLASS_LIGHT_BLUE: u32 = 0xB86CD4FAu32
+pub const UC_COL_GLASS_CLEAR: u32      = 0xA8DCF4FFu32
+pub const UC_COL_GLASS_SMOKE: u32      = 0xC4384E64u32
+pub const UC_COL_OFFICE_WARM: u32      = 0xFFFFE294u32
+pub const UC_COL_OFFICE_AMBER: u32     = 0xFFFFBE55u32
+pub const UC_COL_LAMP_YELLOW: u32      = 0xE8FFEE66u32
+pub const UC_COL_TAIL_RED: u32         = 0xE8FF2020u32
+pub const UC_COL_TRAFFIC_GREEN: u32    = 0xE828FF58u32
+pub const UC_COL_LAVA_CORE: u32        = 0xFFFFF060u32
+pub const UC_COL_LAVA_ORANGE: u32      = 0xF2FF6A10u32
+pub const UC_COL_LAVA_RED: u32         = 0xECFF1E08u32
+
+// =============================================================================
+// PUBLIC DATA STRUCTURES
+// =============================================================================
+@derive(Copy)
+pub struct ClutchBond {
+    pub chunk_a: u32
+    pub chunk_b: u32
+    pub anchor_x: f32
+    pub anchor_y: f32
+    pub anchor_z: f32
+    pub normal_x: f32
+    pub normal_y: f32
+    pub normal_z: f32
+    pub stud_count: u32
+    pub clutch_strength: f32
+    pub shear_strength: f32
+    pub flags: u32
+}
+
+pub struct CameraWaypoint {
+    pub shot_id: u32
+    pub start_frame: u32
+    pub end_frame: u32
+    pub eye_x0: f32
+    pub eye_y0: f32
+    pub eye_z0: f32
+    pub eye_x1: f32
+    pub eye_y1: f32
+    pub eye_z1: f32
+    pub tgt_x0: f32
+    pub tgt_y0: f32
+    pub tgt_z0: f32
+    pub tgt_x1: f32
+    pub tgt_y1: f32
+    pub tgt_z1: f32
+    pub fov_deg: f32
+    pub shadow_half_extent: f32
+}
+
+pub struct UltraCityMeta {
+    pub hero_downtown_bricks: u32
+    pub capitol_bricks: u32
+    pub skyline_bricks: u32
+    pub bridge_and_cranes_bricks: u32
+    pub harbor_fleet_bricks: u32
+    pub street_life_dyn_bricks: u32
+    pub asteroid_bricks: u32
+    pub total_dynamic_bricks: u32
+    pub total_static_bricks: u32
+    pub total_bricks: u32
+
+    pub cid_asteroid_root: u32
+    pub cid_asteroid_sub_start: u32
+    pub cid_asteroid_sub_end: u32
+    pub cid_hero_start: u32
+    pub cid_hero_end: u32
+    pub cid_capitol_start: u32
+    pub cid_capitol_end: u32
+    pub cid_skyline_start: u32
+    pub cid_skyline_end: u32
+    pub cid_bridge_start: u32
+    pub cid_bridge_end: u32
+    pub cid_ships_start: u32
+    pub cid_ships_end: u32
+    pub cid_vehicles_start: u32
+    pub cid_vehicles_end: u32
+    pub cid_street_props_start: u32
+    pub cid_street_props_end: u32
+    pub total_chunks: u32
+
+    pub building_count: u32
+    pub vehicle_count: u32
+    pub minifig_count: u32
+    pub tree_count: u32
+    pub lamp_count: u32
+    pub ship_count: u32
+
+    pub bonds: Vec<ClutchBond>
+    pub bonds_gpu: Vec<f32>
+    pub cameras: Vec<CameraWaypoint>
+}
+
+pub struct UltraCityBundle {
+    pub scene: SceneData
+    pub dynamic_count: u32
+    pub meta: UltraCityMeta
+}
+
+// =============================================================================
+// EXACT ANALYTICAL TERRAIN HEIGHT (Matches V3 gpu_shaders.blood scene_mode=1u!)
+// =============================================================================
+pub fn ultra_city_terrain_height(x: f32, z: f32) -> f32 {
+    let h: f32 = -10.0f32
+    if z > 8.0f32 && std.f32.abs(x) < 220.0f32 {
+        let t: f32 = std.f32.clamp((z - 8.0f32) / 10.0f32, 0.0f32, 1.0f32)
+        h = -10.0f32 + 10.6f32 * t * t
+    }
+    if std.f32.abs(x) < 210.0f32 {
+        if z >= 18.0f32 && z < 21.0f32 {
+            h = std.f32.max(h, 2.4f32)
+        } else if z >= 21.0f32 && z < 24.0f32 {
+            h = std.f32.max(h, 4.4f32)
+        } else if z >= 24.0f32 && z < 185.0f32 {
+            h = std.f32.max(h, 6.0f32)
+        } else if z >= 185.0f32 && z < 280.0f32 {
+            h = std.f32.max(h, 10.8f32)
+        }
+    }
+    // West Harbor Cargo Wharf Pier (x in [-118, -86], z in [-16, 24])
+    if x >= -118.0f32 && x <= -86.0f32 && z >= -16.0f32 && z <= 24.0f32 {
+        h = std.f32.max(h, 4.4f32)
+    }
+    // East Industrial Bridge-Approach Pier (x in [50, 82], z in [-8, 24])
+    if x >= 50.0f32 && x <= 82.0f32 && z >= -8.0f32 && z <= 24.0f32 {
+        h = std.f32.max(h, 4.8f32)
+    }
+    // East Rocky Lighthouse Headland Island (center = (144, -8), radius = 28)
+    let hdx: f32 = x - 144.0f32
+    let hdz: f32 = z + 8.0f32
+    let hd: f32 = std.f32.sqrt(hdx * hdx + hdz * hdz)
+    if hd < 28.0f32 {
+        let plateau: f32 = if hd < 13.0f32 {
+            14.0f32
+        } else {
+            let frac: f32 = (28.0f32 - hd) / 15.0f32
+            std.f32.floor(frac * 7.0f32) * 2.0f32
+        }
+        h = std.f32.max(h, plateau)
+    }
+    h
+}
+
+// =============================================================================
+// 5-SHOT FEATURE-FILM CAMERA WAYPOINTS (660 frames @ 30fps = 22.0s!)
+// Matches V3 main.blood timing & shadow_half_extent cascade!
+// =============================================================================
+pub fn ultra_city_camera_waypoints() -> Vec<CameraWaypoint> {
+    let cams: Vec<CameraWaypoint> = Vec.with_capacity(5u64)
+    // Shot 1 (0..149): ULTRA-CLOSE-UP BOULEVARD & BUILDING DETAIL INSPECTION (3-10 studs from awnings, taxis, lamps, recessed glowing interiors & Capitol vista!)
+    cams.push(CameraWaypoint {
+        shot_id: 1u32, start_frame: 0u32, end_frame: 149u32,
+        eye_x0: -32.0f32, eye_y0: 10.6f32, eye_z0: 36.0f32,
+        eye_x1: 24.0f32,  eye_y1: 16.5f32, eye_z1: 35.0f32,
+        tgt_x0: -18.0f32, tgt_y0: 13.0f32, tgt_z0: 54.0f32,
+        tgt_x1: 18.0f32,  tgt_y1: 22.0f32, tgt_z1: 58.0f32,
+        fov_deg: 46.0f32, shadow_half_extent: 64.0f32,
+    })
+    // Shot 2 (150..269): WIDE ENTIRE METROPOLIS + ENDLESS LEGO OCEAN + BLAZING FIERY ASTEROID RE-ENTRY!
+    cams.push(CameraWaypoint {
+        shot_id: 2u32, start_frame: 150u32, end_frame: 269u32,
+        eye_x0: -18.0f32, eye_y0: 58.0f32, eye_z0: -134.0f32,
+        eye_x1: 26.0f32,  eye_y1: 68.0f32, eye_z1: -144.0f32,
+        tgt_x0: -6.0f32,  tgt_y0: 36.0f32, tgt_z0: 26.0f32,
+        tgt_x1: 10.0f32,  tgt_y1: 26.0f32, tgt_z1: 38.0f32,
+        fov_deg: 50.0f32, shadow_half_extent: 185.0f32,
+    })
+    // Shot 3 (270..419): DIRECT WATERFRONT ASTEROID IMPACT + METEORITE SHATTER + SKYSCRAPER TOPPLE + TOWERING TSUNAMI!
+    cams.push(CameraWaypoint {
+        shot_id: 3u32, start_frame: 270u32, end_frame: 419u32,
+        eye_x0: -44.0f32, eye_y0: 36.0f32, eye_z0: -78.0f32,
+        eye_x1: -12.0f32, eye_y1: 30.0f32, eye_z1: -66.0f32,
+        tgt_x0: 14.0f32,  tgt_y0: 18.0f32, tgt_z0: 32.0f32,
+        tgt_x1: 18.0f32,  tgt_y1: 18.0f32, tgt_z1: 42.0f32,
+        fov_deg: 50.0f32, shadow_half_extent: 165.0f32,
+    })
+    // Shot 4 (420..539): LOW ACTION SWOOP PAST PITCHING SHIPS, CRASHING TSUNAMI, TUMBLING CARS & FALLING WALL PANELS!
+    cams.push(CameraWaypoint {
+        shot_id: 4u32, start_frame: 420u32, end_frame: 539u32,
+        eye_x0: -38.0f32, eye_y0: 16.5f32, eye_z0: -46.0f32,
+        eye_x1: 38.0f32,  eye_y1: 18.0f32, eye_z1: -44.0f32,
+        tgt_x0: 12.0f32,  tgt_y0: 14.0f32, tgt_z0: 36.0f32,
+        tgt_x1: 20.0f32,  tgt_y1: 13.0f32, tgt_z1: 38.0f32,
+        fov_deg: 48.0f32, shadow_half_extent: 115.0f32,
+    })
+    // Shot 5 (540..659): EPIC WIDE AFTERMATH — GLOWING WATERFRONT RUINS VS STANDING CAPITOL, SKYLINE, BRIDGE & LIGHTHOUSE!
+    cams.push(CameraWaypoint {
+        shot_id: 5u32, start_frame: 540u32, end_frame: 659u32,
+        eye_x0: 76.0f32,  eye_y0: 56.0f32, eye_z0: -116.0f32,
+        eye_x1: -48.0f32, eye_y1: 68.0f32, eye_z1: -136.0f32,
+        tgt_x0: 10.0f32,  tgt_y0: 22.0f32, tgt_z0: 56.0f32,
+        tgt_x1: 8.0f32,   tgt_y1: 24.0f32, tgt_z1: 68.0f32,
+        fov_deg: 50.0f32, shadow_half_extent: 200.0f32,
+    })
+    cams
+}
+
+// =============================================================================
+// INTERNAL BUILDER CONTEXT (Guarantees exact 0.000000 stationary drift!)
+// =============================================================================
+priv struct UcBuilder {
+    pub dyn_buf: Vec<f32>
+    pub cbuf: Vec<f32>
+    pub st_buf: Vec<f32>
+    pub bonds: Vec<ClutchBond>
+    pub bonds_gpu: Vec<f32>
+    pub dcnt: u32
+    pub scnt: u32
+    pub next_cid: u32
+    pub rng: u32
+    pub chunk_px: Vec<f32>
+    pub chunk_py: Vec<f32>
+    pub chunk_pz: Vec<f32>
+    pub building_count: u32
+    pub vehicle_count: u32
+    pub minifig_count: u32
+    pub tree_count: u32
+    pub lamp_count: u32
+    pub ship_count: u32
+}
+
+@overflow(wrap)
+priv fn uc_rng(mut b: UcBuilder) -> f32 {
+    b.rng = (b.rng * 1664525u32) + 1013904223u32
+    ((b.rng >> 8u32) & 65535u32).to_f32() / 65535.0f32
+}
+
+priv fn uc_write_chunk(mut b: UcBuilder, cid: u32,
+                       px: f32, py: f32, pz: f32,
+                       hx: f32, hy: f32, hz: f32,
+                       mass: f32, state: u32, parent_id: u32, bld_id: u32,
+                       clutch: f32) {
+    if cid >= UC_MAX_CHUNKS { return }
+    let ci: u64 = cid.to_u64()
+    b.chunk_px[ci] = px
+    b.chunk_py[ci] = py
+    b.chunk_pz[ci] = pz
+
+    let lx: f32 = if state == CHUNK_WELDED { px - b.chunk_px[parent_id.to_u64()] } else { 0.0f32 }
+    let ly: f32 = if state == CHUNK_WELDED { py - b.chunk_py[parent_id.to_u64()] } else { 0.0f32 }
+    let lz: f32 = if state == CHUNK_WELDED { pz - b.chunk_pz[parent_id.to_u64()] } else { 0.0f32 }
+
+    let base: u64 = ci * 32u64
+    let is_static: bool = (state == CHUNK_STATIC) || (state == CHUNK_WELDED)
+    let inv_m: f32 = if is_static { 0.0f32 } else { 1.0f32 / std.f32.max(mass, 1.0f32) }
+    let wx: f32 = hx * 2.0f32
+    let wy: f32 = hy * 2.0f32
+    let wz: f32 = hz * 2.0f32
+    let ix: f32 = std.f32.max(mass * (wy * wy + wz * wz) / 12.0f32, 8.0f32)
+    let iy: f32 = std.f32.max(mass * (wx * wx + wz * wz) / 12.0f32, 8.0f32)
+    let iz: f32 = std.f32.max(mass * (wx * wx + wy * wy) / 12.0f32, 8.0f32)
+    let rad: f32 = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+
+    b.cbuf[base + 0u64] = px
+    b.cbuf[base + 1u64] = py
+    b.cbuf[base + 2u64] = pz
+    b.cbuf[base + 3u64] = inv_m
+    b.cbuf[base + 4u64] = 0.0f32
+    b.cbuf[base + 5u64] = 0.0f32
+    b.cbuf[base + 6u64] = 0.0f32
+    b.cbuf[base + 7u64] = 0.16f32
+    b.cbuf[base + 8u64] = 0.0f32
+    b.cbuf[base + 9u64] = 0.0f32
+    b.cbuf[base + 10u64] = 0.0f32
+    b.cbuf[base + 11u64] = 1.0f32
+    b.cbuf[base + 12u64] = 0.0f32
+    b.cbuf[base + 13u64] = 0.0f32
+    b.cbuf[base + 14u64] = 0.0f32
+    b.cbuf[base + 15u64] = 0.58f32
+    b.cbuf[base + 16u64] = 1.0f32 / ix
+    b.cbuf[base + 17u64] = 1.0f32 / iy
+    b.cbuf[base + 18u64] = 1.0f32 / iz
+    b.cbuf[base + 19u64] = rad
+    b.cbuf[base + 20u64] = hx
+    b.cbuf[base + 21u64] = hy
+    b.cbuf[base + 22u64] = hz
+    b.cbuf[base + 23u64] = mass
+    b.cbuf[base + 24u64] = lx
+    b.cbuf[base + 25u64] = ly
+    b.cbuf[base + 26u64] = lz
+    b.cbuf[base + 27u64] = clutch
+    b.cbuf[base + 28u64] = std.f32.from_bits(state)
+    b.cbuf[base + 29u64] = std.f32.from_bits(parent_id)
+    b.cbuf[base + 30u64] = std.f32.from_bits(0u32)
+    b.cbuf[base + 31u64] = std.f32.from_bits(bld_id)
+}
+
+priv fn uc_alloc_chunk(mut b: UcBuilder,
+                       px: f32, py: f32, pz: f32,
+                       hx: f32, hy: f32, hz: f32,
+                       mass: f32, state: u32, parent_id: u32, bld_id: u32,
+                       clutch: f32) -> u32 {
+    if b.next_cid >= UC_MAX_CHUNKS { return CID_STATIC_WORLD }
+    let cid: u32 = b.next_cid
+    b.next_cid += 1u32
+    uc_write_chunk(mut b, cid, px, py, pz, hx, hy, hz, mass, state, parent_id, bld_id, clutch)
+    cid
+}
+
+priv fn uc_add_bond(mut b: UcBuilder, chunk_a: u32, chunk_b: u32,
+                    ax: f32, ay: f32, az: f32,
+                    nx: f32, ny: f32, nz: f32,
+                    stud_count: u32, clutch_strength: f32, flags: u32) {
+    if chunk_a == chunk_b { return }
+    let shear: f32 = clutch_strength * 0.72f32
+    b.bonds.push(ClutchBond {
+        chunk_a: chunk_a,
+        chunk_b: chunk_b,
+        anchor_x: ax,
+        anchor_y: ay,
+        anchor_z: az,
+        normal_x: nx,
+        normal_y: ny,
+        normal_z: nz,
+        stud_count: stud_count,
+        clutch_strength: clutch_strength,
+        shear_strength: shear,
+        flags: flags,
+    })
+    b.bonds_gpu.push(std.f32.from_bits(chunk_a))
+    b.bonds_gpu.push(std.f32.from_bits(chunk_b))
+    b.bonds_gpu.push(clutch_strength)
+    b.bonds_gpu.push(shear)
+    b.bonds_gpu.push(ax)
+    b.bonds_gpu.push(ay)
+    b.bonds_gpu.push(az)
+    b.bonds_gpu.push(stud_count.to_f32())
+    b.bonds_gpu.push(nx)
+    b.bonds_gpu.push(ny)
+    b.bonds_gpu.push(nz)
+    b.bonds_gpu.push(std.f32.from_bits(flags))
+}
+
+priv fn uc_push_brick(mut b: UcBuilder,
+                      wx: f32, wy: f32, wz: f32,
+                      hx: f32, hy: f32, hz: f32,
+                      shape: u32, col: u32, flags: u32,
+                      chunk_id: u32, bld_id: u32, seam_snap: f32) {
+    if b.dcnt >= UC_MAX_DYNAMIC_BRICKS { return }
+    let ci: u64 = chunk_id.to_u64()
+    let lx: f32 = wx - b.chunk_px[ci]
+    let ly: f32 = wy - b.chunk_py[ci]
+    let lz: f32 = wz - b.chunk_pz[ci]
+
+    b.dyn_buf.push(wx)
+    b.dyn_buf.push(wy)
+    b.dyn_buf.push(wz)
+    b.dyn_buf.push(0.85f32)
+    b.dyn_buf.push(0.0f32)
+    b.dyn_buf.push(0.0f32)
+    b.dyn_buf.push(0.0f32)
+    b.dyn_buf.push(0.20f32)
+    b.dyn_buf.push(0.0f32)
+    b.dyn_buf.push(0.0f32)
+    b.dyn_buf.push(0.0f32)
+    b.dyn_buf.push(1.0f32)
+    b.dyn_buf.push(0.0f32)
+    b.dyn_buf.push(0.0f32)
+    b.dyn_buf.push(0.0f32)
+    b.dyn_buf.push(0.55f32)
+    b.dyn_buf.push(hx)
+    b.dyn_buf.push(hy)
+    b.dyn_buf.push(hz)
+    b.dyn_buf.push(shape.to_f32())
+    b.dyn_buf.push(lx)
+    b.dyn_buf.push(ly)
+    b.dyn_buf.push(lz)
+    b.dyn_buf.push(seam_snap)
+    b.dyn_buf.push(std.f32.from_bits(col))
+    b.dyn_buf.push(std.f32.from_bits(flags))
+    b.dyn_buf.push(std.f32.from_bits(chunk_id))
+    b.dyn_buf.push(std.f32.from_bits(bld_id))
+    b.dcnt += 1u32
+}
+
+priv fn uc_push_static(mut b: UcBuilder,
+                       x: f32, y: f32, z: f32,
+                       hx: f32, hy: f32, hz: f32,
+                       qx: f32, qy: f32, qz: f32, qw: f32,
+                       shape: u32, col: u32, mat_id: f32,
+                       is_trans: bool, is_emissive: bool, anim_tag: u32) {
+    if b.scnt >= UC_MAX_STATIC_BRICKS { return }
+    let tbit: u32 = if is_trans { UC_STATIC_FLAG_TRANS } else { 0u32 }
+    let ebit: u32 = if is_emissive { UC_STATIC_FLAG_EMISSIVE } else { 0u32 }
+    let flags: u32 = (shape & 255u32) | tbit | ebit | ((anim_tag & 255u32) << 16u32)
+    let eff_mat: f32 = if is_emissive { UC_MAT_EMISSIVE } else { mat_id }
+    b.st_buf.push(x)
+    b.st_buf.push(y)
+    b.st_buf.push(z)
+    b.st_buf.push(1.0f32)
+    b.st_buf.push(qx)
+    b.st_buf.push(qy)
+    b.st_buf.push(qz)
+    b.st_buf.push(qw)
+    b.st_buf.push(hx)
+    b.st_buf.push(hy)
+    b.st_buf.push(hz)
+    b.st_buf.push(eff_mat)
+    b.st_buf.push(std.f32.from_bits(col))
+    b.st_buf.push(std.f32.from_bits(flags))
+    b.st_buf.push(0.0f32)
+    b.st_buf.push(0.0f32)
+    b.scnt += 1u32
+}
+
+priv fn uc_push_static_box(mut b: UcBuilder, x: f32, y: f32, z: f32,
+                           hx: f32, hy: f32, hz: f32, shape: u32, col: u32) {
+    uc_push_static(mut b, x, y, z, hx, hy, hz, 0.0f32, 0.0f32, 0.0f32, 1.0f32, shape, col, 0.0f32, false, false, 0u32)
+}
+
+// =============================================================================
+// ROOFTOP DETAIL HELPERS (HVAC Chillers, Water Towers on Stilts, Radio Antennas)
+// =============================================================================
+priv fn uc_add_rooftop_hvac(mut b: UcBuilder, rx: f32, ry: f32, rz: f32, cid: u32, bld_id: u32) {
+    for ix in -1i32..2i32 {
+        for iz in -1i32..1i32 {
+            let x: f32 = rx + ix.to_f32() * 1.45f32
+            let z: f32 = rz + iz.to_f32() * 1.45f32
+            uc_push_brick(mut b, x, ry + 0.60f32, z, 0.70f32, 0.58f32, 0.70f32,
+                          SHAPE_BRICK_2X2, UC_COL_PEARL_SILVER, 0u32, cid, bld_id, 0.0f32)
+            uc_push_brick(mut b, x, ry + 1.50f32, z, 0.66f32, 0.34f32, 0.66f32,
+                          SHAPE_FOAM_PLATE, COL_LBG, 0u32, cid, bld_id, 0.0f32)
+        }
+    }
+    uc_push_brick(mut b, rx - 0.7f32, ry + 2.15f32, rz - 0.7f32, 0.52f32, 0.32f32, 0.52f32,
+                  SHAPE_CYLINDER, COL_DBG, 0u32, cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, rx + 0.7f32, ry + 2.15f32, rz - 0.7f32, 0.52f32, 0.32f32, 0.52f32,
+                  SHAPE_CYLINDER, COL_DBG, 0u32, cid, bld_id, 0.0f32)
+}
+
+priv fn uc_add_rooftop_water_tower(mut b: UcBuilder, wx: f32, wy: f32, wz: f32, cid: u32, bld_id: u32) {
+    for sx in 0i32..2i32 {
+        for sz in 0i32..2i32 {
+            let lx: f32 = wx + (if sx == 0i32 { -1.2f32 } else { 1.2f32 })
+            let lz: f32 = wz + (if sz == 0i32 { -1.2f32 } else { 1.2f32 })
+            for sy in 0i32..3i32 {
+                uc_push_brick(mut b, lx, wy + 0.60f32 + sy.to_f32() * 1.16f32, lz,
+                              0.28f32, 0.58f32, 0.28f32, SHAPE_BRICK_1X2, COL_BROWN, 0u32, cid, bld_id, 0.0f32)
+            }
+        }
+    }
+    uc_push_brick(mut b, wx, wy + 3.90f32, wz, 1.85f32, 0.26f32, 1.85f32,
+                  SHAPE_BRICK_2X2, UC_COL_REDDISH_BROWN, 0u32, cid, bld_id, 0.0f32)
+    for ty in 0i32..4i32 {
+        let col: u32 = if ty == 1i32 || ty == 3i32 { COL_GUNMETAL } else { UC_COL_REDDISH_BROWN }
+        let hh: f32 = if ty == 1i32 || ty == 3i32 { 0.24f32 } else { 0.56f32 }
+        uc_push_brick(mut b, wx, wy + 4.65f32 + ty.to_f32() * 0.92f32, wz,
+                      1.58f32, hh, 1.58f32, SHAPE_CYLINDER, col, 0u32, cid, bld_id, 0.0f32)
+    }
+    uc_push_brick(mut b, wx, wy + 8.65f32, wz, 1.72f32, 1.15f32, 1.72f32,
+                  SHAPE_CONE_1X1, COL_DBG, 0u32, cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, wx, wy + 10.10f32, wz, 0.24f32, 0.45f32, 0.24f32,
+                  SHAPE_CYLINDER, COL_GUNMETAL, 0u32, cid, bld_id, 0.0f32)
+}
+
+priv fn uc_add_radio_antenna(mut b: UcBuilder, ax: f32, ay: f32, az: f32, segs: i32, cid: u32, bld_id: u32) {
+    uc_push_brick(mut b, ax, ay + 0.60f32, az, 0.72f32, 0.58f32, 0.72f32,
+                  SHAPE_BRICK_2X2, COL_LBG, 0u32, cid, bld_id, 0.0f32)
+    for si in 0i32..segs {
+        let r: f32 = std.f32.max(0.40f32 - si.to_f32() * 0.030f32, 0.16f32)
+        let col: u32 = if (si & 1i32) == 0i32 { COL_RED } else { COL_WHITE }
+        uc_push_brick(mut b, ax, ay + 1.70f32 + si.to_f32() * 1.18f32, az,
+                      r, 0.58f32, r, SHAPE_CYLINDER, col, 0u32, cid, bld_id, 0.0f32)
+    }
+    let top_y: f32 = ay + 1.70f32 + segs.to_f32() * 1.18f32
+    uc_push_brick(mut b, ax, top_y, az, 0.34f32, 0.36f32, 0.34f32,
+                  SHAPE_STUD_1X1, UC_COL_TAIL_RED, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+}
+
+// =============================================================================
+// 1.0-STUD ULTRA-HIGH-DETAIL HERO DOWNTOWN SKYSCRAPER BUILDER!
+// Front Facade faces -Z (directly onto Grand Harbor Boulevard & Ocean & Golden-Hour Sun!)
+//   - True 1.0-stud running-bond brick walls + projecting pilasters + floor-slab spandrels
+//   - Deep 1.5-2.0 stud recessed curtain-wall windows + mullions + trans-light-blue/clear glass
+//   - ACTUAL interior floor slabs, interior columns & warm glowing FLAG_EMISSIVE office ceilings/desks!
+//   - Ground-floor arched stone lobby, striped 45° shop awnings, recessed display windows, cornice trim
+//   - Lower load-bearing columns link via parent_id = upper_super_cid -> automatic rigid topple in V3!
+// =============================================================================
+@derive(Copy)
+priv struct HeroTowerSpec {
+    pub cx: f32
+    pub cz: f32
+    pub base_y: f32
+    pub nx: i32
+    pub nz: i32
+    pub floors: i32
+    pub wall_col: u32
+    pub trim_col: u32
+    pub crown_col: u32
+    pub glass_col: u32
+    pub awning_col: u32
+    pub bld_id: u32
+    pub is_near_impact: bool
+    pub has_water_tower: bool
+    pub has_twin_antennas: bool
+    pub is_clocktower: bool
+}
+
+priv fn uc_build_hero_skyscraper(mut b: UcBuilder, sp: HeroTowerSpec) {
+    b.building_count += 1u32
+    // Crisp 1.10-stud fine LEGO brick grid for close-up inspection!
+    let sx: f32 = 1.10f32
+    let sz: f32 = 1.10f32
+    let sy: f32 = 1.20f32
+    let width: f32 = sp.nx.to_f32() * sx
+    let depth: f32 = sp.nz.to_f32() * sz
+    let hw: f32 = width * 0.5f32
+    let hd: f32 = depth * 0.5f32
+    let split_fl: i32 = 8i32
+    let split_y: f32 = sp.base_y + split_fl.to_f32() * sy
+    let top_shaft_y: f32 = sp.base_y + sp.floors.to_f32() * sy
+
+    let base_clutch: f32 = if sp.is_near_impact { 28.0f32 } else { 92.0f32 }
+    let upper_super_cid: u32 = if sp.is_near_impact {
+        uc_alloc_chunk(mut b, sp.cx, (split_y + top_shaft_y) * 0.5f32, sp.cz,
+                       hw, (top_shaft_y - split_y) * 0.5f32, hd,
+                       16500.0f32, CHUNK_STATIC, CID_STATIC_WORLD, sp.bld_id, 99999.0f32)
+    } else {
+        CID_STATIC_WORLD
+    }
+
+    // 8 Lower Load-Bearing Column / Storefront Bay Chunks (4 front -Z along Boulevard, 4 mid)
+    // Notice: parent_id = upper_super_cid so V3 chunk_integrate automatically topples upper tower when >=2 break!
+    let lower_cids: Vec<u32> = Vec.with_capacity(8u64)
+    for ci in 0i32..8i32 {
+        let qx: f32 = sp.cx - hw * 0.72f32 + ((ci % 4i32).to_f32() / 3.0f32) * (hw * 1.44f32)
+        let qz: f32 = if ci < 4i32 { sp.cz - hd * 0.76f32 } else { sp.cz - hd * 0.14f32 }
+        let c_clutch: f32 = if ci < 4i32 { base_clutch } else { base_clutch * 1.35f32 }
+        let col_par: u32 = if sp.is_near_impact && ci < 4i32 { upper_super_cid } else { CID_STATIC_WORLD }
+        let cid: u32 = uc_alloc_chunk(mut b, qx, sp.base_y + 4.8f32, qz,
+                                      hw * 0.26f32, 4.8f32, hd * 0.28f32,
+                                      340.0f32, CHUNK_STATIC, col_par, sp.bld_id, c_clutch)
+        lower_cids.push(cid)
+        uc_add_bond(mut b, CID_STATIC_WORLD, cid, qx, sp.base_y, qz, 0.0f32, 1.0f32, 0.0f32, 18u32, c_clutch, UC_BOND_FOUNDATION)
+        if upper_super_cid != CID_STATIC_WORLD {
+            uc_add_bond(mut b, cid, upper_super_cid, qx, split_y, qz, 0.0f32, 1.0f32, 0.0f32, 18u32, c_clutch * 1.15f32, UC_BOND_VERTICAL)
+        }
+    }
+
+    // Upper Welded / Breakable Architectural Chunks: 4 tiers x 4 quadrants = 16 wall slabs + 4 interior floor slabs + 2 crown/roof!
+    let wall_cids: Vec<u32> = Vec.with_capacity(16u64)
+    let slab_cids: Vec<u32> = Vec.with_capacity(4u64)
+    let tier_h: f32 = (top_shaft_y - split_y) / 4.0f32
+    for tier in 0i32..4i32 {
+        let ty: f32 = split_y + (tier.to_f32() + 0.5f32) * tier_h
+        for quad in 0i32..4i32 {
+            let qx: f32 = sp.cx + (if (quad & 1i32) == 0i32 { -hw * 0.50f32 } else { hw * 0.50f32 })
+            let qz: f32 = sp.cz + (if quad < 2i32 { -hd * 0.50f32 } else { hd * 0.50f32 })
+            let cid: u32 = if sp.is_near_impact {
+                let cl: f32 = 34.0f32 + tier.to_f32() * 6.0f32
+                uc_alloc_chunk(mut b, qx, ty, qz, hw * 0.50f32, tier_h * 0.50f32, hd * 0.50f32,
+                               720.0f32, CHUNK_WELDED, upper_super_cid, sp.bld_id, cl)
+            } else {
+                let cl: f32 = 105.0f32 + tier.to_f32() * 14.0f32
+                uc_alloc_chunk(mut b, qx, ty, qz, hw * 0.50f32, tier_h * 0.50f32, hd * 0.50f32,
+                               720.0f32, CHUNK_STATIC, CID_STATIC_WORLD, sp.bld_id, cl)
+            }
+            wall_cids.push(cid)
+            if cid != CID_STATIC_WORLD && tier > 0i32 {
+                let below: u32 = wall_cids[((tier - 1i32) * 4i32 + quad).to_u64()]
+                uc_add_bond(mut b, below, cid, qx, ty - tier_h * 0.5f32, qz,
+                            0.0f32, 1.0f32, 0.0f32, 24u32, 42.0f32 + tier.to_f32() * 5.0f32, UC_BOND_VERTICAL)
+            }
+            if cid != CID_STATIC_WORLD && (quad & 1i32) == 1i32 {
+                let left: u32 = wall_cids[(tier * 4i32 + quad - 1i32).to_u64()]
+                uc_add_bond(mut b, left, cid, sp.cx, ty, qz, 1.0f32, 0.0f32, 0.0f32, 18u32, 36.0f32, UC_BOND_LATERAL)
+            }
+        }
+        let s_cid: u32 = if sp.is_near_impact {
+            uc_alloc_chunk(mut b, sp.cx, ty, sp.cz, hw * 0.85f32, 1.4f32, hd * 0.85f32,
+                           480.0f32, CHUNK_WELDED, upper_super_cid, sp.bld_id, 52.0f32)
+        } else {
+            CID_STATIC_WORLD
+        }
+        slab_cids.push(s_cid)
+    }
+
+    // Art-Deco Crown & Rooftop Mechanical/Antenna Chunks
+    let crown_state: u32 = if sp.is_near_impact { CHUNK_WELDED } else { CHUNK_STATIC }
+    let crown_parent: u32 = if sp.is_near_impact { upper_super_cid } else { CID_STATIC_WORLD }
+    let crown_clutch: f32 = if sp.is_near_impact { 44.0f32 } else { 78.0f32 }
+    let crown_cid: u32 = uc_alloc_chunk(mut b, sp.cx, top_shaft_y + 4.2f32, sp.cz,
+                                        hw * 0.72f32, 4.2f32, hd * 0.72f32,
+                                        640.0f32, crown_state, crown_parent, sp.bld_id, crown_clutch)
+    let roof_cid: u32 = uc_alloc_chunk(mut b, sp.cx, top_shaft_y + 10.5f32, sp.cz,
+                                       hw * 0.45f32, 4.0f32, hd * 0.45f32,
+                                       260.0f32, crown_state, crown_parent, sp.bld_id, 26.0f32)
+    uc_add_bond(mut b, wall_cids[12u64], crown_cid, sp.cx - hw * 0.4f32, top_shaft_y, sp.cz - hd * 0.4f32,
+                0.0f32, 1.0f32, 0.0f32, 20u32, crown_clutch, UC_BOND_VERTICAL)
+    uc_add_bond(mut b, crown_cid, roof_cid, sp.cx, top_shaft_y + 7.5f32, sp.cz,
+                0.0f32, 1.0f32, 0.0f32, 12u32, 26.0f32, UC_BOND_VERTICAL)
+
+    // 2 Dedicated Breakable Striped Shop Awning Chunks on Front Boulevard Facade (-Z)!
+    let awn_l_cid: u32 = uc_alloc_chunk(mut b, sp.cx - hw * 0.55f32, sp.base_y + 5.6f32, sp.cz - hd - 1.15f32,
+                                        hw * 0.40f32, 0.8f32, 1.3f32, 45.0f32,
+                                        CHUNK_STATIC, CID_STATIC_WORLD, sp.bld_id, 17.0f32)
+    let awn_r_cid: u32 = uc_alloc_chunk(mut b, sp.cx + hw * 0.55f32, sp.base_y + 5.6f32, sp.cz - hd - 1.15f32,
+                                        hw * 0.40f32, 0.8f32, 1.3f32, 45.0f32,
+                                        CHUNK_STATIC, CID_STATIC_WORLD, sp.bld_id, 17.0f32)
+    uc_add_bond(mut b, lower_cids[0u64], awn_l_cid, sp.cx - hw * 0.55f32, sp.base_y + 5.6f32, sp.cz - hd,
+                0.0f32, 0.0f32, -1.0f32, 8u32, 17.0f32, UC_BOND_LATERAL)
+    uc_add_bond(mut b, lower_cids[3u64], awn_r_cid, sp.cx + hw * 0.55f32, sp.base_y + 5.6f32, sp.cz - hd,
+                0.0f32, 0.0f32, -1.0f32, 8u32, 17.0f32, UC_BOND_LATERAL)
+
+    // -------------------------------------------------------------------------
+    // BUILD SHAFT COURSES (0 .. sp.floors) AT 1.10-STUD MICRO-DETAIL!
+    // -------------------------------------------------------------------------
+    let mid_x: i32 = sp.nx / 2i32
+    for fl in 0i32..sp.floors {
+        let y: f32 = sp.base_y + (fl.to_f32() + 0.5f32) * sy
+        let is_ground: bool = fl < 6i32
+        let is_cornice: bool = fl == 6i32
+        let is_spandrel: bool = ((fl - 6i32) % 4i32) == 0i32 && fl >= 6i32
+        let is_win_course: bool = !is_ground && !is_cornice && !is_spandrel
+        let is_office_ceil: bool = fl > 6i32 && (((fl - 6i32) % 4i32) == 3i32)
+        let is_office_desk: bool = fl > 6i32 && (((fl - 6i32) % 4i32) == 1i32)
+        let is_seam: bool = (fl == split_fl) || (fl > split_fl && (((fl - split_fl) % 9i32) == 0i32))
+
+        for ix in 0i32..sp.nx {
+            let x: f32 = sp.cx - hw + (ix.to_f32() + 0.5f32) * sx
+            let is_x_edge: bool = (ix == 0i32) || (ix == sp.nx - 1i32)
+            let is_x_inner: bool = (ix == 1i32) || (ix == sp.nx - 2i32)
+            let is_pilaster_x: bool = (ix <= 1i32) || (ix >= sp.nx - 2i32) || ((ix % 4i32) == 0i32)
+
+            for iz in 0i32..sp.nz {
+                let z: f32 = sp.cz - hd + (iz.to_f32() + 0.5f32) * sz
+                let is_front: bool = iz == 0i32             // Front faces -Z (Boulevard & Ocean!)
+                let is_back: bool = iz == (sp.nz - 1i32)
+                let is_z_edge: bool = is_front || is_back
+                let is_z_inner: bool = (iz == 1i32) || (iz == sp.nz - 2i32)
+                let is_pilaster_z: bool = (iz <= 1i32) || (iz >= sp.nz - 2i32) || ((iz % 4i32) == 0i32)
+                let on_outer: bool = is_x_edge || is_z_edge
+                let on_recess: bool = !on_outer && (is_x_inner || is_z_inner)
+                let in_room_band: bool = !on_outer && !on_recess && ((ix == 2i32) || (ix == sp.nx - 3i32) || (iz == 2i32) || (iz == sp.nz - 3i32))
+
+                // Quick skip for hollow interior non-slab cells
+                if !on_outer && !on_recess && !in_room_band && !is_spandrel && !is_ground {
+                    if !((ix == 5i32 || ix == sp.nx - 6i32 || ix == mid_x) && (iz == 5i32 || iz == sp.nz - 6i32)) { continue }
+                }
+
+                // Owning structural chunk
+                let cid: u32 = if fl < split_fl {
+                    if iz > (sp.nz / 2i32) {
+                        CID_STATIC_WORLD
+                    } else {
+                        let cx_i: i32 = std.num.min((ix * 4i32) / sp.nx, 3i32)
+                        let cz_i: i32 = if iz < 4i32 { 0i32 } else { 1i32 }
+                        lower_cids[(cz_i * 4i32 + cx_i).to_u64()]
+                    }
+                } else if !on_outer && !on_recess {
+                    let s_idx: u64 = std.num.min(((fl - split_fl) / 9i32).to_u64(), 3u64)
+                    slab_cids[s_idx]
+                } else {
+                    let t_idx: i32 = std.num.min(((fl - split_fl) * 4i32) / std.num.max(sp.floors - split_fl, 1i32), 3i32)
+                    let qx_i: i32 = if ix < mid_x { 0i32 } else { 1i32 }
+                    let qz_i: i32 = if iz < (sp.nz / 2i32) { 0i32 } else { 2i32 }
+                    wall_cids[(t_idx * 4i32 + qz_i + qx_i).to_u64()]
+                }
+                let seam_f: f32 = if is_seam && on_outer && cid != CID_STATIC_WORLD { 1.0f32 } else { 0.0f32 }
+
+                // 1. GROUND-FLOOR ARCHED STONE LOBBY & RECESSED STOREFRONT WINDOWS (Courses 0..5)
+                if is_ground {
+                    if is_front {
+                        let dist_mid: i32 = if ix >= mid_x { ix - mid_x } else { mid_x - ix }
+                        let in_arch: bool = dist_mid <= 2i32
+                        if in_arch {
+                            if fl == 4i32 && dist_mid == 2i32 {
+                                uc_push_brick(mut b, x, y, z, 0.54f32, 0.58f32, 0.54f32,
+                                              SHAPE_CURVED_WEDGE, sp.trim_col, 0u32, cid, sp.bld_id, 0.0f32)
+                            } else if fl == 5i32 {
+                                uc_push_brick(mut b, x, y, z, 0.55f32, 0.58f32, 0.55f32,
+                                              SHAPE_BRICK_2X2, sp.trim_col, 0u32, cid, sp.bld_id, 0.0f32)
+                            }
+                            continue
+                        }
+                        if is_pilaster_x || fl == 0i32 || fl == 5i32 {
+                            let sh: u32 = if dist_mid == 3i32 && fl >= 1i32 && fl <= 4i32 { SHAPE_CYLINDER } else { SHAPE_BRICK_2X2 }
+                            let c_use: u32 = if fl == 0i32 { COL_DBG } else { sp.trim_col }
+                            uc_push_brick(mut b, x, y, z, 0.55f32, 0.58f32, 0.55f32,
+                                          sh, c_use, 0u32, cid, sp.bld_id, seam_f)
+                        }
+                        continue
+                    }
+                    // Recessed storefront clear display glass on iz == 1 (1.5 studs inside facade!)
+                    if iz == 1i32 && !is_x_edge && fl >= 1i32 && fl <= 4i32 {
+                        let dist_mid: i32 = if ix >= mid_x { ix - mid_x } else { mid_x - ix }
+                        if dist_mid <= 2i32 {
+                            if fl == 4i32 {
+                                uc_push_brick(mut b, x, y, z + 0.35f32, 0.54f32, 0.56f32, 0.36f32,
+                                              SHAPE_BRICK_1X2, UC_COL_OFFICE_AMBER, UC_FLAG_EMISSIVE, cid, sp.bld_id, 0.0f32)
+                            } else if ((ix & 1i32) == 0i32) {
+                                uc_push_brick(mut b, x, y, z + 0.35f32, 0.96f32, 0.56f32, 0.28f32,
+                                              SHAPE_BRICK_1X2, UC_COL_GLASS_CLEAR, UC_FLAG_TRANS, cid, sp.bld_id, 0.0f32)
+                            }
+                        } else if ((ix & 1i32) == 0i32) {
+                            uc_push_brick(mut b, x, y, z + 0.20f32, 0.98f32, 0.56f32, 0.28f32,
+                                          SHAPE_BRICK_1X2, UC_COL_GLASS_CLEAR, UC_FLAG_TRANS, cid, sp.bld_id, 0.0f32)
+                        }
+                        continue
+                    }
+                    // Warm glowing retail shopfront interior display right behind storefront glass!
+                    if iz == 3i32 && !is_x_edge && !is_x_inner {
+                        if fl == 4i32 && ((ix & 1i32) == 0i32) {
+                            uc_push_brick(mut b, x, y, z, 0.90f32, 0.30f32, 0.68f32,
+                                          SHAPE_BRICK_2X4, UC_COL_OFFICE_WARM, UC_FLAG_EMISSIVE, cid, sp.bld_id, 0.0f32)
+                        } else if fl == 1i32 && ((ix % 3i32) == 0i32) {
+                            let disp_col: u32 = if (ix % 6i32) == 0i32 { COL_RED } else { UC_COL_TAXI_YELLOW }
+                            uc_push_brick(mut b, x, y, z, 0.52f32, 0.54f32, 0.52f32,
+                                          SHAPE_BRICK_2X2, disp_col, 0u32, cid, sp.bld_id, 0.0f32)
+                        }
+                        continue
+                    }
+                    if on_outer {
+                        let is_side_win: bool = (fl >= 1i32 && fl <= 4i32) && !is_pilaster_z && !is_z_edge
+                        if !is_side_win {
+                            let c_use: u32 = if fl == 0i32 { COL_DBG } else { sp.trim_col }
+                            uc_push_brick(mut b, x, y, z, 0.55f32, 0.58f32, 0.55f32,
+                                          SHAPE_BRICK_2X2, c_use, 0u32, cid, sp.bld_id, seam_f)
+                        }
+                    } else if on_recess && (fl >= 1i32 && fl <= 4i32) && is_x_inner && !is_pilaster_z && ((iz & 1i32) == 0i32) {
+                        uc_push_brick(mut b, x, y, z, 0.28f32, 0.56f32, 0.96f32,
+                                      SHAPE_BRICK_1X2, UC_COL_GLASS_CLEAR, UC_FLAG_TRANS, cid, sp.bld_id, 0.0f32)
+                    }
+                    continue
+                }
+
+                // 2. PROJECTING CORNICE BELT COURSE WITH DENTIL TRIM (Course 6)
+                if is_cornice {
+                    if on_outer {
+                        let ox: f32 = if ix == 0i32 { -0.28f32 } else if ix == sp.nx - 1i32 { 0.28f32 } else { 0.0f32 }
+                        let oz: f32 = if is_front { -0.32f32 } else if is_back { 0.28f32 } else { 0.0f32 }
+                        let sh: u32 = if ((ix + iz) & 1i32) == 0i32 { SHAPE_FOAM_PLATE } else { SHAPE_CHEESE_SLOPE }
+                        uc_push_brick(mut b, x + ox, y, z + oz, 0.60f32, 0.58f32, 0.60f32,
+                                      sh, sp.trim_col, 0u32, cid, sp.bld_id, seam_f)
+                    } else if ((ix & 1i32) == 0i32) && ((iz & 1i32) == 0i32) {
+                        uc_push_brick(mut b, x, y, z, 1.05f32, 0.42f32, 1.05f32,
+                                      SHAPE_BRICK_2X4, COL_LBG, 0u32, cid, sp.bld_id, 0.0f32)
+                    }
+                    continue
+                }
+
+                // 3. UPPER TOWER SHAFT: 1.1-STUD PILASTERS + SPANDRELS + DEEP RECESSED GLASS + FULL FURNISHED INTERIORS!
+                if on_outer {
+                    let is_corner: bool = is_x_edge && is_z_edge
+                    let is_pilaster: bool = is_corner || (is_z_edge && is_pilaster_x) || (is_x_edge && is_pilaster_z)
+
+                    // Illuminated Clockface on Waterfront Clocktower!
+                    if sp.is_clocktower && is_front && fl >= (sp.floors - 9i32) && fl <= (sp.floors - 3i32) {
+                        let dmx: i32 = if ix >= mid_x { ix - mid_x } else { mid_x - ix }
+                        if dmx <= 2i32 {
+                            let is_hand: bool = (dmx == 0i32 && fl >= sp.floors - 6i32) || (fl == sp.floors - 6i32 && ix >= mid_x)
+                            let clk_col: u32 = if is_hand { COL_BLACK } else { UC_COL_OFFICE_WARM }
+                            let clk_fl: u32 = if is_hand { 0u32 } else { UC_FLAG_EMISSIVE }
+                            uc_push_brick(mut b, x, y, z - 0.16f32, 0.54f32, 0.58f32, 0.42f32,
+                                          SHAPE_BRICK_2X2, clk_col, clk_fl, cid, sp.bld_id, 0.0f32)
+                            continue
+                        }
+                    }
+
+                    if is_pilaster || is_spandrel {
+                        let c_use: u32 = if is_corner { sp.trim_col }
+                                         else if is_spandrel { sp.trim_col }
+                                         else { sp.wall_col }
+                        let sh: u32 = if is_spandrel && !is_pilaster {
+                            if ((ix + iz) & 1i32) == 0i32 { SHAPE_TILE_2X4 } else { SHAPE_BRICK_2X4 }
+                        } else if ((ix + iz + fl) & 1i32) == 0i32 { SHAPE_BRICK_2X4 } else { SHAPE_BRICK_1X2 }
+                        let px_off: f32 = if ix == 0i32 { -0.18f32 } else if ix == sp.nx - 1i32 { 0.18f32 } else { 0.0f32 }
+                        let pz_off: f32 = if is_front { -0.18f32 } else if is_back { 0.18f32 } else { 0.0f32 }
+                        uc_push_brick(mut b, x + px_off, y, z + pz_off, 0.55f32, 0.58f32, 0.55f32,
+                                      sh, c_use, 0u32, cid, sp.bld_id, seam_f)
+                        // Subtle projecting stone window sill & cornice dentils on front facade!
+                        if is_front && is_spandrel && !is_corner && ((ix % 2i32) == 1i32) {
+                            uc_push_brick(mut b, x, y + 0.34f32, z - 0.52f32, 0.52f32, 0.22f32, 0.26f32,
+                                          SHAPE_FOAM_PLATE, sp.trim_col, 0u32, cid, sp.bld_id, 0.0f32)
+                        }
+                    }
+                } else if on_recess && is_win_course {
+                    // DEEP RECESSED CURTAIN-WALL GLASS (1.4 studs behind outer pilasters!)
+                    let is_mullion: bool = (is_z_inner && is_pilaster_x) || (is_x_inner && is_pilaster_z)
+                    if is_mullion {
+                        uc_push_brick(mut b, x, y, z, 0.38f32, 0.58f32, 0.38f32,
+                                      SHAPE_BRICK_1X2, COL_GUNMETAL, 0u32, cid, sp.bld_id, 0.0f32)
+                    } else if (is_z_inner && !is_x_inner && ((ix & 1i32) == 0i32)) || (is_x_inner && !is_z_inner && ((iz & 1i32) == 0i32)) {
+                        let ghx: f32 = if is_z_inner { 1.04f32 } else { 0.28f32 }
+                        let ghz: f32 = if is_x_inner { 1.04f32 } else { 0.28f32 }
+                        uc_push_brick(mut b, x, y, z, ghx, 0.56f32, ghz,
+                                      SHAPE_BRICK_1X2, sp.glass_col, UC_FLAG_TRANS, cid, sp.bld_id, 0.0f32)
+                    }
+                } else if is_spandrel && !on_outer {
+                    // FULL SOLID INTERLOCKING INTERIOR FLOOR DECK (BRICK_2X4 + TILE_2X4 for crisp fracture interiors!)
+                    let slab_sh: u32 = if ((ix + iz) & 1i32) == 0i32 { SHAPE_BRICK_2X4 } else { SHAPE_TILE_2X4 }
+                    uc_push_brick(mut b, x, y, z, 0.55f32, 0.44f32, 0.55f32,
+                                  slab_sh, COL_LBG, 0u32, cid, sp.bld_id, 0.0f32)
+                } else if in_room_band && (is_office_ceil || is_office_desk) {
+                    // WARM GLOWING HDR OFFICE CEILING STRIPS, PARTITIONS & DESKS VISIBLE THROUGH RECESSED GLASS!
+                    let room_hash: i32 = ((fl / 4i32) * 17i32 + (ix / 4i32) * 31i32 + (iz / 4i32) * 13i32 + sp.bld_id.to_i32() * 7i32) & 7i32
+                    if room_hash < 5i32 {
+                        if is_office_ceil && ((ix + iz) & 1i32) == 0i32 {
+                            let lcol: u32 = if (room_hash & 1i32) == 0i32 { UC_COL_OFFICE_WARM } else { UC_COL_OFFICE_AMBER }
+                            uc_push_brick(mut b, x, y + 0.22f32, z, 0.86f32, 0.24f32, 0.86f32,
+                                          SHAPE_TILE_2X4, lcol, UC_FLAG_EMISSIVE, cid, sp.bld_id, 0.0f32)
+                        } else if is_office_desk && (((ix % 3i32) == 1i32) || ((iz % 3i32) == 1i32)) {
+                            let dcol: u32 = if room_hash == 0i32 { UC_COL_OFFICE_AMBER } else if (ix & 1i32) == 0i32 { UC_COL_REDDISH_BROWN } else { COL_SAND_TAN }
+                            let dfl: u32 = if room_hash == 0i32 { UC_FLAG_EMISSIVE } else { 0u32 }
+                            uc_push_brick(mut b, x, y - 0.10f32, z, 0.54f32, 0.44f32, 0.54f32,
+                                          SHAPE_BRICK_1X2, dcol, dfl, cid, sp.bld_id, 0.0f32)
+                        }
+                    }
+                } else if !on_outer && !on_recess && ((ix == 5i32 || ix == sp.nx - 6i32 || ix == mid_x) && (iz == 5i32 || iz == sp.nz - 6i32)) {
+                    // Interior structural steel core columns & elevator shaft framing!
+                    uc_push_brick(mut b, x, y, z, 0.54f32, 0.58f32, 0.54f32,
+                                  SHAPE_BRICK_2X4, COL_DBG, 0u32, cid, sp.bld_id, 0.0f32)
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // STRIPED 45-DEGREE SLOPED SHOP AWNINGS OVER BOULEVARD SIDEWALK (-Z)!
+    // -------------------------------------------------------------------------
+    let awn_z: f32 = sp.cz - hd - 0.95f32
+    let awn_y: f32 = sp.base_y + 5.65f32
+    for ix in 0i32..sp.nx {
+        let dist_mid: i32 = if ix >= mid_x { ix - mid_x } else { mid_x - ix }
+        if dist_mid <= 2i32 { continue }
+        let ax: f32 = sp.cx - hw + (ix.to_f32() + 0.5f32) * sx
+        let stripe_col: u32 = if ((ix / 2i32) & 1i32) == 0i32 { sp.awning_col } else { COL_WHITE }
+        let a_cid: u32 = if ix < mid_x { awn_l_cid } else { awn_r_cid }
+        uc_push_brick(mut b, ax, awn_y + 0.42f32, awn_z + 0.25f32, 0.54f32, 0.48f32, 0.70f32,
+                      SHAPE_SLOPE_45, stripe_col, 0u32, a_cid, sp.bld_id, 0.0f32)
+        uc_push_brick(mut b, ax, awn_y - 0.16f32, awn_z - 0.65f32, 0.54f32, 0.38f32, 0.60f32,
+                      SHAPE_SLOPE_33, stripe_col, 0u32, a_cid, sp.bld_id, 0.0f32)
+    }
+
+    // -------------------------------------------------------------------------
+    // STEPPED ART-DECO CROWN SETBACK + PARAPET + HVAC + WATER TOWER + ANTENNAS
+    // -------------------------------------------------------------------------
+    for ix in 0i32..sp.nx {
+        let x: f32 = sp.cx - hw + (ix.to_f32() + 0.5f32) * sx
+        for iz in 0i32..sp.nz {
+            if ix != 0i32 && ix != sp.nx - 1i32 && iz != 0i32 && iz != sp.nz - 1i32 { continue }
+            let z: f32 = sp.cz - hd + (iz.to_f32() + 0.5f32) * sz
+            uc_push_brick(mut b, x, top_shaft_y + 0.55f32, z, 0.55f32, 0.54f32, 0.55f32,
+                          SHAPE_FOAM_PLATE, sp.crown_col, 0u32, crown_cid, sp.bld_id, 0.0f32)
+        }
+    }
+    let c_nx1: i32 = std.num.max(sp.nx - 6i32, 8i32)
+    let c_nz1: i32 = std.num.max(sp.nz - 6i32, 6i32)
+    for cfl in 0i32..6i32 {
+        let y: f32 = top_shaft_y + (cfl.to_f32() + 0.5f32) * sy
+        let cur_nx: i32 = if cfl < 3i32 { c_nx1 } else { std.num.max(c_nx1 - 4i32, 4i32) }
+        let cur_nz: i32 = if cfl < 3i32 { c_nz1 } else { std.num.max(c_nz1 - 4i32, 4i32) }
+        let chw: f32 = (cur_nx.to_f32() * sx) * 0.5f32
+        let chd: f32 = (cur_nz.to_f32() * sz) * 0.5f32
+        for ix in 0i32..cur_nx {
+            let x: f32 = sp.cx - chw + (ix.to_f32() + 0.5f32) * sx
+            for iz in 0i32..cur_nz {
+                let on_e: bool = (ix == 0i32) || (ix == cur_nx - 1i32) || (iz == 0i32) || (iz == cur_nz - 1i32)
+                if !on_e && cfl != 2i32 && cfl != 5i32 { continue }
+                let z: f32 = sp.cz - chd + (iz.to_f32() + 0.5f32) * sz
+                let is_lit: bool = on_e && (cfl == 1i32 || cfl == 4i32) && (((ix + iz) & 1i32) == 1i32)
+                let col: u32 = if is_lit { UC_COL_OFFICE_WARM }
+                               else if cfl == 5i32 { sp.crown_col }
+                               else if (cfl & 1i32) == 0i32 { sp.trim_col }
+                               else { sp.wall_col }
+                let flg: u32 = if is_lit { UC_FLAG_EMISSIVE } else { 0u32 }
+                let sh: u32 = if cfl == 5i32 && on_e { SHAPE_SLOPE_45 } else { SHAPE_BRICK_2X2 }
+                uc_push_brick(mut b, x, y, z, 0.54f32, 0.58f32, 0.54f32, sh, col, flg, crown_cid, sp.bld_id, 0.0f32)
+            }
+        }
+    }
+
+    let roof_y: f32 = top_shaft_y + 6.0f32 * sy
+    uc_add_rooftop_hvac(mut b, sp.cx - 3.6f32, top_shaft_y + 0.5f32, sp.cz + hd - 3.6f32, roof_cid, sp.bld_id)
+    if sp.has_water_tower {
+        uc_add_rooftop_water_tower(mut b, sp.cx + hw - 3.8f32, top_shaft_y + 0.5f32, sp.cz + hd - 3.8f32, roof_cid, sp.bld_id)
+    }
+    if sp.has_twin_antennas {
+        uc_add_radio_antenna(mut b, sp.cx - 2.4f32, roof_y, sp.cz, 10i32, roof_cid, sp.bld_id)
+        uc_add_radio_antenna(mut b, sp.cx + 2.4f32, roof_y, sp.cz, 8i32, roof_cid, sp.bld_id)
+    } else if sp.is_clocktower {
+        for si in 0i32..7i32 {
+            let r: f32 = std.f32.max(2.8f32 - si.to_f32() * 0.36f32, 0.35f32)
+            let col: u32 = if si >= 5i32 { COL_GOLD } else { UC_COL_SAND_GREEN }
+            uc_push_brick(mut b, sp.cx, roof_y + 0.7f32 + si.to_f32() * 1.35f32, sp.cz,
+                          r, 0.70f32, r, SHAPE_CONE_1X1, col, 0u32, roof_cid, sp.bld_id, 0.0f32)
+        }
+        uc_add_radio_antenna(mut b, sp.cx, roof_y + 10.2f32, sp.cz, 4i32, roof_cid, sp.bld_id)
+    }
+}
+
+// =============================================================================
+// CLASSIC 1.1-STUD LEGO BROWNSTONE BUILDER (West Promenade Row, facing -Z!)
+// =============================================================================
+priv fn uc_build_brownstone(mut b: UcBuilder, cx: f32, cz: f32, base_y: f32,
+                           floors: i32, brick_col: u32, trim_col: u32, awning_col: u32,
+                           bld_id: u32, has_wt: bool) {
+    b.building_count += 1u32
+    let nx: i32 = 12i32
+    let nz: i32 = 12i32
+    let sx: f32 = 1.10f32
+    let sz: f32 = 1.10f32
+    let sy: f32 = 1.20f32
+    let hw: f32 = (nx.to_f32() * sx) * 0.5f32
+    let hd: f32 = (nz.to_f32() * sz) * 0.5f32
+    let top_y: f32 = base_y + floors.to_f32() * sy
+
+    let front_cid: u32 = uc_alloc_chunk(mut b, cx, base_y + (floors.to_f32() * sy) * 0.65f32, cz - hd * 0.5f32,
+                                        hw, (floors.to_f32() * sy) * 0.35f32, hd * 0.5f32,
+                                        520.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 102.0f32)
+    let awn_cid: u32 = uc_alloc_chunk(mut b, cx + 1.5f32, base_y + 5.2f32, cz - hd - 0.9f32,
+                                      4.2f32, 0.7f32, 1.0f32, 35.0f32,
+                                      CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 20.0f32)
+    let roof_cid: u32 = uc_alloc_chunk(mut b, cx, top_y + 1.8f32, cz, hw, 1.8f32, hd,
+                                       260.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 78.0f32)
+    uc_add_bond(mut b, CID_STATIC_WORLD, front_cid, cx, base_y + 7.2f32, cz - hd * 0.5f32, 0.0f32, 1.0f32, 0.0f32, 16u32, 102.0f32, UC_BOND_VERTICAL)
+    uc_add_bond(mut b, CID_STATIC_WORLD, awn_cid, cx + 1.5f32, base_y + 5.2f32, cz - hd, 0.0f32, 0.0f32, -1.0f32, 6u32, 20.0f32, UC_BOND_LATERAL)
+    uc_add_bond(mut b, front_cid, roof_cid, cx, top_y, cz, 0.0f32, 1.0f32, 0.0f32, 16u32, 78.0f32, UC_BOND_VERTICAL)
+
+    for fl in 0i32..floors {
+        let y: f32 = base_y + (fl.to_f32() + 0.5f32) * sy
+        let is_slab: bool = (fl % 4i32) == 0i32
+        let is_win_fl: bool = ((fl % 4i32) == 2i32) || ((fl % 4i32) == 3i32)
+        for ix in 0i32..nx {
+            let x: f32 = cx - hw + (ix.to_f32() + 0.5f32) * sx
+            for iz in 0i32..nz {
+                let z: f32 = cz - hd + (iz.to_f32() + 0.5f32) * sz
+                let on_e: bool = (ix == 0i32) || (ix == nx - 1i32) || (iz == 0i32) || (iz == nz - 1i32)
+                let is_front: bool = iz == 0i32
+                let cid: u32 = if fl >= 6i32 && iz < 6i32 { front_cid } else { CID_STATIC_WORLD }
+                if on_e {
+                    let is_door: bool = is_front && (ix == 2i32 || ix == 3i32) && fl < 4i32
+                    if is_door {
+                        if fl == 3i32 {
+                            uc_push_brick(mut b, x, y, z + 0.55f32, 0.54f32, 0.56f32, 0.34f32,
+                                          SHAPE_BRICK_1X2, UC_COL_OFFICE_AMBER, UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+                        }
+                        continue
+                    }
+                    let is_win: bool = is_win_fl && !is_slab && (((ix % 3i32) != 0i32) && is_front)
+                    if is_win {
+                        if (ix % 3i32) == 1i32 {
+                            uc_push_brick(mut b, x + 0.55f32, y, z + 0.72f32, 0.98f32, 0.56f32, 0.30f32,
+                                          SHAPE_BRICK_1X2, UC_COL_GLASS_CLEAR, UC_FLAG_TRANS, cid, bld_id, 0.0f32)
+                            if ((fl / 4i32 + ix) & 1i32) == 0i32 {
+                                uc_push_brick(mut b, x + 0.55f32, y, z + 1.80f32, 0.84f32, 0.40f32, 0.48f32,
+                                              SHAPE_BRICK_2X2, UC_COL_OFFICE_WARM, UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+                            }
+                        }
+                    } else {
+                        let col: u32 = if fl == 0i32 { COL_DBG }
+                                       else if fl == floors - 1i32 || is_slab { trim_col }
+                                       else { brick_col }
+                        let sh: u32 = if fl == floors - 1i32 { SHAPE_FOAM_PLATE } else { SHAPE_BRICK_1X2 }
+                        uc_push_brick(mut b, x, y, z, 0.55f32, 0.58f32, 0.55f32, sh, col, 0u32, cid, bld_id, 0.0f32)
+                    }
+                } else if is_slab && ((ix % 2i32) == 0i32) && ((iz % 2i32) == 0i32) {
+                    uc_push_brick(mut b, x, y, z, 1.05f32, 0.40f32, 1.05f32,
+                                  SHAPE_BRICK_2X4, COL_LBG, 0u32, CID_STATIC_WORLD, bld_id, 0.0f32)
+                }
+            }
+        }
+    }
+    // Brick stoop steps & striped awning on -Z sidewalk front!
+    for st in 0i32..3i32 {
+        uc_push_brick(mut b, cx - 3.6f32, base_y + 0.35f32 + (2i32 - st).to_f32() * 0.42f32, cz - hd - 0.65f32 - st.to_f32() * 0.82f32,
+                      1.35f32, 0.34f32, 0.44f32, SHAPE_BRICK_1X2, trim_col, 0u32, CID_STATIC_WORLD, bld_id, 0.0f32)
+    }
+    for ax in 5i32..11i32 {
+        let col: u32 = if (ax & 1i32) == 0i32 { awning_col } else { COL_WHITE }
+        uc_push_brick(mut b, cx - hw + (ax.to_f32() + 0.5f32) * sx, base_y + 5.2f32, cz - hd - 0.88f32,
+                      0.54f32, 0.48f32, 0.82f32, SHAPE_SLOPE_45, col, 0u32, awn_cid, bld_id, 0.0f32)
+    }
+    for ix in 0i32..nx {
+        for iz in 0i32..nz {
+            if ix != 0i32 && ix != nx - 1i32 && iz != 0i32 && iz != nz - 1i32 && ((ix & 1i32) != 0i32 || (iz & 1i32) != 0i32) { continue }
+            let x: f32 = cx - hw + (ix.to_f32() + 0.5f32) * sx
+            let z: f32 = cz - hd + (iz.to_f32() + 0.5f32) * sz
+            let on_e: bool = (ix == 0i32) || (ix == nx - 1i32) || (iz == 0i32) || (iz == nz - 1i32)
+            let col: u32 = if on_e { trim_col } else { COL_DBG }
+            uc_push_brick(mut b, x, top_y + 0.48f32, z, if on_e { 0.55f32 } else { 1.05f32 }, 0.46f32, if on_e { 0.55f32 } else { 1.05f32 },
+                          SHAPE_BRICK_2X2, col, 0u32, roof_cid, bld_id, 0.0f32)
+        }
+    }
+    if has_wt {
+        uc_add_rooftop_water_tower(mut b, cx + 2.4f32, top_y + 0.8f32, cz + 2.2f32, roof_cid, bld_id)
+    }
+}
+
+// =============================================================================
+// GRAND CLASSICAL VITRUVIAN CAPITOL BUILDING (x = 0, z = 118, base_y = 6.0)
+// Portico faces -Z straight down Grand Central Avenue Vista!
+// Dense 1.0-stud marble masonry, 12 fluted round-brick columns, triangular stepped
+// pediment, glowing classical wing halls, 40-seg colonnaded drum, 16-ring ribbed dome!
+// =============================================================================
+priv fn uc_build_vitruvian_capitol(mut b: UcBuilder, cx: f32, cz: f32, base_y: f32, bld_id: u32) {
+    b.building_count += 1u32
+    let sy: f32 = 1.20f32
+
+    // 12 Cohesive Classical Architectural Chunks (very high clutch so Capitol stands proud!)
+    let portico_cid: u32 = uc_alloc_chunk(mut b, cx, base_y + 18.0f32, cz - 15.0f32, 13.0f32, 4.5f32, 4.2f32, 1050.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 175.0f32)
+    let wing_w_cid: u32  = uc_alloc_chunk(mut b, cx - 15.0f32, base_y + 14.0f32, cz, 8.0f32, 8.0f32, 12.0f32, 1300.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 185.0f32)
+    let wing_e_cid: u32  = uc_alloc_chunk(mut b, cx + 15.0f32, base_y + 14.0f32, cz, 8.0f32, 8.0f32, 12.0f32, 1300.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 185.0f32)
+    let drum_cids: Vec<u32> = Vec.with_capacity(4u64)
+    let dome_cids: Vec<u32> = Vec.with_capacity(4u64)
+    for q in 0i32..4i32 {
+        let qx: f32 = cx + (if (q & 1i32) == 0i32 { -5.0f32 } else { 5.0f32 })
+        let qz: f32 = cz + (if q < 2i32 { -5.0f32 } else { 5.0f32 })
+        let dc: u32 = uc_alloc_chunk(mut b, qx, base_y + 26.0f32, qz, 5.2f32, 6.0f32, 5.2f32, 540.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 185.0f32)
+        let mc: u32 = uc_alloc_chunk(mut b, qx, base_y + 39.0f32, qz, 5.0f32, 7.5f32, 5.0f32, 480.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 175.0f32)
+        drum_cids.push(dc)
+        dome_cids.push(mc)
+        uc_add_bond(mut b, CID_STATIC_WORLD, dc, qx, base_y + 20.0f32, qz, 0.0f32, 1.0f32, 0.0f32, 24u32, 185.0f32, UC_BOND_VERTICAL)
+        uc_add_bond(mut b, dc, mc, qx, base_y + 32.0f32, qz, 0.0f32, 1.0f32, 0.0f32, 20u32, 175.0f32, UC_BOND_VERTICAL)
+    }
+    let lantern_cid: u32 = uc_alloc_chunk(mut b, cx, base_y + 49.0f32, cz, 3.2f32, 4.8f32, 3.2f32, 260.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 155.0f32)
+    uc_add_bond(mut b, CID_STATIC_WORLD, portico_cid, cx, base_y + 15.0f32, cz - 15.0f32, 0.0f32, 1.0f32, 0.0f32, 36u32, 175.0f32, UC_BOND_VERTICAL)
+    uc_add_bond(mut b, CID_STATIC_WORLD, wing_w_cid, cx - 15.0f32, base_y + 6.0f32, cz, 0.0f32, 1.0f32, 0.0f32, 32u32, 185.0f32, UC_BOND_FOUNDATION)
+    uc_add_bond(mut b, CID_STATIC_WORLD, wing_e_cid, cx + 15.0f32, base_y + 6.0f32, cz, 0.0f32, 1.0f32, 0.0f32, 32u32, 185.0f32, UC_BOND_FOUNDATION)
+    uc_add_bond(mut b, dome_cids[0u64], lantern_cid, cx, base_y + 45.0f32, cz, 0.0f32, 1.0f32, 0.0f32, 16u32, 155.0f32, UC_BOND_VERTICAL)
+
+    // 1. Monumental 4-Step Cream Marble Stylobate Podium (48 x 32, full marble paving!)
+    for st in 0i32..4i32 {
+        let y: f32 = base_y + (st.to_f32() + 0.5f32) * sy
+        let half_x: i32 = 22i32 - st
+        let half_z: i32 = 14i32
+        for ix in -half_x..(half_x + 1i32) {
+            for iz in -half_z..(half_z + 1i32) {
+                let on_e: bool = (ix == -half_x) || (ix == half_x) || (iz == -half_z) || (iz == half_z)
+                if !on_e && st < 3i32 { continue }
+                let x: f32 = cx + ix.to_f32() * 1.12f32
+                let front_step: f32 = if st < 3i32 && iz == -half_z { -(3i32 - st).to_f32() * 0.95f32 } else { 0.0f32 }
+                let z: f32 = cz + iz.to_f32() * 1.12f32 + front_step
+                let col: u32 = if st == 0i32 { COL_LBG } else if st == 3i32 && ((ix + iz) & 1i32) == 0i32 { COL_WHITE } else { UC_COL_WARM_CREAM }
+                uc_push_brick(mut b, x, y, z, 0.56f32, 0.58f32, 0.56f32,
+                              if st == 3i32 { SHAPE_TILE_2X4 } else { SHAPE_BRICK_2X2 }, col, 0u32, CID_STATIC_WORLD, bld_id, 0.0f32)
+            }
+        }
+    }
+
+    let pod_y: f32 = base_y + 4.0f32 * sy
+
+    // 2. Symmetrical Classical Marble Wings & Rotunda Base (full solid marble roof & interior galleries!)
+    for fl in 0i32..12i32 {
+        let y: f32 = pod_y + (fl.to_f32() + 0.5f32) * sy
+        let is_band: bool = (fl == 0i32) || (fl == 5i32) || (fl == 11i32)
+        for ix in -20i32..21i32 {
+            let x: f32 = cx + ix.to_f32() * 1.12f32
+            for iz in -11i32..12i32 {
+                let z: f32 = cz + iz.to_f32() * 1.12f32
+                let on_e: bool = (ix == -20i32) || (ix == 20i32) || (iz == -11i32) || (iz == 11i32)
+                if !on_e && fl != 11i32 && fl != 5i32 { continue }
+                let cid: u32 = if ix < -10i32 { wing_w_cid } else if ix > 10i32 { wing_e_cid } else { CID_STATIC_WORLD }
+                let is_win: bool = on_e && !is_band && (fl >= 2i32 && fl <= 9i32) && (fl != 5i32)
+                                   && ((iz == -11i32 || iz == 11i32) && ((ix % 3i32) != 0i32)
+                                       || (ix == -20i32 || ix == 20i32) && ((iz % 3i32) != 0i32))
+                if is_win {
+                    if ((ix % 3i32) == 1i32 && (iz == -11i32 || iz == 11i32)) || ((iz % 3i32) == 1i32 && (ix == -20i32 || ix == 20i32)) {
+                        let gx: f32 = if ix == 20i32 { x - 0.65f32 } else if ix == -20i32 { x + 0.65f32 } else { x }
+                        let gz: f32 = if iz == 11i32 { z - 0.65f32 } else if iz == -11i32 { z + 0.65f32 } else { z }
+                        uc_push_brick(mut b, gx, y, gz, 0.85f32, 0.56f32, 0.42f32,
+                                      SHAPE_BRICK_1X2, UC_COL_GLASS_CLEAR, UC_FLAG_TRANS, cid, bld_id, 0.0f32)
+                        if fl == 3i32 || fl == 8i32 {
+                            uc_push_brick(mut b, gx * 0.90f32 + cx * 0.10f32, y, gz * 0.88f32 + cz * 0.12f32,
+                                          0.78f32, 0.42f32, 0.54f32, SHAPE_BRICK_2X2, UC_COL_OFFICE_WARM, UC_FLAG_EMISSIVE,
+                                          cid, bld_id, 0.0f32)
+                        }
+                    }
+                } else {
+                    let col: u32 = if fl == 11i32 { COL_WHITE } else if is_band { COL_SAND_TAN } else { UC_COL_WARM_CREAM }
+                    uc_push_brick(mut b, x, y, z, 0.56f32, 0.58f32, 0.56f32,
+                                  if fl == 11i32 { SHAPE_BRICK_2X4 } else { SHAPE_BRICK_2X2 }, col, 0u32, cid, bld_id, 0.0f32)
+                }
+            }
+        }
+    }
+
+    // 3. 12 FLUTED ROUND-BRICK COLONNADE COLUMNS across the Front Portico (facing -Z at z = cz - 15.2)!
+    for ci in 0i32..12i32 {
+        let col_x: f32 = cx - 12.1f32 + ci.to_f32() * 2.2f32
+        let col_z: f32 = cz - 15.2f32
+        uc_push_brick(mut b, col_x, pod_y + 0.48f32, col_z, 0.82f32, 0.48f32, 0.82f32,
+                      SHAPE_BRICK_2X2, COL_WHITE, 0u32, CID_STATIC_WORLD, bld_id, 0.0f32)
+        for k in 0i32..8i32 {
+            uc_push_brick(mut b, col_x, pod_y + 1.56f32 + k.to_f32() * sy, col_z,
+                          0.64f32, 0.58f32, 0.64f32, SHAPE_CYLINDER, UC_COL_WARM_CREAM, 0u32, CID_STATIC_WORLD, bld_id, 0.0f32)
+        }
+        uc_push_brick(mut b, col_x, pod_y + 11.2f32, col_z, 0.78f32, 0.34f32, 0.78f32,
+                      SHAPE_STUD_1X1, COL_GOLD, 0u32, portico_cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, col_x, pod_y + 11.9f32, col_z, 0.94f32, 0.38f32, 0.94f32,
+                      SHAPE_FOAM_PLATE, COL_WHITE, 0u32, portico_cid, bld_id, 0.0f32)
+    }
+
+    // 4. TRIANGULAR STEPPED PEDIMENT above the Colonnade (7 stepped courses + Gold Tympanum Relief!)
+    let ped_y: f32 = pod_y + 12.6f32
+    for row in 0i32..7i32 {
+        let y: f32 = ped_y + (row.to_f32() + 0.5f32) * sy
+        let span: i32 = 14i32 - row * 2i32
+        for ix in -span..(span + 1i32) {
+            let x: f32 = cx + ix.to_f32() * 1.0f32
+            let is_edge: bool = (ix == -span) || (ix == span) || (row == 0i32)
+            let is_relief: bool = !is_edge && (row == 2i32 || row == 3i32) && (ix >= -3i32 && ix <= 3i32)
+            let col: u32 = if is_relief { COL_GOLD } else if is_edge { COL_WHITE } else { UC_COL_WARM_CREAM }
+            let sh: u32 = if (ix == -span || ix == span) && row > 0i32 { SHAPE_SLOPE_45 } else { SHAPE_BRICK_1X2 }
+            uc_push_brick(mut b, x, y, cz - 14.8f32, 0.52f32, 0.58f32, 1.45f32, sh, col, 0u32, portico_cid, bld_id, 0.0f32)
+        }
+    }
+
+    // 5. COLONNADED PERISTYLE DRUM (40 segments, 9 courses!)
+    let drum_y: f32 = pod_y + 12.0f32 * sy
+    for fl in 0i32..9i32 {
+        let y: f32 = drum_y + (fl.to_f32() + 0.5f32) * sy
+        for si in 0i32..40i32 {
+            let ang: f32 = (si.to_f32() / 40.0f32) * std.f32.TAU
+            let ca: f32 = std.f32.cos(ang)
+            let sa: f32 = std.f32.sin(ang)
+            let q: u64 = (if ca >= 0.0f32 { 1u64 } else { 0u64 }) + (if sa >= 0.0f32 { 2u64 } else { 0u64 })
+            let dcid: u32 = drum_cids[q]
+            let x: f32 = cx + ca * 9.8f32
+            let z: f32 = cz + sa * 9.8f32
+            let is_col_pos: bool = (si % 2i32) == 0i32
+            if is_col_pos || fl == 0i32 || fl == 8i32 {
+                let sh: u32 = if fl == 0i32 || fl == 8i32 { SHAPE_BRICK_2X2 } else { SHAPE_CYLINDER }
+                let col: u32 = if fl == 8i32 { COL_WHITE } else { UC_COL_WARM_CREAM }
+                uc_push_brick(mut b, x, y, z, 0.58f32, 0.58f32, 0.58f32, sh, col, 0u32, dcid, bld_id, 0.0f32)
+            } else {
+                // Glowing clerestory windows inside peristyle colonnade!
+                uc_push_brick(mut b, cx + ca * 8.4f32, y, cz + sa * 8.4f32, 0.54f32, 0.56f32, 0.54f32,
+                              SHAPE_BRICK_1X2, UC_COL_OFFICE_WARM, UC_FLAG_EMISSIVE, dcid, bld_id, 0.0f32)
+            }
+        }
+    }
+
+    // 6. RIBBED BRICK DOME (15 Stepped Concentric Spherical Rings in Oxidized Sand-Green + Marble Ribs!)
+    let dome_y: f32 = drum_y + 9.0f32 * sy
+    for ring in 0i32..15i32 {
+        let t: f32 = (ring.to_f32() + 0.5f32) / 15.0f32
+        let phi: f32 = t * 1.44f32
+        let rad: f32 = 9.6f32 * std.f32.cos(phi)
+        let y: f32 = dome_y + 12.2f32 * std.f32.sin(phi)
+        let segs: i32 = std.num.max((rad * 4.4f32).to_i32(), 12i32)
+        for si in 0i32..segs {
+            let ang: f32 = (si.to_f32() / segs.to_f32()) * std.f32.TAU
+            let ca: f32 = std.f32.cos(ang)
+            let sa: f32 = std.f32.sin(ang)
+            let q: u64 = (if ca >= 0.0f32 { 1u64 } else { 0u64 }) + (if sa >= 0.0f32 { 2u64 } else { 0u64 })
+            let mcid: u32 = dome_cids[q]
+            let x: f32 = cx + ca * rad
+            let z: f32 = cz + sa * rad
+            let rib_step: i32 = std.num.max(segs / 12i32, 1i32)
+            let is_rib: bool = (si % rib_step) == 0i32
+            let col: u32 = if is_rib { COL_WHITE } else if ring >= 13i32 { COL_GOLD } else { UC_COL_SAND_GREEN }
+            let sh: u32 = if is_rib { SHAPE_CURVED_WEDGE } else { SHAPE_SLOPE_45 }
+            uc_push_brick(mut b, x, y, z, 0.76f32, 0.62f32, 0.76f32, sh, col, 0u32, mcid, bld_id, 0.0f32)
+        }
+    }
+
+    // 7. Gleaming Gold & Blazing Glowing Lantern Cupola + Spire!
+    let lant_y: f32 = dome_y + 12.4f32
+    for fl in 0i32..4i32 {
+        let y: f32 = lant_y + (fl.to_f32() + 0.5f32) * sy
+        for si in 0i32..10i32 {
+            let ang: f32 = (si.to_f32() / 10.0f32) * std.f32.TAU
+            let x: f32 = cx + std.f32.cos(ang) * 2.2f32
+            let z: f32 = cz + std.f32.sin(ang) * 2.2f32
+            let col: u32 = if fl == 1i32 || fl == 2i32 { UC_COL_OFFICE_WARM } else { COL_GOLD }
+            let flg: u32 = if fl == 1i32 || fl == 2i32 { UC_FLAG_EMISSIVE } else { 0u32 }
+            uc_push_brick(mut b, x, y, z, 0.50f32, 0.58f32, 0.50f32, SHAPE_BRICK_1X2, col, flg, lantern_cid, bld_id, 0.0f32)
+        }
+    }
+    uc_push_brick(mut b, cx, lant_y + 5.6f32, cz, 2.3f32, 1.5f32, 2.3f32, SHAPE_CONE_1X1, COL_GOLD, 0u32, lantern_cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, cx, lant_y + 8.4f32, cz, 0.34f32, 1.7f32, 0.34f32, SHAPE_CYLINDER, COL_GOLD, 0u32, lantern_cid, bld_id, 0.0f32)
+}
+
+// =============================================================================
+// SPRAWLING METROPOLIS SKYLINE TOWER BUILDER (4 Distinct Architectural Styles!)
+// Dense 1.42-stud architectural brickwork with recessed glass, glowing rooms & 7 chunks/tower!
+// =============================================================================
+@derive(Copy)
+priv struct SkylineSpec {
+    pub cx: f32
+    pub cz: f32
+    pub base_y: f32
+    pub nx: i32
+    pub nz: i32
+    pub floors: i32
+    pub style: u32
+    pub wall_col: u32
+    pub trim_col: u32
+    pub crown_col: u32
+    pub glass_col: u32
+    pub bld_id: u32
+    pub clutch: f32
+}
+
+priv fn uc_build_skyline_tower(mut b: UcBuilder, sp: SkylineSpec) {
+    b.building_count += 1u32
+    let sx: f32 = 1.44f32
+    let sz: f32 = 1.44f32
+    let sy: f32 = 1.22f32
+    let hw: f32 = (sp.nx.to_f32() * sx) * 0.5f32
+    let hd: f32 = (sp.nz.to_f32() * sz) * 0.5f32
+    let total_h: f32 = sp.floors.to_f32() * sy
+
+    // Both halves of every tier need collision geometry, even when anchored.
+    let tier_cids: Vec<u32> = Vec.with_capacity(6u64)
+    for ti in 0i32..3i32 {
+        let ty: f32 = sp.base_y + ((ti.to_f32() + 0.5f32) / 3.0f32) * total_h
+        for side in 0i32..2i32 {
+            let qz: f32 = sp.cz + (if side == 0i32 { -hd * 0.5f32 } else { hd * 0.5f32 })
+            let cl: f32 = sp.clutch + ti.to_f32() * 18.0f32
+            let cid: u32 = uc_alloc_chunk(mut b, sp.cx, ty, qz, hw, total_h / 6.0f32, hd * 0.5f32,
+                                          820.0f32, CHUNK_STATIC, CID_STATIC_WORLD, sp.bld_id, cl)
+            if ti > 0i32 {
+                let below: u32 = tier_cids[((ti - 1i32) * 2i32 + side).to_u64()]
+                uc_add_bond(mut b, below, cid, sp.cx, ty - total_h / 6.0f32, qz, 0.0f32, 1.0f32, 0.0f32, 20u32, cl, UC_BOND_VERTICAL)
+            } else {
+                uc_add_bond(mut b, CID_STATIC_WORLD, cid, sp.cx, sp.base_y, qz, 0.0f32, 1.0f32, 0.0f32, 20u32, cl, UC_BOND_FOUNDATION)
+            }
+            tier_cids.push(cid)
+        }
+    }
+    let crown_cid: u32 = uc_alloc_chunk(mut b, sp.cx, sp.base_y + total_h + 3.0f32, sp.cz,
+                                        hw * 0.72f32, 3.0f32, hd * 0.72f32, 420.0f32,
+                                        CHUNK_STATIC, CID_STATIC_WORLD, sp.bld_id, sp.clutch * 0.85f32)
+    uc_add_bond(mut b, tier_cids[4u64], crown_cid, sp.cx, sp.base_y + total_h, sp.cz,
+                0.0f32, 1.0f32, 0.0f32, 16u32, sp.clutch * 0.85f32, UC_BOND_VERTICAL)
+
+    for fl in 0i32..sp.floors {
+        let y: f32 = sp.base_y + (fl.to_f32() + 0.5f32) * sy
+        let setback: i32 = if sp.style == 0u32 && fl >= (sp.floors * 7i32) / 10i32 {
+            if fl >= (sp.floors * 85i32) / 100i32 { 2i32 } else { 1i32 }
+        } else { 0i32 }
+        let cur_nx: i32 = std.num.max(sp.nx - setback * 2i32, 6i32)
+        let cur_nz: i32 = std.num.max(sp.nz - setback * 2i32, 6i32)
+        let chw: f32 = (cur_nx.to_f32() * sx) * 0.5f32
+        let chd: f32 = (cur_nz.to_f32() * sz) * 0.5f32
+
+        let is_spandrel: bool = (fl % 4i32) == 0i32
+        let is_win_row: bool = ((fl % 4i32) == 2i32) || ((fl % 4i32) == 3i32)
+        let is_lit_row: bool = (fl % 4i32) == 3i32
+        let ti: i32 = std.num.min((fl * 3i32) / std.num.max(sp.floors, 1i32), 2i32)
+
+        for ix in 0i32..cur_nx {
+            let x: f32 = sp.cx - chw + (ix.to_f32() + 0.5f32) * sx
+            let is_xe: bool = (ix == 0i32) || (ix == cur_nx - 1i32)
+            for iz in 0i32..cur_nz {
+                let z: f32 = sp.cz - chd + (iz.to_f32() + 0.5f32) * sz
+                let is_ze: bool = (iz == 0i32) || (iz == cur_nz - 1i32)
+                let on_e: bool = is_xe || is_ze
+                let on_in: bool = !on_e && (ix == 1i32 || ix == cur_nx - 2i32 || iz == 1i32 || iz == cur_nz - 2i32)
+                if !on_e && !on_in && !is_spandrel { continue }
+
+                let side: i32 = if iz < (cur_nz / 2i32) { 0i32 } else { 1i32 }
+                let cid: u32 = tier_cids[(ti * 2i32 + side).to_u64()]
+
+                if on_e {
+                    let is_corner: bool = is_xe && is_ze
+                    let is_pilaster: bool = is_corner || (is_ze && (ix % 3i32 == 0i32)) || (is_xe && (iz % 3i32 == 0i32))
+                    let is_win: bool = is_win_row && !is_corner && (if sp.style == 1u32 { (ix % 3i32 != 0i32) || (iz % 3i32 != 0i32) } else { !is_pilaster })
+                    if is_win {
+                        // Recessed translucent glass panes split across BRICK_2X4 & BRICK_1X2 (zero bucket overflow!)
+                        if (is_ze && ((ix & 1i32) == 1i32)) || (is_xe && !is_ze && ((iz & 1i32) == 1i32)) {
+                            let rx: f32 = if ix == 0i32 { x + 0.42f32 } else if ix == cur_nx - 1i32 { x - 0.42f32 } else { x }
+                            let rz: f32 = if iz == 0i32 { z + 0.42f32 } else if iz == cur_nz - 1i32 { z - 0.42f32 } else { z }
+                            let ghx: f32 = if is_ze { 1.30f32 } else { 0.36f32 }
+                            let ghz: f32 = if is_xe && !is_ze { 1.30f32 } else { 0.36f32 }
+                            let gsh: u32 = if ((sp.bld_id & 1u32) == 0u32) { SHAPE_BRICK_2X4 } else { SHAPE_BRICK_1X2 }
+                            uc_push_brick(mut b, rx, y, rz, ghx, 0.58f32, ghz,
+                                          gsh, sp.glass_col, UC_FLAG_TRANS, cid, sp.bld_id, 0.0f32)
+                        }
+                    } else {
+                        let col: u32 = if fl == 0i32 { COL_DBG }
+                                       else if is_corner || is_spandrel { sp.trim_col }
+                                       else { sp.wall_col }
+                        let sh_m: i32 = (ix + iz + fl) % 5i32
+                        let sh: u32 = if sh_m <= 1i32 { SHAPE_BRICK_2X4 }
+                                      else if sh_m <= 3i32 { SHAPE_BRICK_1X2 }
+                                      else { SHAPE_BRICK_2X2 }
+                        uc_push_brick(mut b, x, y, z, 0.70f32, 0.58f32, 0.70f32, sh, col, 0u32, cid, sp.bld_id, 0.0f32)
+                    }
+                } else if on_in && is_lit_row {
+                    let rh: i32 = ((fl / 4i32) * 19i32 + ix * 11i32 + iz * 7i32 + sp.bld_id.to_i32() * 5i32) & 7i32
+                    if rh < 5i32 && ((ix + iz) % 2i32 == 0i32) {
+                        let lcol: u32 = if (rh & 1i32) == 0i32 { UC_COL_OFFICE_WARM } else { UC_COL_OFFICE_AMBER }
+                        uc_push_brick(mut b, x, y, z, 0.78f32, 0.36f32, 0.78f32,
+                                      SHAPE_TILE_2X4, lcol, UC_FLAG_EMISSIVE, cid, sp.bld_id, 0.0f32)
+                    }
+                } else if is_spandrel {
+                    // Full solid structural interior floor deck (BRICK_2X4 + TILE_2X4!)
+                    let dsh: u32 = if ((ix + iz) % 4i32) == 0i32 { SHAPE_TILE_2X4 } else { SHAPE_BRICK_2X4 }
+                    uc_push_brick(mut b, x, y, z, 0.70f32, 0.42f32, 0.70f32,
+                                  dsh, COL_LBG, 0u32, cid, sp.bld_id, 0.0f32)
+                }
+            }
+        }
+    }
+
+    let top_y: f32 = sp.base_y + total_h
+    if sp.style == 3u32 {
+        // Industrial Harbor Warehouse: Sawtooth Clerestory Roof + skylights!
+        for ix in 0i32..sp.nx {
+            let x: f32 = sp.cx - hw + (ix.to_f32() + 0.5f32) * sx
+            let tooth: i32 = ix % 3i32
+            for iz in 0i32..sp.nz {
+                if (iz & 1i32) != 0i32 && tooth == 0i32 { continue }
+                let z: f32 = sp.cz - hd + (iz.to_f32() + 0.5f32) * sz
+                let col: u32 = if tooth == 0i32 { UC_COL_GLASS_CLEAR } else { sp.crown_col }
+                let flg: u32 = if tooth == 0i32 { UC_FLAG_TRANS } else { 0u32 }
+                let sh: u32 = if tooth == 0i32 { SHAPE_BRICK_2X4 } else if tooth == 1i32 { SHAPE_SLOPE_45 } else { SHAPE_SLOPE_33 }
+                uc_push_brick(mut b, x, top_y + 0.65f32 + tooth.to_f32() * 0.45f32, z,
+                              0.70f32, 0.55f32, if tooth == 0i32 { 1.35f32 } else { 0.70f32 }, sh, col, flg, crown_cid, sp.bld_id, 0.0f32)
+            }
+        }
+    } else {
+        let rnx: i32 = std.num.max(sp.nx - 4i32, 4i32)
+        let rnz: i32 = std.num.max(sp.nz - 4i32, 4i32)
+        let rhw: f32 = (rnx.to_f32() * sx) * 0.5f32
+        let rhd: f32 = (rnz.to_f32() * sz) * 0.5f32
+        for cfl in 0i32..3i32 {
+            let y: f32 = top_y + (cfl.to_f32() + 0.5f32) * sy
+            for ix in 0i32..rnx {
+                for iz in 0i32..rnz {
+                    let on_e: bool = (ix == 0i32) || (ix == rnx - 1i32) || (iz == 0i32) || (iz == rnz - 1i32)
+                    if !on_e && cfl < 2i32 { continue }
+                    let x: f32 = sp.cx - rhw + (ix.to_f32() + 0.5f32) * sx
+                    let z: f32 = sp.cz - rhd + (iz.to_f32() + 0.5f32) * sz
+                    let col: u32 = if cfl == 2i32 { sp.crown_col } else { sp.trim_col }
+                    uc_push_brick(mut b, x, y, z, 0.70f32, 0.58f32, 0.70f32,
+                                  if cfl == 2i32 { SHAPE_SLOPE_45 } else { SHAPE_BRICK_2X2 }, col, 0u32, crown_cid, sp.bld_id, 0.0f32)
+                }
+            }
+        }
+        uc_add_rooftop_hvac(mut b, sp.cx + rhw * 0.35f32, top_y + 3.6f32, sp.cz, crown_cid, sp.bld_id)
+        if sp.style == 0u32 || sp.floors >= 44i32 {
+            uc_add_radio_antenna(mut b, sp.cx, top_y + 3.6f32, sp.cz, if sp.floors >= 52i32 { 11i32 } else { 7i32 }, crown_cid, sp.bld_id)
+        } else if sp.style == 2u32 {
+            uc_add_rooftop_water_tower(mut b, sp.cx - 1.5f32, top_y + 3.6f32, sp.cz, crown_cid, sp.bld_id)
+        }
+    }
+}
+
+// =============================================================================
+// GRAND TWIN-PYLON STEEL-RED & WHITE SUSPENSION BRIDGE (x = 52..144, z = -4.0)
+// Connects East Industrial Pier to East Rocky Coastal Headland!
+// =============================================================================
+priv fn uc_build_suspension_bridge(mut b: UcBuilder, bld_id: u32) {
+    let bz: f32 = -4.0f32
+    let deck_y: f32 = 22.0f32
+    let p1_x: f32 = 76.0f32
+    let p2_x: f32 = 120.0f32
+
+    let cap1_cid: u32 = uc_alloc_chunk(mut b, p1_x, 58.0f32, bz, 3.2f32, 8.0f32, 6.4f32, 720.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 160.0f32)
+    let cap2_cid: u32 = uc_alloc_chunk(mut b, p2_x, 58.0f32, bz, 3.2f32, 8.0f32, 6.4f32, 720.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 160.0f32)
+    uc_add_bond(mut b, CID_STATIC_WORLD, cap1_cid, p1_x, 50.0f32, bz, 0.0f32, 1.0f32, 0.0f32, 24u32, 160.0f32, UC_BOND_VERTICAL)
+    uc_add_bond(mut b, CID_STATIC_WORLD, cap2_cid, p2_x, 50.0f32, bz, 0.0f32, 1.0f32, 0.0f32, 24u32, 160.0f32, UC_BOND_VERTICAL)
+
+    for pi in 0i32..2i32 {
+        let px: f32 = if pi == 0i32 { p1_x } else { p2_x }
+        let cap_cid: u32 = if pi == 0i32 { cap1_cid } else { cap2_cid }
+        for ky in 0i32..10i32 {
+            let y: f32 = -5.4f32 + ky.to_f32() * 1.22f32
+            for iz in -5i32..6i32 {
+                for ix in -2i32..3i32 {
+                    let on_e: bool = (ix == -2i32) || (ix == 2i32) || (iz == -5i32) || (iz == 5i32) || (ky == 9i32)
+                    if !on_e { continue }
+                    uc_push_brick(mut b, px + ix.to_f32() * 1.25f32, y, bz + iz.to_f32() * 1.25f32,
+                                  0.62f32, 0.58f32, 0.62f32, SHAPE_BRICK_2X4, COL_LBG, 0u32, CID_STATIC_WORLD, bld_id, 0.0f32)
+                }
+            }
+        }
+        // Twin Steel-Red & White H-Frame Towers rising to y = 66!
+        for ly in 0i32..49i32 {
+            let y: f32 = 6.6f32 + ly.to_f32() * 1.22f32
+            let cid: u32 = if y > 50.0f32 { cap_cid } else { CID_STATIC_WORLD }
+            let is_band: bool = (ly % 6i32) == 0i32
+            let col: u32 = if is_band { COL_WHITE } else { COL_RED }
+            for leg in 0i32..2i32 {
+                let lz: f32 = bz + (if leg == 0i32 { -5.6f32 } else { 5.6f32 })
+                for ix in -2i32..3i32 {
+                    uc_push_brick(mut b, px + ix.to_f32() * 1.15f32, y, lz,
+                                  0.56f32, 0.58f32, 0.96f32, SHAPE_BRICK_2X2, col, 0u32, cid, bld_id, 0.0f32)
+                }
+            }
+            if ly == 10i32 || ly == 24i32 || ly == 37i32 || ly == 47i32 {
+                for iz in -4i32..5i32 {
+                    uc_push_brick(mut b, px, y, bz + iz.to_f32() * 1.20f32,
+                                  1.20f32, 0.58f32, 0.58f32, SHAPE_BRICK_2X4, COL_WHITE, 0u32, cid, bld_id, 0.0f32)
+                }
+            }
+        }
+        uc_push_brick(mut b, px, 67.2f32, bz - 5.6f32, 0.48f32, 0.52f32, 0.48f32, SHAPE_STUD_1X1, UC_COL_TAIL_RED, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cap_cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, px, 67.2f32, bz + 5.6f32, 0.48f32, 0.52f32, 0.48f32, SHAPE_STUD_1X1, UC_COL_TAIL_RED, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cap_cid, bld_id, 0.0f32)
+    }
+
+    // 16 Breakable Deck Truss & Cable-Stay Span Chunks across x = 54 .. 142
+    let span_cids: Vec<u32> = Vec.with_capacity(16u64)
+    for si in 0i32..16i32 {
+        let sx_c: f32 = 56.8f32 + si.to_f32() * 5.5f32
+        let is_center: bool = (si >= 4i32) && (si <= 11i32)
+        let cl: f32 = if is_center { 42.0f32 } else { 88.0f32 }
+        let cid: u32 = uc_alloc_chunk(mut b, sx_c, deck_y, bz, 2.8f32, 2.8f32, 5.4f32,
+                                      280.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, cl)
+        span_cids.push(cid)
+        if si > 0i32 {
+            uc_add_bond(mut b, span_cids[(si - 1i32).to_u64()], cid, sx_c - 2.75f32, deck_y, bz,
+                        1.0f32, 0.0f32, 0.0f32, 12u32, cl, UC_BOND_LATERAL)
+        } else {
+            uc_add_bond(mut b, CID_STATIC_WORLD, cid, 54.0f32, deck_y, bz, 1.0f32, 0.0f32, 0.0f32, 18u32, 92.0f32, UC_BOND_FOUNDATION)
+        }
+    }
+
+    // Fine 1.25-stud Deck Roadway, Under-Deck Red Truss Girders, Railings, Cables & Deck Lamps!
+    for ix in 0i32..72i32 {
+        let x: f32 = 54.0f32 + ix.to_f32() * 1.24f32
+        let si: i32 = std.num.min((ix * 16i32) / 72i32, 15i32)
+        let cid: u32 = span_cids[si.to_u64()]
+        let seam: f32 = if (ix % 5i32) == 0i32 { 1.0f32 } else { 0.0f32 }
+
+        for iz in -5i32..6i32 {
+            let z: f32 = bz + iz.to_f32() * 1.02f32
+            let is_rail: bool = (iz == -5i32) || (iz == 5i32)
+            if is_rail || ((ix + iz) & 1i32) == 0i32 {
+                uc_push_brick(mut b, x, deck_y - 1.22f32, z, 0.60f32, 0.56f32, 0.50f32,
+                              SHAPE_BRICK_2X2, COL_RED, 0u32, cid, bld_id, seam)
+            }
+            if is_rail && ((ix & 1i32) == 0i32) {
+                uc_push_brick(mut b, x, deck_y - 2.40f32, z, 0.60f32, 0.56f32, 0.48f32,
+                              SHAPE_BRICK_1X2, COL_RED, 0u32, cid, bld_id, 0.0f32)
+            }
+            let rcol: u32 = if iz == 0i32 && ((ix % 4i32) != 0i32) { COL_YELLOW }
+                            else if is_rail { COL_WHITE }
+                            else { UC_COL_ASPHALT }
+            uc_push_brick(mut b, x, deck_y, z, 0.60f32, 0.42f32, 0.50f32,
+                          SHAPE_BRICK_2X4, rcol, 0u32, cid, bld_id, 0.0f32)
+            if is_rail {
+                uc_push_brick(mut b, x, deck_y + 1.05f32, z, 0.58f32, 0.48f32, 0.30f32,
+                              SHAPE_BRICK_1X2, COL_WHITE, 0u32, cid, bld_id, 0.0f32)
+            }
+        }
+
+        // Parabolic Main Suspension Cables + Vertical Hangers + Glowing Bridge Deck Lamps!
+        let cable_y: f32 = if x < p1_x {
+            let u: f32 = (p1_x - x) / (p1_x - 52.0f32)
+            64.0f32 - u * 41.0f32
+        } else if x <= p2_x {
+            let mid_u: f32 = ((x - p1_x) / (p2_x - p1_x)) * 2.0f32 - 1.0f32
+            26.5f32 + mid_u * mid_u * 37.5f32
+        } else {
+            let u: f32 = (x - p2_x) / (144.0f32 - p2_x)
+            64.0f32 - u * 41.0f32
+        }
+        for leg in 0i32..2i32 {
+            let lz: f32 = bz + (if leg == 0i32 { -5.2f32 } else { 5.2f32 })
+            uc_push_brick(mut b, x, cable_y, lz, 0.62f32, 0.52f32, 0.48f32,
+                          SHAPE_BRICK_1X2, UC_COL_PEARL_SILVER, 0u32, cid, bld_id, 0.0f32)
+            if (ix % 3i32) == 0i32 && cable_y > deck_y + 2.5f32 {
+                let steps: i32 = ((cable_y - deck_y - 1.5f32) / 2.4f32).to_i32()
+                for hi in 0i32..steps {
+                    let hy: f32 = deck_y + 2.0f32 + hi.to_f32() * 2.4f32
+                    uc_push_brick(mut b, x, hy, lz, 0.20f32, 1.18f32, 0.20f32,
+                                  SHAPE_BRICK_1X2, COL_WHITE, 0u32, cid, bld_id, 0.0f32)
+                }
+            }
+        }
+        if (ix % 12i32) == 4i32 {
+            uc_push_brick(mut b, x, deck_y + 3.2f32, bz - 5.2f32, 0.34f32, 0.36f32, 0.34f32,
+                          SHAPE_STUD_1X1, UC_COL_LAMP_YELLOW, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+        }
+    }
+
+    // Approach Ramp from Bridge (z = -2) back to East Promenade (z = 24)
+    for rz in 0i32..14i32 {
+        let z: f32 = -2.0f32 + rz.to_f32() * 1.92f32
+        let y: f32 = deck_y - (rz.to_f32() / 14.0f32) * (deck_y - 6.0f32)
+        for ix in -3i32..4i32 {
+            uc_push_brick(mut b, 54.0f32 + ix.to_f32() * 1.45f32, y, z, 0.72f32, 0.56f32, 0.96f32,
+                          SHAPE_SLOPE_33, UC_COL_ASPHALT, 0u32, CID_STATIC_WORLD, bld_id, 0.0f32)
+        }
+        if (rz % 3i32) == 0i32 {
+            let col_h: f32 = std.f32.max(y - 4.8f32, 1.0f32)
+            uc_push_brick(mut b, 54.0f32, 4.8f32 + col_h * 0.5f32, z, 1.4f32, col_h * 0.5f32, 1.2f32,
+                          SHAPE_BRICK_2X2, COL_LBG, 0u32, CID_STATIC_WORLD, bld_id, 0.0f32)
+        }
+    }
+}
+
+// =============================================================================
+// INDUSTRIAL HARBOR CARGO CRANES & STACKED SHIPPING CONTAINERS
+// =============================================================================
+priv fn uc_build_cargo_crane(mut b: UcBuilder, cx: f32, cz: f32, base_y: f32,
+                             boom_dir_z: f32, bld_id: u32) {
+    let tower_cid: u32 = uc_alloc_chunk(mut b, cx, base_y + 14.0f32, cz, 3.8f32, 12.0f32, 3.8f32,
+                                        480.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 54.0f32)
+    let boom_cid: u32 = uc_alloc_chunk(mut b, cx, base_y + 25.0f32, cz + boom_dir_z * 6.0f32,
+                                       2.5f32, 2.5f32, 14.0f32, 320.0f32,
+                                       CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 38.0f32)
+    let load_cid: u32 = uc_alloc_chunk(mut b, cx, base_y + 13.0f32, cz + boom_dir_z * 11.0f32,
+                                       2.0f32, 1.8f32, 4.2f32, 160.0f32,
+                                       CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 22.0f32)
+    uc_add_bond(mut b, CID_STATIC_WORLD, tower_cid, cx, base_y, cz, 0.0f32, 1.0f32, 0.0f32, 16u32, 54.0f32, UC_BOND_FOUNDATION)
+    uc_add_bond(mut b, tower_cid, boom_cid, cx, base_y + 24.0f32, cz, 0.0f32, 1.0f32, 0.0f32, 12u32, 38.0f32, UC_BOND_VERTICAL)
+    uc_add_bond(mut b, boom_cid, load_cid, cx, base_y + 23.0f32, cz + boom_dir_z * 11.0f32, 0.0f32, -1.0f32, 0.0f32, 6u32, 22.0f32, UC_BOND_VERTICAL)
+
+    for legx in 0i32..2i32 {
+        for legz in 0i32..2i32 {
+            let lx: f32 = cx + (if legx == 0i32 { -3.0f32 } else { 3.0f32 })
+            let lz: f32 = cz + (if legz == 0i32 { -3.0f32 } else { 3.0f32 })
+            for iy in 0i32..19i32 {
+                let y: f32 = base_y + 0.60f32 + iy.to_f32() * 1.22f32
+                let col: u32 = if (iy % 4i32) == 0i32 { COL_YELLOW } else { UC_COL_BRIGHT_ORANGE }
+                uc_push_brick(mut b, lx, y, lz, 0.72f32, 0.58f32, 0.72f32, SHAPE_BRICK_2X2, col, 0u32, tower_cid, bld_id, 0.0f32)
+            }
+        }
+    }
+    for by in 0i32..3i32 {
+        let y: f32 = base_y + 8.0f32 + by.to_f32() * 6.5f32
+        for ix in -2i32..3i32 {
+            uc_push_brick(mut b, cx + ix.to_f32() * 1.4f32, y, cz - 3.0f32, 0.68f32, 0.48f32, 0.55f32, SHAPE_BRICK_1X2, COL_YELLOW, 0u32, tower_cid, bld_id, 0.0f32)
+            uc_push_brick(mut b, cx + ix.to_f32() * 1.4f32, y, cz + 3.0f32, 0.68f32, 0.48f32, 0.55f32, SHAPE_BRICK_1X2, COL_YELLOW, 0u32, tower_cid, bld_id, 0.0f32)
+        }
+    }
+    uc_push_brick(mut b, cx, base_y + 21.8f32, cz + boom_dir_z * 2.8f32, 1.8f32, 1.4f32, 1.6f32, SHAPE_BRICK_2X2, COL_YELLOW, 0u32, tower_cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, cx, base_y + 21.9f32, cz + boom_dir_z * 4.2f32, 1.4f32, 0.9f32, 0.35f32, SHAPE_BRICK_1X2, UC_COL_GLASS_LIGHT_BLUE, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, tower_cid, bld_id, 0.0f32)
+
+    for iz in -5i32..14i32 {
+        let z: f32 = cz + iz.to_f32() * 1.55f32 * boom_dir_z
+        let col: u32 = if iz < -2i32 { COL_DBG } else if (iz & 1i32) == 0i32 { UC_COL_BRIGHT_ORANGE } else { COL_WHITE }
+        uc_push_brick(mut b, cx - 1.2f32, base_y + 24.4f32, z, 0.56f32, 0.65f32, 0.76f32, SHAPE_BRICK_1X2, col, 0u32, boom_cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, cx + 1.2f32, base_y + 24.4f32, z, 0.56f32, 0.65f32, 0.76f32, SHAPE_BRICK_1X2, col, 0u32, boom_cid, bld_id, 0.0f32)
+        if (iz & 1i32) == 0i32 {
+            uc_push_brick(mut b, cx, base_y + 25.6f32, z, 1.5f32, 0.42f32, 0.52f32, SHAPE_BRICK_2X4, COL_YELLOW, 0u32, boom_cid, bld_id, 0.0f32)
+        }
+    }
+    let lz: f32 = cz + boom_dir_z * 11.0f32
+    for cy in 0i32..4i32 {
+        uc_push_brick(mut b, cx - 1.1f32, base_y + 15.8f32 + cy.to_f32() * 2.1f32, lz, 0.18f32, 1.02f32, 0.18f32, SHAPE_BRICK_1X2, COL_GUNMETAL, 0u32, load_cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, cx + 1.1f32, base_y + 15.8f32 + cy.to_f32() * 2.1f32, lz, 0.18f32, 1.02f32, 0.18f32, SHAPE_BRICK_1X2, COL_GUNMETAL, 0u32, load_cid, bld_id, 0.0f32)
+    }
+    for ix in -1i32..2i32 {
+        for iy in 0i32..3i32 {
+            for iz in -3i32..4i32 {
+                uc_push_brick(mut b, cx + ix.to_f32() * 1.15f32, base_y + 11.8f32 + iy.to_f32() * 1.18f32, lz + iz.to_f32() * 1.15f32,
+                              0.56f32, 0.56f32, 0.56f32, SHAPE_BRICK_2X4, COL_BLUE, 0u32, load_cid, bld_id, 0.0f32)
+            }
+        }
+    }
+}
+
+priv fn uc_add_shipping_container(mut b: UcBuilder, cx: f32, cy: f32, cz: f32, col: u32, bld_id: u32) {
+    let cid: u32 = uc_alloc_chunk(mut b, cx, cy + 1.8f32, cz, 2.2f32, 1.8f32, 4.4f32,
+                                  140.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 20.0f32)
+    uc_add_bond(mut b, CID_STATIC_WORLD, cid, cx, cy, cz, 0.0f32, 1.0f32, 0.0f32, 8u32, 20.0f32, UC_BOND_FOUNDATION)
+    for iy in 0i32..3i32 {
+        let y: f32 = cy + 0.60f32 + iy.to_f32() * 1.20f32
+        for ix in -1i32..2i32 {
+            for iz in -3i32..4i32 {
+                let on_e: bool = (ix == -1i32) || (ix == 1i32) || (iz == -3i32) || (iz == 3i32) || (iy == 2i32)
+                if !on_e { continue }
+                let c_use: u32 = if iz == -3i32 && ix == 0i32 { COL_WHITE } else { col }
+                uc_push_brick(mut b, cx + ix.to_f32() * 1.35f32, y, cz + iz.to_f32() * 1.22f32,
+                              0.66f32, 0.58f32, 0.60f32, SHAPE_BRICK_1X2, c_use, 0u32, cid, bld_id, 0.0f32)
+            }
+        }
+    }
+}
+
+// =============================================================================
+// HARBOR FLEET: CONTAINER SHIP "MV EVERBRICK", "BRICK TUG" & "MS BRICKTON FERRY"
+// =============================================================================
+priv fn uc_build_container_ship(mut b: UcBuilder, sx: f32, sz: f32, bld_id: u32) {
+    b.ship_count += 1u32
+    let hull_cid: u32 = uc_alloc_chunk(mut b, sx, 2.2f32, sz, 20.0f32, 4.8f32, 6.2f32,
+                                       2100.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 26.0f32)
+    for ix in -18i32..20i32 {
+        let x: f32 = sx + ix.to_f32() * 1.08f32
+        let taper: i32 = if ix > 12i32 { (ix - 12i32) / 2i32 } else if ix < -15i32 { 1i32 } else { 0i32 }
+        let hw_z: i32 = std.num.max(5i32 - taper, 1i32)
+        for iy in 0i32..4i32 {
+            let y: f32 = -1.2f32 + iy.to_f32() * 1.20f32
+            for iz in -hw_z..(hw_z + 1i32) {
+                let on_e: bool = (iz == -hw_z) || (iz == hw_z) || (ix == -18i32) || (ix == 19i32) || (iy == 3i32)
+                if !on_e { continue }
+                let z: f32 = sz + iz.to_f32() * 1.12f32
+                let col: u32 = if iy <= 1i32 { UC_COL_DARK_RED }
+                               else if iy == 3i32 { COL_LBG }
+                               else { COL_BLACK }
+                let sh: u32 = if ix >= 16i32 { SHAPE_SLOPE_45 } else if iy == 3i32 { SHAPE_BRICK_2X4 } else { SHAPE_BRICK_2X2 }
+                uc_push_brick(mut b, x, y, z, 0.54f32, 0.58f32, 0.55f32, sh, col, 0u32, hull_cid, bld_id, 0.0f32)
+            }
+        }
+    }
+    for fl in 0i32..9i32 {
+        let y: f32 = 3.6f32 + fl.to_f32() * 1.20f32
+        let w_z: i32 = if fl == 7i32 { 6i32 } else { 4i32 }
+        for ix in -15i32..-9i32 {
+            for iz in -w_z..(w_z + 1i32) {
+                let on_e: bool = (ix == -15i32) || (ix == -10i32) || (iz == -w_z) || (iz == w_z) || (fl == 8i32)
+                if !on_e { continue }
+                let is_br_win: bool = (fl == 7i32) && (ix == -10i32 || iz == -w_z || iz == w_z)
+                let col: u32 = if is_br_win { UC_COL_GLASS_LIGHT_BLUE } else { COL_WHITE }
+                let flg: u32 = if is_br_win { UC_FLAG_TRANS | UC_FLAG_EMISSIVE } else { 0u32 }
+                uc_push_brick(mut b, sx + ix.to_f32() * 1.08f32, y, sz + iz.to_f32() * 1.10f32,
+                              0.54f32, 0.58f32, 0.54f32, SHAPE_BRICK_1X2, col, flg, hull_cid, bld_id, 0.0f32)
+            }
+        }
+    }
+    for fy in 0i32..4i32 {
+        let col: u32 = if fy == 3i32 { COL_BLACK } else if fy == 1i32 { COL_WHITE } else { COL_RED }
+        uc_push_brick(mut b, sx - 16.2f32, 10.2f32 + fy.to_f32() * 1.20f32, sz, 1.15f32, 0.58f32, 1.15f32, SHAPE_CYLINDER, col, 0u32, hull_cid, bld_id, 0.0f32)
+    }
+    uc_push_brick(mut b, sx - 12.6f32, 16.0f32, sz, 0.30f32, 2.4f32, 0.30f32, SHAPE_CYLINDER, COL_WHITE, 0u32, hull_cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, sx - 12.6f32, 18.8f32, sz, 0.38f32, 0.38f32, 0.38f32, SHAPE_STUD_1X1, UC_COL_LAMP_YELLOW, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, hull_cid, bld_id, 0.0f32)
+
+    // 8 Breakable Multi-Color Cargo Container Stacks on Deck!
+    let stack_cols: Vec<u32> = [COL_RED, COL_BLUE, UC_COL_BRIGHT_ORANGE, UC_COL_BRIGHT_GREEN]
+    for st in 0i32..4i32 {
+        for side in 0i32..2i32 {
+            let cx_s: f32 = sx - 5.2f32 + st.to_f32() * 5.2f32
+            let cz_s: f32 = sz + (if side == 0i32 { -2.4f32 } else { 2.4f32 })
+            let scid: u32 = uc_alloc_chunk(mut b, cx_s, 5.8f32, cz_s, 2.3f32, 2.6f32, 2.0f32,
+                                           125.0f32, CHUNK_WELDED, hull_cid, bld_id, 17.0f32)
+            uc_add_bond(mut b, hull_cid, scid, cx_s, 3.0f32, cz_s, 0.0f32, 1.0f32, 0.0f32, 10u32, 17.0f32, UC_BOND_VERTICAL)
+            for tier in 0i32..3i32 {
+                let col: u32 = stack_cols[((st + tier + side) % 4i32).to_u64()]
+                for ix in -1i32..2i32 {
+                    for iz in -1i32..2i32 {
+                        uc_push_brick(mut b, cx_s + ix.to_f32() * 1.45f32, 3.6f32 + tier.to_f32() * 1.55f32, cz_s + iz.to_f32() * 1.20f32,
+                                      0.70f32, 0.74f32, 0.58f32, SHAPE_BRICK_2X4, col, 0u32, scid, bld_id, 0.0f32)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn uc_build_tugboat(mut b: UcBuilder, tx: f32, tz: f32, bld_id: u32) {
+    b.ship_count += 1u32
+    let cid: u32 = uc_alloc_chunk(mut b, tx, 2.0f32, tz, 7.8f32, 4.0f32, 3.8f32,
+                                  380.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 16.0f32)
+    for ix in -7i32..8i32 {
+        let x: f32 = tx + ix.to_f32() * 1.05f32
+        let hw_z: i32 = if ix >= 5i32 { 1i32 } else if ix <= -6i32 { 2i32 } else { 3i32 }
+        for iy in 0i32..3i32 {
+            let y: f32 = -0.8f32 + iy.to_f32() * 1.15f32
+            for iz in -hw_z..(hw_z + 1i32) {
+                let col: u32 = if iy == 0i32 { UC_COL_DARK_RED } else if iy == 2i32 && (iz == -hw_z || iz == hw_z) { COL_WHITE } else { COL_RED }
+                uc_push_brick(mut b, x, y, tz + iz.to_f32() * 1.05f32, 0.52f32, 0.56f32, 0.52f32,
+                              if ix >= 6i32 { SHAPE_CURVED_WEDGE } else { SHAPE_BRICK_2X2 }, col, 0u32, cid, bld_id, 0.0f32)
+            }
+        }
+        if ix >= -5i32 && ix <= 4i32 && ((ix & 1i32) == 0i32) {
+            uc_push_brick(mut b, x, 1.2f32, tz - 3.6f32, 0.42f32, 0.42f32, 0.28f32, SHAPE_CYLINDER, COL_BLACK, 0u32, cid, bld_id, 0.0f32)
+            uc_push_brick(mut b, x, 1.2f32, tz + 3.6f32, 0.42f32, 0.42f32, 0.28f32, SHAPE_CYLINDER, COL_BLACK, 0u32, cid, bld_id, 0.0f32)
+        }
+    }
+    for ix in -2i32..3i32 {
+        for iz in -2i32..3i32 {
+            let on_e: bool = (ix == -2i32) || (ix == 2i32) || (iz == -2i32) || (iz == 2i32)
+            if !on_e { continue }
+            uc_push_brick(mut b, tx + ix.to_f32() * 1.1f32, 2.8f32, tz + iz.to_f32() * 1.0f32, 0.54f32, 0.56f32, 0.50f32, SHAPE_BRICK_1X2, UC_COL_WARM_CREAM, 0u32, cid, bld_id, 0.0f32)
+            uc_push_brick(mut b, tx + ix.to_f32() * 1.1f32, 4.0f32, tz + iz.to_f32() * 1.0f32, 0.52f32, 0.56f32, 0.48f32, SHAPE_BRICK_1X2, UC_COL_GLASS_LIGHT_BLUE, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+        }
+    }
+    uc_push_brick(mut b, tx, 4.9f32, tz, 2.5f32, 0.34f32, 2.3f32, SHAPE_BRICK_2X4, COL_RED, 0u32, cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, tx - 1.6f32, 6.2f32, tz, 0.72f32, 1.0f32, 0.72f32, SHAPE_CYLINDER, UC_COL_TAXI_YELLOW, 0u32, cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, tx - 1.6f32, 7.6f32, tz, 0.74f32, 0.44f32, 0.74f32, SHAPE_CYLINDER, COL_BLACK, 0u32, cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, tx + 1.2f32, 6.8f32, tz, 0.22f32, 1.5f32, 0.22f32, SHAPE_CYLINDER, COL_WHITE, 0u32, cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, tx + 1.2f32, 8.5f32, tz, 0.34f32, 0.34f32, 0.34f32, SHAPE_STUD_1X1, UC_COL_LAMP_YELLOW, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+}
+
+priv fn uc_build_harbor_ferry(mut b: UcBuilder, fx: f32, fz: f32, bld_id: u32) {
+    b.ship_count += 1u32
+    let cid: u32 = uc_alloc_chunk(mut b, fx, 2.5f32, fz, 11.0f32, 4.2f32, 4.4f32,
+                                  680.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 22.0f32)
+    for ix in -10i32..11i32 {
+        let x: f32 = fx + ix.to_f32() * 1.08f32
+        let hw_z: i32 = if std.f32.abs(ix.to_f32()) > 7.5f32 { 2i32 } else { 4i32 }
+        for iy in 0i32..3i32 {
+            let y: f32 = -0.8f32 + iy.to_f32() * 1.18f32
+            for iz in -hw_z..(hw_z + 1i32) {
+                let on_e: bool = (iz == -hw_z) || (iz == hw_z) || (ix == -10i32) || (ix == 10i32) || (iy == 2i32)
+                if !on_e { continue }
+                let col: u32 = if iy == 0i32 { COL_DARK_BLUE } else if iy == 1i32 { COL_AZURE } else { COL_WHITE }
+                uc_push_brick(mut b, x, y, fz + iz.to_f32() * 1.05f32, 0.54f32, 0.56f32, 0.52f32, SHAPE_BRICK_2X2, col, 0u32, cid, bld_id, 0.0f32)
+            }
+        }
+    }
+    // 2-Deck White Passenger Saloon with Panoramic Glowing Windows + Wheelhouse!
+    for dk in 0i32..2i32 {
+        let y_base: f32 = 2.8f32 + dk.to_f32() * 2.5f32
+        let span: i32 = if dk == 0i32 { 7i32 } else { 5i32 }
+        for ix in -span..(span + 1i32) {
+            for iz in -3i32..4i32 {
+                let on_e: bool = (ix == -span) || (ix == span) || (iz == -3i32) || (iz == 3i32)
+                if !on_e { continue }
+                uc_push_brick(mut b, fx + ix.to_f32() * 1.08f32, y_base, fz + iz.to_f32() * 1.05f32, 0.54f32, 0.54f32, 0.50f32, SHAPE_BRICK_1X2, COL_WHITE, 0u32, cid, bld_id, 0.0f32)
+                uc_push_brick(mut b, fx + ix.to_f32() * 1.08f32, y_base + 1.15f32, fz + iz.to_f32() * 1.05f32, 0.52f32, 0.54f32, 0.48f32, SHAPE_BRICK_1X2, UC_COL_OFFICE_WARM, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+            }
+        }
+    }
+    uc_push_brick(mut b, fx, 7.6f32, fz, 5.2f32, 0.34f32, 3.2f32, SHAPE_BRICK_2X4, COL_AZURE, 0u32, cid, bld_id, 0.0f32)
+}
+
+// =============================================================================
+// DETAILED MULTI-BRICK MOVABLE LEGO VEHICLES (24 Cohesive Rigid Chunks!)
+// kind: 0 = Taxi, 1 = Coupe, 2 = Delivery Truck, 3 = City Bus, 4 = Fire Engine, 5 = Police Cruiser
+// =============================================================================
+priv fn uc_build_vehicle(mut b: UcBuilder, vx: f32, vy: f32, vz: f32,
+                         facing_pos_x: bool, kind: u32, body_col: u32, accent_col: u32, bld_id: u32) {
+    b.vehicle_count += 1u32
+    let dir: f32 = if facing_pos_x { 1.0f32 } else { -1.0f32 }
+    let half_len: f32 = if kind == 3u32 { 4.8f32 } else if kind == 2u32 || kind == 4u32 { 3.8f32 } else { 2.6f32 }
+    let half_h: f32 = if kind == 2u32 || kind == 3u32 || kind == 4u32 { 1.75f32 } else { 1.25f32 }
+    let mass: f32 = if kind == 3u32 { 85.0f32 } else if kind == 2u32 || kind == 4u32 { 64.0f32 } else { 38.0f32 }
+    let clutch: f32 = if kind == 3u32 { 13.0f32 } else { 9.0f32 }
+
+    let cid: u32 = uc_alloc_chunk(mut b, vx, vy + half_h, vz, half_len, half_h, 1.45f32,
+                                  mass, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, clutch)
+    uc_add_bond(mut b, CID_STATIC_WORLD, cid, vx, vy, vz, 0.0f32, 1.0f32, 0.0f32, 4u32, clutch, UC_BOND_FOUNDATION)
+
+    let wheel_n: i32 = if kind == 2u32 || kind == 3u32 || kind == 4u32 { 3i32 } else { 2i32 }
+    for wi in 0i32..wheel_n {
+        let wx: f32 = if wheel_n == 2i32 {
+            vx + (if wi == 0i32 { -1.65f32 } else { 1.65f32 })
+        } else {
+            vx + (if wi == 0i32 { -half_len + 1.2f32 } else if wi == 1i32 { half_len - 1.2f32 } else { -half_len + 2.6f32 })
+        }
+        uc_push_brick(mut b, wx, vy + 0.56f32, vz - 1.28f32, 0.56f32, 0.56f32, 0.28f32, SHAPE_CYLINDER, COL_BLACK, 0u32, cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, wx, vy + 0.56f32, vz + 1.28f32, 0.56f32, 0.56f32, 0.28f32, SHAPE_CYLINDER, COL_BLACK, 0u32, cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, wx, vy + 0.56f32, vz - 1.46f32, 0.28f32, 0.28f32, 0.14f32, SHAPE_STUD_1X1, UC_COL_PEARL_SILVER, 0u32, cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, wx, vy + 0.56f32, vz + 1.46f32, 0.28f32, 0.28f32, 0.14f32, SHAPE_STUD_1X1, UC_COL_PEARL_SILVER, 0u32, cid, bld_id, 0.0f32)
+    }
+
+    let segs: i32 = (half_len * 2.0f32 / 1.10f32).to_i32()
+    for si in 0i32..segs {
+        let x: f32 = vx - half_len + (si.to_f32() + 0.5f32) * (half_len * 2.0f32 / segs.to_f32())
+        uc_push_brick(mut b, x, vy + 0.72f32, vz, 0.56f32, 0.26f32, 1.18f32, SHAPE_BRICK_2X2, COL_DBG, 0u32, cid, bld_id, 0.0f32)
+    }
+    let front_x: f32 = vx + dir * (half_len + 0.08f32)
+    let rear_x: f32 = vx - dir * (half_len + 0.08f32)
+    uc_push_brick(mut b, front_x, vy + 0.75f32, vz, 0.22f32, 0.28f32, 1.24f32, SHAPE_FOAM_PLATE, UC_COL_PEARL_SILVER, 0u32, cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, rear_x, vy + 0.75f32, vz, 0.22f32, 0.28f32, 1.24f32, SHAPE_FOAM_PLATE, UC_COL_PEARL_SILVER, 0u32, cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, front_x, vy + 1.22f32, vz - 0.85f32, 0.22f32, 0.26f32, 0.28f32, SHAPE_STUD_1X1, UC_COL_LAMP_YELLOW, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, front_x, vy + 1.22f32, vz + 0.85f32, 0.22f32, 0.26f32, 0.28f32, SHAPE_STUD_1X1, UC_COL_LAMP_YELLOW, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, rear_x, vy + 1.22f32, vz - 0.85f32, 0.22f32, 0.26f32, 0.28f32, SHAPE_STUD_1X1, UC_COL_TAIL_RED, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, rear_x, vy + 1.22f32, vz + 0.85f32, 0.22f32, 0.26f32, 0.28f32, SHAPE_STUD_1X1, UC_COL_TAIL_RED, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+
+    if kind <= 1u32 || kind == 5u32 {
+        for si in 0i32..5i32 {
+            let lx: f32 = -2.0f32 + si.to_f32() * 1.0f32
+            let stripe: u32 = if kind == 0u32 && ((si & 1i32) == 1i32) { COL_BLACK }
+                              else if kind == 5u32 && (si == 2i32) { COL_WHITE }
+                              else { body_col }
+            uc_push_brick(mut b, vx + lx, vy + 1.32f32, vz - 0.96f32, 0.50f32, 0.36f32, 0.28f32, SHAPE_BRICK_1X2, stripe, 0u32, cid, bld_id, 0.0f32)
+            uc_push_brick(mut b, vx + lx, vy + 1.32f32, vz + 0.96f32, 0.50f32, 0.36f32, 0.28f32, SHAPE_BRICK_1X2, stripe, 0u32, cid, bld_id, 0.0f32)
+        }
+        uc_push_brick(mut b, vx + dir * 1.75f32, vy + 1.38f32, vz, 0.78f32, 0.36f32, 1.12f32, SHAPE_SLOPE_33, body_col, 0u32, cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, vx - dir * 1.75f32, vy + 1.38f32, vz, 0.72f32, 0.36f32, 1.12f32, SHAPE_BRICK_2X2, body_col, 0u32, cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, vx + dir * 0.85f32, vy + 2.02f32, vz, 0.42f32, 0.46f32, 1.06f32, SHAPE_SLOPE_45, UC_COL_GLASS_CLEAR, UC_FLAG_TRANS, cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, vx - dir * 0.95f32, vy + 2.02f32, vz, 0.38f32, 0.46f32, 1.06f32, SHAPE_SLOPE_45, UC_COL_GLASS_CLEAR, UC_FLAG_TRANS, cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, vx, vy + 2.02f32, vz - 0.98f32, 0.78f32, 0.42f32, 0.20f32, SHAPE_BRICK_1X2, UC_COL_GLASS_CLEAR, UC_FLAG_TRANS, cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, vx, vy + 2.02f32, vz + 0.98f32, 0.78f32, 0.42f32, 0.20f32, SHAPE_BRICK_1X2, UC_COL_GLASS_CLEAR, UC_FLAG_TRANS, cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, vx - dir * 0.05f32, vy + 2.52f32, vz, 1.05f32, 0.22f32, 1.12f32, SHAPE_BRICK_2X2, if kind == 5u32 { COL_WHITE } else { body_col }, 0u32, cid, bld_id, 0.0f32)
+        if kind == 0u32 {
+            uc_push_brick(mut b, vx, vy + 2.86f32, vz, 0.30f32, 0.22f32, 0.56f32, SHAPE_BRICK_1X2, UC_COL_LAMP_YELLOW, UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+        } else if kind == 5u32 {
+            // Police cruiser red & blue glowing lightbar!
+            uc_push_brick(mut b, vx, vy + 2.86f32, vz - 0.45f32, 0.24f32, 0.22f32, 0.36f32, SHAPE_STUD_1X1, UC_COL_TAIL_RED, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+            uc_push_brick(mut b, vx, vy + 2.86f32, vz + 0.45f32, 0.24f32, 0.22f32, 0.36f32, SHAPE_STUD_1X1, UC_COL_GLASS_LIGHT_BLUE, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+        }
+    } else if kind == 3u32 {
+        for si in 0i32..8i32 {
+            let x: f32 = vx - 4.2f32 + si.to_f32() * 1.20f32
+            uc_push_brick(mut b, x, vy + 1.38f32, vz - 1.14f32, 0.58f32, 0.44f32, 0.22f32, SHAPE_BRICK_1X2, body_col, 0u32, cid, bld_id, 0.0f32)
+            uc_push_brick(mut b, x, vy + 1.38f32, vz + 1.14f32, 0.58f32, 0.44f32, 0.22f32, SHAPE_BRICK_1X2, body_col, 0u32, cid, bld_id, 0.0f32)
+            uc_push_brick(mut b, x, vy + 2.34f32, vz - 1.14f32, 0.54f32, 0.50f32, 0.20f32, SHAPE_BRICK_1X2, UC_COL_GLASS_CLEAR, UC_FLAG_TRANS, cid, bld_id, 0.0f32)
+            uc_push_brick(mut b, x, vy + 2.34f32, vz + 1.14f32, 0.54f32, 0.50f32, 0.20f32, SHAPE_BRICK_1X2, UC_COL_GLASS_CLEAR, UC_FLAG_TRANS, cid, bld_id, 0.0f32)
+            if (si & 1i32) == 0i32 {
+                uc_push_brick(mut b, x, vy + 2.75f32, vz, 0.52f32, 0.18f32, 0.72f32, SHAPE_BRICK_2X2, UC_COL_OFFICE_WARM, UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+            }
+            uc_push_brick(mut b, x, vy + 3.12f32, vz, 0.58f32, 0.26f32, 1.24f32, SHAPE_BRICK_2X4, accent_col, 0u32, cid, bld_id, 0.0f32)
+        }
+        uc_push_brick(mut b, vx + dir * 4.65f32, vy + 2.30f32, vz, 0.22f32, 0.56f32, 1.14f32, SHAPE_BRICK_1X2, UC_COL_GLASS_CLEAR, UC_FLAG_TRANS, cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, vx + dir * 4.68f32, vy + 2.98f32, vz, 0.18f32, 0.22f32, 0.90f32, SHAPE_BRICK_1X2, UC_COL_LAMP_YELLOW, UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, vx, vy + 3.54f32, vz, 1.45f32, 0.28f32, 0.85f32, SHAPE_BRICK_2X2, COL_LBG, 0u32, cid, bld_id, 0.0f32)
+    } else {
+        let cab_x: f32 = vx + dir * 2.55f32
+        uc_push_brick(mut b, cab_x, vy + 1.42f32, vz, 1.10f32, 0.48f32, 1.20f32, SHAPE_BRICK_2X2, body_col, 0u32, cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, cab_x + dir * 0.65f32, vy + 2.28f32, vz, 0.42f32, 0.46f32, 1.12f32, SHAPE_SLOPE_45, UC_COL_GLASS_CLEAR, UC_FLAG_TRANS, cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, cab_x - dir * 0.22f32, vy + 2.28f32, vz, 0.62f32, 0.46f32, 1.16f32, SHAPE_BRICK_1X2, body_col, 0u32, cid, bld_id, 0.0f32)
+        uc_push_brick(mut b, cab_x, vy + 2.86f32, vz, 0.96f32, 0.24f32, 1.18f32, SHAPE_BRICK_2X2, body_col, 0u32, cid, bld_id, 0.0f32)
+        for bi in 0i32..4i32 {
+            let bx: f32 = vx - dir * (0.25f32 + bi.to_f32() * 1.12f32)
+            for by in 0i32..2i32 {
+                let bcol: u32 = if kind == 4u32 && by == 0i32 { COL_RED } else if by == 0i32 { accent_col } else { COL_WHITE }
+                uc_push_brick(mut b, bx, vy + 1.56f32 + by.to_f32() * 1.12f32, vz, 0.56f32, 0.56f32, 1.24f32,
+                              SHAPE_BRICK_2X2, bcol, 0u32, cid, bld_id, 0.0f32)
+            }
+            uc_push_brick(mut b, bx, vy + 3.24f32, vz, 0.56f32, 0.22f32, 1.24f32, SHAPE_BRICK_2X4, accent_col, 0u32, cid, bld_id, 0.0f32)
+        }
+        if kind == 4u32 {
+            uc_push_brick(mut b, cab_x, vy + 3.22f32, vz - 0.55f32, 0.26f32, 0.24f32, 0.34f32, SHAPE_STUD_1X1, UC_COL_TAIL_RED, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+            uc_push_brick(mut b, cab_x, vy + 3.22f32, vz + 0.55f32, 0.26f32, 0.24f32, 0.34f32, SHAPE_STUD_1X1, UC_COL_GLASS_LIGHT_BLUE, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+            for li in 0i32..5i32 {
+                uc_push_brick(mut b, vx - dir * (li.to_f32() * 0.85f32), vy + 3.68f32, vz, 0.42f32, 0.22f32, 0.58f32, SHAPE_BRICK_1X2, COL_WHITE, 0u32, cid, bld_id, 0.0f32)
+            }
+        }
+    }
+}
+
+// =============================================================================
+// STREET LIFE PROPS: BREAKABLE STREETLAMPS, TRAFFIC LIGHTS, KIOSKS, TREES, MINIFIGS
+// =============================================================================
+priv fn uc_build_streetlamp_dyn(mut b: UcBuilder, lx: f32, ly: f32, lz: f32, arm_z: f32, bld_id: u32) {
+    b.lamp_count += 1u32
+    let cid: u32 = uc_alloc_chunk(mut b, lx, ly + 4.2f32, lz, 0.8f32, 4.2f32, 1.2f32,
+                                  18.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 11.0f32)
+    uc_add_bond(mut b, CID_STATIC_WORLD, cid, lx, ly, lz, 0.0f32, 1.0f32, 0.0f32, 2u32, 11.0f32, UC_BOND_FOUNDATION)
+    uc_push_brick(mut b, lx, ly + 0.48f32, lz, 0.44f32, 0.48f32, 0.44f32, SHAPE_BRICK_2X2, COL_BLACK, 0u32, cid, bld_id, 0.0f32)
+    for k in 0i32..5i32 {
+        uc_push_brick(mut b, lx, ly + 1.56f32 + k.to_f32() * 1.20f32, lz, 0.22f32, 0.58f32, 0.22f32,
+                      SHAPE_BRICK_1X2, COL_GUNMETAL, 0u32, cid, bld_id, 0.0f32)
+    }
+    uc_push_brick(mut b, lx, ly + 7.65f32, lz + arm_z * 0.55f32, 0.24f32, 0.34f32, 0.68f32,
+                  SHAPE_CURVED_WEDGE, COL_GUNMETAL, 0u32, cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, lx, ly + 7.82f32, lz + arm_z * 1.35f32, 0.36f32, 0.20f32, 0.40f32,
+                  SHAPE_FOAM_PLATE, COL_BLACK, 0u32, cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, lx, ly + 7.22f32, lz + arm_z * 1.35f32, 0.38f32, 0.42f32, 0.38f32,
+                  SHAPE_STUD_1X1, UC_COL_LAMP_YELLOW, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+}
+
+priv fn uc_build_avenue_lamp(mut b: UcBuilder, lx: f32, ly: f32, lz: f32) {
+    uc_build_streetlamp_dyn(mut b, lx, ly, lz, 1.0f32, 90u32)
+}
+
+priv fn uc_build_traffic_light(mut b: UcBuilder, tx: f32, ty: f32, tz: f32, arm_dir_z: f32, bld_id: u32) {
+    let cid: u32 = uc_alloc_chunk(mut b, tx, ty + 4.0f32, tz, 0.8f32, 4.0f32, 1.6f32,
+                                  24.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 13.0f32)
+    uc_add_bond(mut b, CID_STATIC_WORLD, cid, tx, ty, tz, 0.0f32, 1.0f32, 0.0f32, 2u32, 13.0f32, UC_BOND_FOUNDATION)
+    uc_push_brick(mut b, tx, ty + 0.50f32, tz, 0.46f32, 0.50f32, 0.46f32, SHAPE_BRICK_2X2, COL_BLACK, 0u32, cid, bld_id, 0.0f32)
+    for k in 0i32..5i32 {
+        uc_push_brick(mut b, tx, ty + 1.60f32 + k.to_f32() * 1.20f32, tz, 0.24f32, 0.58f32, 0.24f32, SHAPE_BRICK_1X2, COL_GUNMETAL, 0u32, cid, bld_id, 0.0f32)
+    }
+    uc_push_brick(mut b, tx, ty + 7.40f32, tz + arm_dir_z * 1.4f32, 0.22f32, 0.22f32, 1.55f32, SHAPE_BRICK_1X2, COL_GUNMETAL, 0u32, cid, bld_id, 0.0f32)
+    let hz: f32 = tz + arm_dir_z * 2.4f32
+    uc_push_brick(mut b, tx, ty + 6.85f32, hz, 0.38f32, 0.92f32, 0.36f32, SHAPE_BRICK_1X2, COL_BLACK, 0u32, cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, tx - 0.36f32, ty + 7.40f32, hz, 0.14f32, 0.20f32, 0.20f32, SHAPE_STUD_1X1, UC_COL_TAIL_RED, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, tx - 0.36f32, ty + 6.85f32, hz, 0.14f32, 0.20f32, 0.20f32, SHAPE_STUD_1X1, UC_COL_LAMP_YELLOW, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+    uc_push_brick(mut b, tx - 0.36f32, ty + 6.30f32, hz, 0.14f32, 0.20f32, 0.20f32, SHAPE_STUD_1X1, UC_COL_TRAFFIC_GREEN, UC_FLAG_TRANS | UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+}
+
+priv fn uc_build_promenade_kiosk(mut b: UcBuilder, kx: f32, ky: f32, kz: f32, roof_col: u32, bld_id: u32) {
+    let cid: u32 = uc_alloc_chunk(mut b, kx, ky + 2.2f32, kz, 2.2f32, 2.2f32, 1.8f32,
+                                  58.0f32, CHUNK_STATIC, CID_STATIC_WORLD, bld_id, 15.0f32)
+    uc_add_bond(mut b, CID_STATIC_WORLD, cid, kx, ky, kz, 0.0f32, 1.0f32, 0.0f32, 6u32, 15.0f32, UC_BOND_FOUNDATION)
+    for ix in -1i32..2i32 {
+        for iz in -1i32..2i32 {
+            let x: f32 = kx + ix.to_f32() * 1.25f32
+            let z: f32 = kz + iz.to_f32() * 1.10f32
+            uc_push_brick(mut b, x, ky + 0.65f32, z, 0.60f32, 0.64f32, 0.54f32, SHAPE_BRICK_2X2, UC_COL_REDDISH_BROWN, 0u32, cid, bld_id, 0.0f32)
+            if ix == -1i32 || ix == 1i32 {
+                uc_push_brick(mut b, x, ky + 2.0f32, z, 0.26f32, 0.72f32, 0.26f32, SHAPE_BRICK_1X2, COL_WHITE, 0u32, cid, bld_id, 0.0f32)
+            }
+            let rcol: u32 = if ((ix + 2i32) & 1i32) == 0i32 { roof_col } else { COL_WHITE }
+            uc_push_brick(mut b, x, ky + 3.15f32, z, 0.68f32, 0.48f32, 0.65f32, SHAPE_SLOPE_45, rcol, 0u32, cid, bld_id, 0.0f32)
+        }
+    }
+    uc_push_brick(mut b, kx, ky + 2.35f32, kz, 0.85f32, 0.28f32, 0.55f32, SHAPE_BRICK_1X2, UC_COL_OFFICE_AMBER, UC_FLAG_EMISSIVE, cid, bld_id, 0.0f32)
+}
+
+priv fn uc_add_bench(mut b: UcBuilder, bx: f32, by: f32, bz: f32) {
+    uc_push_static_box(mut b, bx - 1.15f32, by + 0.42f32, bz, 0.18f32, 0.42f32, 0.62f32, SHAPE_BRICK_1X2, COL_BLACK)
+    uc_push_static_box(mut b, bx + 1.15f32, by + 0.42f32, bz, 0.18f32, 0.42f32, 0.62f32, SHAPE_BRICK_1X2, COL_BLACK)
+    uc_push_static_box(mut b, bx, by + 0.90f32, bz, 1.45f32, 0.18f32, 0.65f32, SHAPE_FOAM_PLATE, UC_COL_REDDISH_BROWN)
+    uc_push_static_box(mut b, bx, by + 1.56f32, bz + 0.56f32, 1.45f32, 0.48f32, 0.18f32, SHAPE_FOAM_PLATE, UC_COL_REDDISH_BROWN)
+}
+
+priv fn uc_add_hydrant(mut b: UcBuilder, hx: f32, hy: f32, hz: f32) {
+    uc_push_static_box(mut b, hx, hy + 0.20f32, hz, 0.36f32, 0.20f32, 0.36f32, SHAPE_CYLINDER, COL_RED)
+    uc_push_static_box(mut b, hx, hy + 0.80f32, hz, 0.28f32, 0.46f32, 0.28f32, SHAPE_CYLINDER, COL_RED)
+    uc_push_static_box(mut b, hx, hy + 0.92f32, hz, 0.46f32, 0.16f32, 0.16f32, SHAPE_BRICK_1X2, COL_RED)
+    uc_push_static_box(mut b, hx, hy + 1.36f32, hz, 0.32f32, 0.18f32, 0.32f32, SHAPE_STUD_1X1, UC_COL_PEARL_SILVER)
+}
+
+priv fn uc_add_flowerbed(mut b: UcBuilder, fx: f32, fy: f32, fz: f32) {
+    uc_push_static_box(mut b, fx, fy + 0.28f32, fz, 2.2f32, 0.28f32, 1.15f32, SHAPE_BRICK_2X4, COL_LBG)
+    uc_push_static_box(mut b, fx, fy + 0.54f32, fz, 1.9f32, 0.18f32, 0.88f32, SHAPE_BRICK_2X4, COL_GREEN)
+    for fi in -2i32..3i32 {
+        let col: u32 = if (fi % 3i32) == 0i32 { COL_RED } else if (fi % 3i32) == 1i32 { UC_COL_TAXI_YELLOW } else { UC_COL_FLOWER_PINK }
+        uc_push_static_box(mut b, fx + fi.to_f32() * 0.72f32, fy + 0.86f32, fz - 0.25f32, 0.24f32, 0.22f32, 0.24f32, SHAPE_STUD_1X1, col)
+        uc_push_static_box(mut b, fx + fi.to_f32() * 0.72f32, fy + 0.86f32, fz + 0.28f32, 0.24f32, 0.22f32, 0.24f32, SHAPE_STUD_1X1, UC_COL_BRIGHT_GREEN)
+    }
+}
+
+priv fn uc_add_lego_tree(mut b: UcBuilder, tx: f32, ty: f32, tz: f32, scale: f32, is_pine: bool) {
+    b.tree_count += 1u32
+    let s: f32 = scale
+    let h: f32 = if is_pine { 10.12f32 * s } else { 7.72f32 * s }
+    let cid: u32 = uc_alloc_chunk(mut b, tx, ty + h * 0.5f32, tz,
+                                  2.65f32 * s, h * 0.5f32, 2.45f32 * s,
+                                  17.0f32, CHUNK_STATIC, CID_STATIC_WORLD, 817u32, 8.5f32)
+    uc_add_bond(mut b, CID_STATIC_WORLD, cid, tx, ty, tz, 0.0f32, 1.0f32, 0.0f32,
+                4u32, 8.5f32, UC_BOND_FOUNDATION)
+    uc_push_brick(mut b, tx, ty + 0.30f32, tz, 1.45f32, 0.30f32, 1.45f32, SHAPE_BRICK_2X2, COL_LBG, 0u32, cid, 817u32, 0.0f32)
+    uc_push_brick(mut b, tx, ty + 0.56f32, tz, 1.18f32, 0.18f32, 1.18f32, SHAPE_FOAM_PLATE, COL_BROWN, 0u32, cid, 817u32, 0.0f32)
+    uc_push_brick(mut b, tx, ty + 2.0f32 * s, tz, 0.48f32 * s, 1.65f32 * s, 0.48f32 * s, SHAPE_CYLINDER, COL_BROWN, 0u32, cid, 817u32, 0.0f32)
+    if is_pine {
+        for ti in 0i32..6i32 {
+            let r: f32 = (2.45f32 - ti.to_f32() * 0.36f32) * s
+            let col: u32 = if (ti & 1i32) == 0i32 { UC_COL_DARK_GREEN } else { COL_GREEN }
+            uc_push_brick(mut b, tx, ty + (3.1f32 + ti.to_f32() * 1.05f32) * s, tz, r, 0.48f32 * s, r, SHAPE_BRICK_2X2, col, 0u32, cid, 817u32, 0.0f32)
+        }
+        uc_push_brick(mut b, tx, ty + 9.4f32 * s, tz, 0.55f32 * s, 0.72f32 * s, 0.55f32 * s, SHAPE_CONE_1X1, UC_COL_BRIGHT_GREEN, 0u32, cid, 817u32, 0.0f32)
+    } else {
+        uc_push_brick(mut b, tx, ty + 3.6f32 * s, tz, 2.40f32 * s, 0.58f32 * s, 2.40f32 * s, SHAPE_BRICK_2X2, COL_GREEN, 0u32, cid, 817u32, 0.0f32)
+        uc_push_brick(mut b, tx - 1.0f32 * s, ty + 4.6f32 * s, tz + 0.8f32 * s, 1.60f32 * s, 0.58f32 * s, 1.60f32 * s, SHAPE_BRICK_2X2, UC_COL_BRIGHT_GREEN, 0u32, cid, 817u32, 0.0f32)
+        uc_push_brick(mut b, tx + 1.0f32 * s, ty + 4.8f32 * s, tz - 0.7f32 * s, 1.65f32 * s, 0.58f32 * s, 1.65f32 * s, SHAPE_BRICK_2X2, COL_LIME_DARK, 0u32, cid, 817u32, 0.0f32)
+        uc_push_brick(mut b, tx + 0.3f32 * s, ty + 5.7f32 * s, tz + 0.5f32 * s, 1.55f32 * s, 0.56f32 * s, 1.55f32 * s, SHAPE_BRICK_2X2, COL_GREEN, 0u32, cid, 817u32, 0.0f32)
+        uc_push_brick(mut b, tx - 0.4f32 * s, ty + 6.6f32 * s, tz - 0.3f32 * s, 1.25f32 * s, 0.52f32 * s, 1.25f32 * s, SHAPE_BRICK_2X2, UC_COL_BRIGHT_GREEN, 0u32, cid, 817u32, 0.0f32)
+        uc_push_brick(mut b, tx, ty + 7.4f32 * s, tz, 0.80f32 * s, 0.42f32 * s, 0.80f32 * s, SHAPE_BRICK_1X2, COL_LIME_DARK, 0u32, cid, 817u32, 0.0f32)
+    }
+}
+
+// Keep each component in the coordinate system of its physical chunk.
+// The shader and the CPU use the same local transform even for welded hats.
+priv fn uc_exhibit_part(mut b: UcBuilder, cid: u32, dx: f32, dy: f32, dz: f32,
+                        hx: f32, hy: f32, hz: f32, shape: u32, col: u32) {
+    let ci: u64 = cid.to_u64()
+    let x: f32 = b.chunk_px[ci] + dx
+    let y: f32 = b.chunk_py[ci] + dy
+    let z: f32 = b.chunk_pz[ci] + dz
+    let bld: u32 = b.cbuf[ci * 32u64 + 31u64].to_bits() & 65535u32
+    uc_push_brick(mut b, x, y, z, hx, hy, hz, shape, col, 0u32, cid, bld, 0.0f32)
+}
+
+// LDraw dimensions in units of 1/20 stud. The hips/legs occupy 40 LDU,
+// the 973 torso 32 LDU and the 3626c head including its top stud 28 LDU.
+// The camera looks along +Z. The opaque shader applies ink to parts 12 and 13.
+priv fn uc_add_minifig(mut b: UcBuilder, mx: f32, my: f32, mz: f32,
+                       jacket_col: u32, pants_col: u32, hat_col: u32, has_backpack: bool) {
+    b.minifig_count += 1u32
+    let cid: u32 = uc_alloc_chunk(mut b, mx, my + 2.5f32, mz, 1.48f32, 2.5f32, 0.92f32,
+                                  7.8f32, CHUNK_STATIC, CID_STATIC_WORLD, 800u32, 4.2f32)
+    uc_add_bond(mut b, CID_STATIC_WORLD, cid, mx, my, mz, 0.0f32, 1.0f32, 0.0f32, 2u32, 4.2f32, UC_BOND_FOUNDATION)
+    for side in 0i32..2i32 {
+        let s: f32 = if side == 0i32 { -1.0f32 } else { 1.0f32 }
+        // Separate hip pivots allow the legs to counter-swing during a tumble.
+        uc_exhibit_part(mut b, cid, s * 0.525f32, -1.575f32, 0.0f32,
+                        0.45f32, 0.925f32, 0.55f32, SHAPE_FIG_LEG, pants_col)
+        uc_exhibit_part(mut b, cid, s * 1.16f32, 0.425f32, -0.07f32,
+                        0.30f32, 0.65f32, 0.44f32, SHAPE_FIG_ARM, jacket_col)
+        uc_exhibit_part(mut b, cid, s * 1.16f32, -0.53f32, -0.47f32,
+                        0.30f32, 0.30f32, 0.18f32, SHAPE_FIG_HAND, COL_YELLOW)
+    }
+    uc_exhibit_part(mut b, cid, 0.0f32, -0.65f32, 0.0f32,
+                    0.95f32, 0.15f32, 0.50f32, SHAPE_TILE_2X4, pants_col)
+    uc_exhibit_part(mut b, cid, 0.0f32, -0.85f32, 0.0f32,
+                    0.075f32, 0.12f32, 0.38f32, SHAPE_TILE_2X4, pants_col)
+    uc_exhibit_part(mut b, cid, 0.0f32, 0.30f32, 0.0f32,
+                    0.95f32, 0.80f32, 0.50f32, SHAPE_FIG_TORSO, jacket_col)
+    uc_exhibit_part(mut b, cid, 0.0f32, 1.80f32, 0.0f32,
+                    0.65f32, 0.70f32, 0.65f32, SHAPE_FIG_HEAD, COL_YELLOW)
+    if has_backpack {
+        uc_exhibit_part(mut b, cid, 0.0f32, 0.28f32, 0.71f32,
+                        0.65f32, 0.65f32, 0.21f32, SHAPE_TILE_2X4, COL_DARK_TAN)
+    }
+    if hat_col != 0u32 {
+        // Keep the cap in its own welded child. The visor leaves the face clear.
+        let hat: u32 = uc_alloc_chunk(mut b, mx, my + 5.08f32, mz - 0.15f32,
+                                      0.73f32, 0.28f32, 0.92f32,
+                                      0.8f32, CHUNK_WELDED, cid, 801u32, 1.8f32)
+        uc_add_bond(mut b, cid, hat, mx, my + 4.8f32, mz, 0.0f32, 1.0f32, 0.0f32, 1u32, 1.8f32, UC_BOND_VERTICAL)
+        uc_exhibit_part(mut b, hat, 0.0f32, -0.05f32, 0.15f32,
+                        0.72f32, 0.23f32, 0.72f32, SHAPE_CYLINDER, hat_col)
+        uc_exhibit_part(mut b, hat, 0.0f32, 0.224f32, 0.15f32,
+                        0.54f32, 0.044f32, 0.54f32, SHAPE_CYLINDER, hat_col)
+        uc_exhibit_part(mut b, hat, 0.0f32, -0.217f32, -0.63f32,
+                        0.60f32, 0.063f32, 0.29f32, SHAPE_TILE_2X4, hat_col)
+    }
+}
+
+// The three gears share a module of 0.125 stud. Their pitch radii are
+// 0.5, 1.5 and 2.5. The motion solver uses 810..815 as the drive IDs.
+priv fn uc_clocktower(mut b: UcBuilder) {
+    let xs: Vec<f32> = [8.0f32, 10.0f32, 14.0f32]
+    let radii: Vec<f32> = [0.625f32, 1.625f32, 2.625f32]
+    let colors: Vec<u32> = [COL_RED, UC_COL_PEARL_SILVER, COL_GOLD]
+    let shapes: Vec<u32> = [SHAPE_GEAR_8, SHAPE_GEAR_24, SHAPE_GEAR_40]
+    for k in 0u64..3u64 {
+        let r: f32 = radii[k]
+        let gear: u32 = uc_alloc_chunk(mut b, xs[k], 13.0f32, 27.0f32, r, r, 0.36f32,
+                                       r * r * 2.2f32, CHUNK_STATIC, CID_STATIC_WORLD, 810u32 + k.to_u32(), 9.0f32)
+        uc_exhibit_part(mut b, gear, 0.0f32, 0.0f32, 0.0f32, r, r, 0.36f32, shapes[k], colors[k])
+        // Cross-section axles. The output extends through to the bascule pivot.
+        let z0: f32 = if k == 0u64 { -1.20f32 } else { -0.56f32 }
+        let z1: f32 = if k == 2u64 { 4.0f32 } else { 0.92f32 }
+        let dz: f32 = 0.5f32 * (z0 + z1)
+        let hz: f32 = 0.5f32 * (z1 - z0)
+        uc_exhibit_part(mut b, gear, 0.0f32, 0.0f32, dz,
+                        0.165f32, 0.075f32, hz, SHAPE_TILE_2X4, COL_GUNMETAL)
+        uc_exhibit_part(mut b, gear, 0.0f32, 0.0f32, dz,
+                        0.075f32, 0.165f32, hz, SHAPE_TILE_2X4, COL_GUNMETAL)
+        if k == 2u64 {
+            // The minute pointer is keyed directly to the 40 tooth wheel.
+            uc_exhibit_part(mut b, gear, 0.0f32, 0.89f32, -0.47f32,
+                            0.095f32, 1.34f32, 0.064f32, SHAPE_TILE_2X4, COL_RED)
+            uc_exhibit_part(mut b, gear, 0.0f32, 2.23f32, -0.47f32,
+                            0.145f32, 0.14f32, 0.064f32, SHAPE_TILE_2X4, COL_WHITE)
+        }
+    }
+
+    // Four staggered paddle blades, leaving the pinion visible between them.
+    let rotor: u32 = uc_alloc_chunk(mut b, 8.0f32, 13.0f32, 25.8f32, 1.04f32, 1.04f32, 0.22f32,
+                                    1.2f32, CHUNK_STATIC, CID_STATIC_WORLD, 813u32, 7.5f32)
+    uc_exhibit_part(mut b, rotor, 0.0f32, 0.0f32, 0.0f32,
+                    0.18f32, 0.18f32, 0.22f32, SHAPE_TILE_2X4, COL_GOLD)
+    for i in 0i32..2i32 {
+        let s: f32 = if i == 0i32 { -1.0f32 } else { 1.0f32 }
+        uc_exhibit_part(mut b, rotor, s * 0.565f32, s * 0.115f32, 0.0f32,
+                        0.42f32, 0.145f32, 0.165f32, SHAPE_TILE_2X4, COL_AZURE)
+        uc_exhibit_part(mut b, rotor, s * 0.815f32, s * 0.115f32, -0.18f32,
+                        0.08f32, 0.145f32, 0.035f32, SHAPE_TILE_2X4, COL_WHITE)
+        uc_exhibit_part(mut b, rotor, -s * 0.115f32, s * 0.565f32, 0.0f32,
+                        0.145f32, 0.42f32, 0.165f32, SHAPE_TILE_2X4, COL_AZURE)
+        uc_exhibit_part(mut b, rotor, -s * 0.115f32, s * 0.815f32, -0.18f32,
+                        0.145f32, 0.08f32, 0.035f32, SHAPE_TILE_2X4, COL_WHITE)
+    }
+
+    // The bridge centre is five studs out from the hinge. Keep the deck
+    // on the back side of the wheel housing throughout its lifting arc.
+    let leaf: u32 = uc_alloc_chunk(mut b, 19.0f32, 13.0f32, 31.0f32, 5.0f32, 1.31f32, 1.11f32,
+                                   26.0f32, CHUNK_STATIC, CID_STATIC_WORLD, 814u32, 16.0f32)
+    for i in 0i32..10i32 {
+        let dx: f32 = i.to_f32() - 4.5f32
+        uc_exhibit_part(mut b, leaf, dx, 0.0f32, 0.0f32,
+                        0.49f32, 0.24f32, 1.10f32, SHAPE_BRICK_1X2, UC_COL_SIDEWALK)
+        if i % 2i32 == 1i32 {
+            for side in 0i32..2i32 {
+                let z: f32 = if side == 0i32 { -0.93f32 } else { 0.93f32 }
+                uc_exhibit_part(mut b, leaf, dx, 0.72f32, z,
+                                0.115f32, 0.48f32, 0.115f32, SHAPE_CYLINDER, COL_RED)
+            }
+        }
+    }
+    for side in 0i32..2i32 {
+        let dz: f32 = if side == 0i32 { -0.93f32 } else { 0.93f32 }
+        uc_exhibit_part(mut b, leaf, 0.0f32, 1.20f32, dz,
+                        4.95f32, 0.11f32, 0.11f32, SHAPE_TILE_2X4, COL_RED)
+        uc_exhibit_part(mut b, leaf, 0.0f32, -0.43f32, dz,
+                        4.95f32, 0.19f32, 0.16f32, SHAPE_TILE_2X4, COL_RED)
+    }
+
+    // Cantilever crane. The hanging hook stays outside the leaf's arc.
+    let boom: u32 = uc_alloc_chunk(mut b, 14.0f32, 22.0f32, 29.0f32, 10.8f32, 2.6f32, 0.80f32,
+                                   35.0f32, CHUNK_STATIC, CID_STATIC_WORLD, 815u32, 21.0f32)
+    uc_exhibit_part(mut b, boom, 0.0f32, -0.30f32, 0.0f32,
+                    0.76f32, 0.40f32, 0.76f32, SHAPE_CYLINDER, COL_GUNMETAL)
+    for i in -3i32..11i32 {
+        let dx: f32 = i.to_f32()
+        uc_exhibit_part(mut b, boom, dx, 0.26f32, 0.0f32,
+                        0.49f32, 0.20f32, 0.46f32, SHAPE_BRICK_2X2, UC_COL_BRIGHT_ORANGE)
+        uc_exhibit_part(mut b, boom, dx, 0.89f32, 0.0f32,
+                        0.12f32, 0.43f32, 0.14f32, SHAPE_TILE_2X4, COL_YELLOW)
+    }
+    uc_exhibit_part(mut b, boom, 3.5f32, 1.42f32, 0.0f32,
+                    6.95f32, 0.10f32, 0.18f32, SHAPE_TILE_2X4, COL_YELLOW)
+    uc_exhibit_part(mut b, boom, -2.72f32, -0.52f32, 0.0f32,
+                    0.74f32, 0.58f32, 0.62f32, SHAPE_BRICK_2X2, COL_DBG)
+    uc_exhibit_part(mut b, boom, 10.0f32, -0.82f32, 0.0f32,
+                    0.064f32, 0.88f32, 0.064f32, SHAPE_CYLINDER, COL_GUNMETAL)
+    uc_exhibit_part(mut b, boom, 10.0f32, -2.11f32, 0.0f32,
+                    0.405f32, 0.405f32, 0.25f32, SHAPE_FIG_HAND, COL_RED)
+
+    let tower: u32 = uc_alloc_chunk(mut b, 12.0f32, 13.65f32, 28.69f32, 5.0f32, 7.65f32, 1.05f32,
+                                   210.0f32, CHUNK_STATIC, CID_STATIC_WORLD, 816u32, 38.0f32)
+    uc_add_bond(mut b, CID_STATIC_WORLD, tower, 12.0f32, 6.0f32, 28.69f32,
+                0.0f32, 1.0f32, 0.0f32, 16u32, 38.0f32, UC_BOND_FOUNDATION)
+    for row in 0i32..12i32 {
+        let y: f32 = row.to_f32() * 1.20f32 - 7.05f32
+        let band: bool = row == 0i32 || row == 2i32 || row == 9i32 || row == 11i32
+        for i in 0i32..5i32 {
+            let dx: f32 = i.to_f32() * 2.0f32 - 4.0f32
+            let col: u32 = if band { UC_COL_WARM_CREAM } else if i == 0i32 || i == 4i32 {
+                UC_COL_DARK_RED
+            } else { COL_DARK_BLUE }
+            uc_exhibit_part(mut b, tower, dx, y, 0.0f32, 0.99f32, 0.59f32, 0.95f32, SHAPE_BRICK_2X2, col)
+        }
+    }
+    uc_exhibit_part(mut b, tower, 2.0f32, 7.20f32, 0.0f32,
+                    1.8f32, 0.45f32, 0.99f32, SHAPE_BRICK_2X4, UC_COL_DARK_RED)
+    for i in 0i32..12i32 {
+        let a: f32 = i.to_f32() * std.f32.TAU / 12.0f32
+        let size: f32 = if i % 3i32 == 0i32 { 0.19f32 } else { 0.11f32 }
+        uc_exhibit_part(mut b, tower, 2.0f32 + 2.75f32 * std.f32.cos(a), -0.65f32 + 2.75f32 * std.f32.sin(a),
+                        -1.06f32, size, size, 0.11f32, SHAPE_TILE_2X4, UC_COL_WARM_CREAM)
+    }
+    b.building_count += 1u32
+}
+
+// =============================================================================
+// ULTRA-DETAILED BOULEVARD, SIDEWALK PAVERS, SEAWALL, PIERS, HEADLAND & LIGHTHOUSE
+// =============================================================================
+priv fn uc_build_boulevard_and_terrain(mut b: UcBuilder) {
+    // 1. Ocean Seabed Plates covering x in [-180, +180], z in [-192, +16]
+    for ix in -15i32..16i32 {
+        for iz in -16i32..2i32 {
+            let x: f32 = ix.to_f32() * 12.0f32
+            let z: f32 = iz.to_f32() * 12.0f32
+            let sy: f32 = if z > 4.0f32 { -4.2f32 } else { -10.5f32 }
+            let col: u32 = if z > 4.0f32 { COL_SAND_WET } else { COL_SEABED }
+            uc_push_static_box(mut b, x, sy, z, 5.95f32, 0.90f32, 5.95f32, SHAPE_BRICK_2X4, col)
+        }
+    }
+
+    // 2. Stepped Multi-Course Stone Waterfront Seawall (1.0-stud masonry courses along x in [-168, +168], z = 18..24!)
+    for ix in -168i32..169i32 {
+        let x: f32 = ix.to_f32()
+        for ky in 0i32..3i32 {
+            uc_push_static_box(mut b, x, -0.4f32 + ky.to_f32() * 1.18f32, 19.5f32, 0.49f32, 0.58f32, 1.48f32, SHAPE_BRICK_2X4, if ky == 2i32 { COL_LBG } else { COL_DBG })
+        }
+        for ky in 0i32..3i32 {
+            uc_push_static_box(mut b, x, 1.5f32 + ky.to_f32() * 1.18f32, 22.5f32, 0.49f32, 0.58f32, 1.48f32, SHAPE_BRICK_2X4, if ky == 2i32 { UC_COL_SIDEWALK } else { COL_LBG })
+        }
+        if (ix % 6i32) == 0i32 {
+            uc_push_static_box(mut b, x, 6.72f32, 24.6f32, 0.40f32, 0.72f32, 0.40f32, SHAPE_CYLINDER, COL_WHITE)
+            uc_push_static_box(mut b, x, 7.55f32, 24.6f32, 0.28f32, 0.22f32, 0.28f32, SHAPE_STUD_1X1, COL_GOLD)
+        }
+    }
+
+    // 3. GRAND HARBOR BOULEVARD (z = 34..46) & WATERFRONT PROMENADE (z = 24..34)
+    // Ultra-crisp 1.0-stud LEGO tile pavers, studded sidewalks, asphalt road plates, crosswalks & lane dashes!
+    for ix in -160i32..160i32 {
+        let x: f32 = (ix.to_f32() + 0.5f32) * 1.0f32
+
+        // Waterfront Promenade checkered paver tiles (z = 24..34, 6 rows!)
+        for pz in 0i32..6i32 {
+            let z: f32 = 24.8f32 + pz.to_f32() * 1.65f32
+            let pcol: u32 = if (((ix / 2i32) + pz) & 1i32) == 0i32 { COL_SAND_TAN } else { UC_COL_SIDEWALK }
+            let sh: u32 = if pz == 0i32 || pz == 5i32 { SHAPE_TILE_2X4 } else { SHAPE_BRICK_2X4 }
+            uc_push_static_box(mut b, x, 5.56f32, z, 0.49f32, 0.44f32, 0.80f32, sh, pcol)
+        }
+
+        // Raised South Curb Sidewalk (z = 34..36, y = 6.24!)
+        uc_push_static_box(mut b, x, 5.72f32, 35.0f32, 0.49f32, 0.52f32, 0.98f32, SHAPE_BRICK_1X2, COL_LBG)
+
+        // 4-Lane Dark Asphalt Boulevard Roadway (z = 36..44, y = 6.00!)
+        let is_crosswalk: bool = (std.f32.abs(x + 10.0f32) < 1.9f32) || (std.f32.abs(x - 10.0f32) < 1.9f32)
+                                 || (std.f32.abs(x + 36.0f32) < 1.9f32) || (std.f32.abs(x - 36.0f32) < 1.9f32)
+                                 || (std.f32.abs(x - 64.0f32) < 1.9f32) || (std.f32.abs(x + 64.0f32) < 1.9f32)
+        for lane in 0i32..4i32 {
+            let lz: f32 = 37.0f32 + lane.to_f32() * 2.0f32
+            let is_center_dash: bool = (lane == 2i32) && ((ix % 5i32) < 3i32) && !is_crosswalk
+            let is_zebra: bool = is_crosswalk && ((lane & 1i32) == 0i32)
+            let rcol: u32 = if is_zebra { COL_WHITE } else if is_center_dash { COL_YELLOW } else { UC_COL_ASPHALT }
+            let rsh: u32 = if is_zebra || is_center_dash { SHAPE_TILE_2X4 } else { SHAPE_BRICK_2X4 }
+            uc_push_static_box(mut b, x, 5.56f32, lz, 0.49f32, 0.44f32, 0.98f32, rsh, rcol)
+        }
+
+        // Raised North Building Front Sidewalk (z = 44..46, smooth paver tiles, y = 6.24!)
+        let sw_col_n: u32 = if ((ix / 2i32) & 1i32) == 0i32 { UC_COL_SIDEWALK } else { COL_LBG }
+        uc_push_static_box(mut b, x, 5.72f32, 45.0f32, 0.49f32, 0.52f32, 0.98f32, SHAPE_TILE_2X4, sw_col_n)
+    }
+
+    // 4. Grand Central Avenue Vista (x = -9..+9, z = 46..102) -> Vitruvian Capitol Plaza!
+    for iz in 0i32..36i32 {
+        let z: f32 = 46.8f32 + iz.to_f32() * 1.55f32
+        for lx in -5i32..6i32 {
+            let x: f32 = lx.to_f32() * 1.65f32
+            let is_sw: bool = (lx <= -4i32) || (lx >= 4i32)
+            let is_dash: bool = (lx == 0i32) && ((iz % 3i32) != 0i32)
+            let is_cw: bool = (iz == 1i32) && ((lx & 1i32) == 0i32) && !is_sw
+            let col: u32 = if is_sw { UC_COL_SIDEWALK } else if is_cw { COL_WHITE } else if is_dash { COL_YELLOW } else { UC_COL_ASPHALT }
+            uc_push_static_box(mut b, x, if is_sw { 5.72f32 } else { 5.56f32 }, z, 0.80f32, 0.44f32, 0.76f32, SHAPE_BRICK_2X2, col)
+        }
+    }
+
+    // 5. Metropolis Baseplates (x in [-180, +180], Downtown/Midtown/Uptown z=46..185 at y=6.0 + Horizon Ridge z=185..232 at y=10.8!)
+    for ix in -60i32..61i32 {
+        let x: f32 = ix.to_f32() * 3.0f32
+        for iz in 0i32..34i32 {
+            let z: f32 = 48.0f32 + iz.to_f32() * 4.0f32
+            if std.f32.abs(x) < 9.0f32 && z < 103.0f32 { continue }
+            let is_cap_plaza: bool = (std.f32.abs(x) < 32.0f32) && (z >= 96.0f32 && z <= 138.0f32)
+            let col: u32 = if is_cap_plaza { UC_COL_WARM_CREAM } else if ((ix + iz) & 1i32) == 0i32 { COL_DBG } else { COL_LBG }
+            uc_push_static_box(mut b, x, 5.2f32, z, 1.48f32, 0.80f32, 1.98f32, SHAPE_BRICK_2X4, col)
+        }
+        for iz in 0i32..14i32 {
+            let z: f32 = 187.0f32 + iz.to_f32() * 4.5f32
+            let col: u32 = if iz == 0i32 { COL_LBG } else { COL_DBG }
+            uc_push_static_box(mut b, x, 8.4f32, z, 1.48f32, 2.40f32, 2.22f32, SHAPE_BRICK_2X4, col)
+        }
+    }
+
+    // 6. West Timber Wharf Pier (x=-118..-86, z=-16..24, y=4.4) & East Industrial Pier (x=50..82, z=-8..24, y=4.8)
+    for ix in 0i32..16i32 {
+        let x: f32 = -117.0f32 + ix.to_f32() * 2.0f32
+        for iz in 0i32..20i32 {
+            let z: f32 = -15.0f32 + iz.to_f32() * 2.0f32
+            uc_push_static_box(mut b, x, 3.8f32, z, 0.98f32, 0.60f32, 0.98f32, SHAPE_BRICK_2X4, UC_COL_REDDISH_BROWN)
+            if (ix == 0i32 || ix == 15i32) && ((iz % 4i32) == 0i32) {
+                uc_push_static_box(mut b, x, 0.2f32, z, 0.52f32, 3.6f32, 0.52f32, SHAPE_CYLINDER, COL_BROWN)
+            }
+        }
+    }
+    for ix in 0i32..16i32 {
+        let x: f32 = 51.0f32 + ix.to_f32() * 2.0f32
+        for iz in 0i32..16i32 {
+            let z: f32 = -7.0f32 + iz.to_f32() * 2.0f32
+            uc_push_static_box(mut b, x, 2.4f32, z, 0.98f32, 2.40f32, 0.98f32, SHAPE_BRICK_2X4, COL_LBG)
+        }
+    }
+
+    // 7. East Rocky Coastal Headland Island (center=(144, -8), y=14) + Tall Red/White Striped Lighthouse!
+    for ix in -14i32..15i32 {
+        let x: f32 = 144.0f32 + ix.to_f32() * 1.95f32
+        for iz in -14i32..15i32 {
+            let z: f32 = -8.0f32 + iz.to_f32() * 1.95f32
+            let d: f32 = std.f32.sqrt((x - 144.0f32) * (x - 144.0f32) + (z + 8.0f32) * (z + 8.0f32))
+            if d < 27.5f32 {
+                let top_h: f32 = ultra_city_terrain_height(x, z)
+                let col: u32 = if top_h >= 13.5f32 { COL_GREEN } else if ((ix + iz) & 1i32) == 0i32 { COL_DBG } else { COL_DARK_TAN }
+                let h_tot: f32 = top_h + 6.0f32
+                uc_push_static_box(mut b, x, -6.0f32 + h_tot * 0.5f32, z, 0.96f32, h_tot * 0.5f32, 0.96f32, SHAPE_BRICK_2X2, col)
+            }
+        }
+    }
+    // Iconic Red & White Striped Lighthouse at (146, 14, -10) rising to y = 56!
+    let lx: f32 = 146.0f32
+    let lz: f32 = -10.0f32
+    for li in 0i32..18i32 {
+        let r: f32 = 3.5f32 - li.to_f32() * 0.10f32
+        let col: u32 = if ((li / 2i32) & 1i32) == 0i32 { COL_RED } else { COL_WHITE }
+        uc_push_static_box(mut b, lx, 15.0f32 + li.to_f32() * 2.0f32, lz, r, 1.0f32, r, SHAPE_CYLINDER, col)
+    }
+    uc_push_static_box(mut b, lx, 51.2f32, lz, 2.40f32, 0.42f32, 2.40f32, SHAPE_CYLINDER, COL_BLACK)
+    uc_push_static(mut b, lx, 53.2f32, lz, 1.58f32, 1.58f32, 1.58f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32,
+                   SHAPE_CYLINDER, UC_COL_LAMP_YELLOW, UC_MAT_EMISSIVE, true, true, 0u32)
+    uc_push_static_box(mut b, lx, 56.0f32, lz, 1.98f32, 1.45f32, 1.98f32, SHAPE_CONE_1X1, COL_RED)
+    uc_push_static_box(mut b, lx, 58.0f32, lz, 0.28f32, 0.85f32, 0.28f32, SHAPE_CYLINDER, COL_GOLD)
+
+    // Keeper's White & Red Cottage at (136, 14, -10)
+    for ix in -3i32..4i32 {
+        for iz in -3i32..4i32 {
+            let wx: f32 = 136.0f32 + ix.to_f32() * 1.05f32
+            let wz: f32 = -10.0f32 + iz.to_f32() * 1.05f32
+            uc_push_static_box(mut b, wx, 15.8f32, wz, 0.52f32, 1.80f32, 0.52f32, SHAPE_BRICK_2X2, COL_WHITE)
+            uc_push_static_box(mut b, wx, 18.4f32, wz, 0.54f32, 0.88f32, 0.54f32, SHAPE_SLOPE_45, COL_RED)
+        }
+    }
+    uc_push_static(mut b, 136.0f32, 16.0f32, -13.6f32, 0.90f32, 0.65f32, 0.22f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32,
+                   SHAPE_BRICK_1X2, UC_COL_OFFICE_AMBER, UC_MAT_EMISSIVE, false, true, 0u32)
+}
+
+// =============================================================================
+// MASSIVE FIERY LEGO BRICK ASTEROID (1,800-2,500 Bricks, 16 Voronoi Sub-Chunks!)
+// =============================================================================
+priv fn uc_build_fiery_asteroid(mut b: UcBuilder) -> u32 {
+    let start_dcnt: u32 = b.dcnt
+    let ax: f32 = UC_ASTEROID_START_X
+    let ay: f32 = UC_ASTEROID_START_Y
+    let az: f32 = UC_ASTEROID_START_Z
+
+    uc_write_chunk(mut b, UC_CID_ASTEROID_ROOT, ax, ay, az,
+                   14.2f32, 12.6f32, 13.4f32, 68000.0f32,
+                   CHUNK_STATIC, CID_STATIC_WORLD, 99u32, 999999.0f32)
+
+    let sub_dx: Vec<f32> = Vec.with_capacity(16u64)
+    let sub_dy: Vec<f32> = Vec.with_capacity(16u64)
+    let sub_dz: Vec<f32> = Vec.with_capacity(16u64)
+    let golden_angle: f32 = 2.3999632f32
+    for si in 0i32..16i32 {
+        let cid: u32 = UC_CID_ASTEROID_SUB_START + si.to_u32()
+        let y_u: f32 = 1.0f32 - ((si.to_f32() + 0.5f32) / 16.0f32) * 2.0f32
+        let r_xz: f32 = std.f32.sqrt(std.f32.max(1.0f32 - y_u * y_u, 0.0f32))
+        let theta: f32 = si.to_f32() * golden_angle
+        let rad: f32 = if si == 0i32 { 0.0f32 } else { 7.8f32 }
+        let dx: f32 = std.f32.cos(theta) * r_xz * rad
+        let dy: f32 = y_u * rad * 0.88f32
+        let dz: f32 = std.f32.sin(theta) * r_xz * rad
+        sub_dx.push(dx)
+        sub_dy.push(dy)
+        sub_dz.push(dz)
+        let sub_clutch: f32 = if si == 0i32 { 75.0f32 } else { 44.0f32 + (si % 4i32).to_f32() * 6.0f32 }
+        uc_write_chunk(mut b, cid, ax + dx, ay + dy, az + dz,
+                       4.6f32, 4.4f32, 4.6f32, 3800.0f32,
+                       CHUNK_WELDED, UC_CID_ASTEROID_ROOT, 99u32, sub_clutch)
+        if si > 0i32 {
+            let inv_l: f32 = 1.0f32 / std.f32.max(std.f32.sqrt(dx * dx + dy * dy + dz * dz), 0.1f32)
+            uc_add_bond(mut b, UC_CID_ASTEROID_SUB_START, cid,
+                        ax + dx * 0.5f32, ay + dy * 0.5f32, az + dz * 0.5f32,
+                        dx * inv_l, dy * inv_l, dz * inv_l, 18u32, sub_clutch, UC_BOND_ASTEROID)
+            if si > 1i32 {
+                let prev_cid: u32 = cid - 1u32
+                let mx: f32 = (dx + sub_dx[(si - 1i32).to_u64()]) * 0.5f32
+                let my: f32 = (dy + sub_dy[(si - 1i32).to_u64()]) * 0.5f32
+                let mz: f32 = (dz + sub_dz[(si - 1i32).to_u64()]) * 0.5f32
+                uc_add_bond(mut b, prev_cid, cid, ax + mx, ay + my, az + mz,
+                            0.0f32, 1.0f32, 0.0f32, 12u32, sub_clutch * 0.85f32, UC_BOND_ASTEROID)
+            }
+        }
+    }
+
+    let step: f32 = 1.48f32
+    for ix in -10i32..11i32 {
+        let lx: f32 = ix.to_f32() * step
+        for iy in -9i32..10i32 {
+            let ly: f32 = iy.to_f32() * step
+            for iz in -10i32..11i32 {
+                let lz: f32 = iz.to_f32() * step
+                let nx: f32 = lx / 13.6f32
+                let ny: f32 = ly / 11.8f32
+                let nz: f32 = lz / 12.8f32
+                let r_base: f32 = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+                let crag: f32 = 0.14f32 * std.f32.sin(lx * 0.34f32 + ly * 0.28f32)
+                              + 0.11f32 * std.f32.cos(ly * 0.42f32 - lz * 0.36f32)
+                              + 0.08f32 * std.f32.sin(lz * 0.55f32 + lx * 0.48f32)
+                let surf_r: f32 = 1.00f32 + crag
+                if r_base > surf_r || r_base < 0.50f32 { continue }
+
+                let f1: f32 = std.f32.abs(std.f32.sin(lx * 0.24f32 + ly * 0.19f32 - lz * 0.14f32) + 0.18f32 * std.f32.cos(lz * 0.35f32))
+                let f2: f32 = std.f32.abs(std.f32.sin(ly * 0.27f32 + lz * 0.22f32 + lx * 0.11f32) - 0.15f32 * std.f32.sin(lx * 0.31f32))
+                let f3: f32 = std.f32.abs(std.f32.cos(lx * 0.21f32 - lz * 0.26f32 + ly * 0.15f32))
+                let min_f: f32 = std.f32.min(f1, std.f32.min(f2, f3))
+                let in_deep_fissure: bool = min_f < 0.17f32
+                let on_fissure_rim: bool = !in_deep_fissure && (min_f < 0.27f32)
+                let is_outer_shell: bool = r_base > (surf_r - 0.16f32)
+
+                if in_deep_fissure && r_base > (surf_r - 0.08f32) { continue }
+
+                let best_si: u64 = 0u64
+                let best_d2: f32 = 999999.0f32
+                for si in 0u64..16u64 {
+                    let ddx: f32 = lx - sub_dx[si]
+                    let ddy: f32 = ly - sub_dy[si]
+                    let ddz: f32 = lz - sub_dz[si]
+                    let d2: f32 = ddx * ddx + ddy * ddy + ddz * ddz
+                    if d2 < best_d2 {
+                        best_d2 = d2
+                        best_si = si
+                    }
+                }
+                let cid: u32 = UC_CID_ASTEROID_SUB_START + best_si.to_u32()
+
+                let col: u32 = if in_deep_fissure {
+                    if r_base < 0.72f32 || min_f < 0.07f32 { UC_COL_LAVA_CORE } else { UC_COL_LAVA_ORANGE }
+                } else if on_fissure_rim {
+                    if r_base < 0.80f32 { UC_COL_LAVA_ORANGE } else { UC_COL_LAVA_RED }
+                } else {
+                    let r_n: f32 = uc_rng(mut b)
+                    if r_n < 0.42f32 { COL_BLACK }
+                    else if r_n < 0.78f32 { COL_DBG }
+                    else { COL_GUNMETAL }
+                }
+                let flg: u32 = if in_deep_fissure || on_fissure_rim {
+                    UC_FLAG_TRANS | UC_FLAG_EMISSIVE
+                } else { 0u32 }
+                let sh: u32 = if is_outer_shell && !in_deep_fissure {
+                    let hmod: i32 = ((ix + iy * 3i32 + iz * 5i32) & 3i32)
+                    if hmod == 0i32 { SHAPE_SLOPE_45 }
+                    else if hmod == 1i32 { SHAPE_SLOPE_33 }
+                    else if hmod == 2i32 { SHAPE_CHEESE_SLOPE }
+                    else { SHAPE_BRICK_2X2 }
+                } else if in_deep_fissure {
+                    SHAPE_BRICK_1X2
+                } else {
+                    SHAPE_BRICK_2X2
+                }
+                let seam: f32 = if in_deep_fissure && is_outer_shell { 1.0f32 } else { 0.0f32 }
+                uc_push_brick(mut b, ax + lx, ay + ly, az + lz,
+                              0.74f32, 0.72f32, 0.74f32, sh, col, flg, cid, 99u32, seam)
+            }
+        }
+    }
+
+    // Glowing Molten Fireball Trailing Wake streaming behind incoming direction (-X, +Y, -Z)!
+    for ei in 0i32..68i32 {
+        let t: f32 = (ei.to_f32() + 1.0f32) / 68.0f32
+        let ang: f32 = ei.to_f32() * 2.3999f32
+        let spread: f32 = (1.5f32 + t * 5.8f32) * (0.4f32 + 0.6f32 * uc_rng(mut b))
+        let back_d: f32 = 12.5f32 + t * 24.0f32
+        let wx: f32 = ax - 0.47f32 * back_d + std.f32.cos(ang) * spread
+        let wy: f32 = ay + 0.63f32 * back_d + std.f32.sin(ang) * spread * 0.7f32
+        let wz: f32 = az - 0.62f32 * back_d + std.f32.sin(ang + 1.1f32) * spread
+        let col: u32 = if t < 0.35f32 { UC_COL_LAVA_CORE } else if t < 0.72f32 { UC_COL_LAVA_ORANGE } else { UC_COL_LAVA_RED }
+        let sh: u32 = if (ei & 1i32) == 0i32 { SHAPE_CONE_1X1 } else { SHAPE_STUD_1X1 }
+        let sc: f32 = 0.78f32 - t * 0.34f32
+        uc_push_brick(mut b, wx, wy, wz, sc, sc, sc, sh, col, UC_FLAG_TRANS | UC_FLAG_EMISSIVE,
+                      UC_CID_ASTEROID_SUB_END, 99u32, 1.0f32)
+    }
+
+    b.dcnt - start_dcnt
+}
+
+// =============================================================================
+// MASTER ULTRA-CITY METROPOLIS GENERATOR (200K-240K Bricks, 500-900 Chunks!)
+// =============================================================================
+pub fn build_ultra_city_bundle() -> UltraCityBundle {
+    let b: UcBuilder = UcBuilder {
+        dyn_buf: Vec.with_capacity(UC_MAX_DYNAMIC_BRICKS.to_u64() * 28u64),
+        cbuf: Vec.filled(MAX_CHUNKS.to_u64() * 32u64, 0.0f32),
+        st_buf: Vec.with_capacity(UC_MAX_STATIC_BRICKS.to_u64() * 16u64),
+        bonds: Vec.with_capacity(2048u64),
+        bonds_gpu: Vec.with_capacity(2048u64 * 12u64),
+        dcnt: 0u32,
+        scnt: 0u32,
+        next_cid: 18u32,
+        rng: 20261229u32,
+        chunk_px: Vec.filled(UC_MAX_CHUNKS.to_u64(), 0.0f32),
+        chunk_py: Vec.filled(UC_MAX_CHUNKS.to_u64(), 0.0f32),
+        chunk_pz: Vec.filled(UC_MAX_CHUNKS.to_u64(), 0.0f32),
+        building_count: 0u32,
+        vehicle_count: 0u32,
+        minifig_count: 0u32,
+        tree_count: 0u32,
+        lamp_count: 0u32,
+        ship_count: 0u32,
+    }
+
+    // CHUNK 0: Global Static World Anchor (0,0,0 — 100.000% stationary!)
+    uc_write_chunk(mut b, CID_STATIC_WORLD, 0.0f32, 0.0f32, 0.0f32,
+                   220.0f32, 120.0f32, 260.0f32, 10000000.0f32,
+                   CHUNK_STATIC, CID_STATIC_WORLD, 0u32, 999999.0f32)
+
+    // =========================================================================
+    // 1. MASSIVE FIERY LEGO BRICK ASTEROID (CID 1 + 16 Voronoi Sub-Chunks 2..17)
+    // =========================================================================
+    let asteroid_bricks: u32 = uc_build_fiery_asteroid(mut b)
+
+    // Reserve the showcase pieces before the skyline consumes its brick budget.
+    uc_clocktower(mut b)
+    uc_add_minifig(mut b, -8.0f32, 6.0f32, 26.8f32, COL_BLUE, COL_DARK_BLUE, COL_RED, false)
+    uc_add_minifig(mut b, 0.0f32, 6.0f32, 26.3f32, UC_COL_BRIGHT_ORANGE, COL_DARK_BLUE, COL_WHITE, false)
+    uc_add_minifig(mut b, 8.4f32, 6.0f32, 26.2f32, UC_COL_BRIGHT_GREEN, COL_BLUE, 0u32, false)
+    uc_add_minifig(mut b, 12.0f32, 6.0f32, 25.65f32, COL_RED, COL_DARK_BLUE, COL_YELLOW, false)
+
+    // =========================================================================
+    // 2. ULTRA-HIGH-DETAIL HERO DOWNTOWN FRONT ROW (z = 46..68, facing -Z!)
+    //    Shot 1 glides right down Grand Harbor Boulevard (z = 35..44) inspecting
+    //    these 8 1.1-stud handcrafted architectural buildings at 3-10 studs!
+    // =========================================================================
+    let hero_b0: u32 = b.dcnt
+    let cid_hero_start: u32 = b.next_cid
+
+    // Hero 1: Everbrick Apex Spire (x=+22, z=57, DIRECT WATERFRONT IMPACT TARGET!)
+    uc_build_hero_skyscraper(mut b, HeroTowerSpec {
+        cx: 22.0f32, cz: 57.0f32, base_y: 6.0f32, nx: 20i32, nz: 18i32, floors: 44i32,
+        wall_col: UC_COL_WARM_CREAM, trim_col: COL_GOLD, crown_col: COL_GOLD,
+        glass_col: UC_COL_GLASS_LIGHT_BLUE, awning_col: COL_RED,
+        bld_id: 1u32, is_near_impact: true, has_water_tower: false, has_twin_antennas: true, is_clocktower: false,
+    })
+    // Hero 2: Harbor Plaza Tower (x=-22, z=57, WEST WATERFRONT TARGET!)
+    uc_build_hero_skyscraper(mut b, HeroTowerSpec {
+        cx: -22.0f32, cz: 57.0f32, base_y: 6.0f32, nx: 20i32, nz: 18i32, floors: 40i32,
+        wall_col: UC_COL_STEEL_BLUE, trim_col: COL_WHITE, crown_col: UC_COL_PEARL_SILVER,
+        glass_col: UC_COL_GLASS_LIGHT_BLUE, awning_col: UC_COL_BRIGHT_GREEN,
+        bld_id: 2u32, is_near_impact: true, has_water_tower: true, has_twin_antennas: false, is_clocktower: false,
+    })
+    // Hero 3: Brickton Commerce Exchange (x=+50, z=56, EAST WATERFRONT TARGET!)
+    uc_build_hero_skyscraper(mut b, HeroTowerSpec {
+        cx: 50.0f32, cz: 56.0f32, base_y: 6.0f32, nx: 19i32, nz: 16i32, floors: 36i32,
+        wall_col: UC_COL_ARTDECO_TAN, trim_col: COL_TERRACOTTA, crown_col: COL_GOLD,
+        glass_col: UC_COL_GLASS_CLEAR, awning_col: COL_RED,
+        bld_id: 3u32, is_near_impact: true, has_water_tower: true, has_twin_antennas: false, is_clocktower: false,
+    })
+    // Hero 4: Grand Metro Beaux-Arts Hotel (x=-50, z=56, MID-FIELD!)
+    uc_build_hero_skyscraper(mut b, HeroTowerSpec {
+        cx: -50.0f32, cz: 56.0f32, base_y: 6.0f32, nx: 19i32, nz: 16i32, floors: 30i32,
+        wall_col: UC_COL_DARK_RED, trim_col: UC_COL_WARM_CREAM, crown_col: UC_COL_SAND_GREEN,
+        glass_col: UC_COL_GLASS_CLEAR, awning_col: COL_BLUE,
+        bld_id: 4u32, is_near_impact: false, has_water_tower: true, has_twin_antennas: false, is_clocktower: false,
+    })
+    // Hero 5: Waterfront Galleria & Glowing Clocktower (x=+78, z=55, MID-FIELD!)
+    uc_build_hero_skyscraper(mut b, HeroTowerSpec {
+        cx: 78.0f32, cz: 55.0f32, base_y: 6.0f32, nx: 16i32, nz: 16i32, floors: 34i32,
+        wall_col: COL_TERRACOTTA, trim_col: UC_COL_WARM_CREAM, crown_col: UC_COL_SAND_GREEN,
+        glass_col: UC_COL_GLASS_LIGHT_BLUE, awning_col: UC_COL_BRIGHT_GREEN,
+        bld_id: 5u32, is_near_impact: false, has_water_tower: false, has_twin_antennas: false, is_clocktower: true,
+    })
+    // Hero 6..8: West Promenade Classic LEGO Brownstone Trio!
+    uc_build_brownstone(mut b, -74.0f32, 54.0f32, 6.0f32, 18i32, UC_COL_DARK_RED, UC_COL_WARM_CREAM, COL_RED, 6u32, true)
+    uc_build_brownstone(mut b, -89.0f32, 54.0f32, 6.0f32, 20i32, UC_COL_REDDISH_BROWN, COL_SAND_TAN, UC_COL_BRIGHT_GREEN, 7u32, false)
+    uc_build_brownstone(mut b, -104.0f32, 54.0f32, 6.0f32, 17i32, COL_TERRACOTTA, COL_WHITE, COL_BLUE, 8u32, true)
+
+    let cid_hero_end: u32 = b.next_cid - 1u32
+    let hero_downtown_bricks: u32 = b.dcnt - hero_b0
+
+    // =========================================================================
+    // 3. GRAND CLASSICAL VITRUVIAN CAPITOL BUILDING (x = 0, z = 118, base_y = 6.0)
+    // =========================================================================
+    let cap_b0: u32 = b.dcnt
+    let cid_capitol_start: u32 = b.next_cid
+    uc_build_vitruvian_capitol(mut b, 0.0f32, 118.0f32, 6.0f32, 9u32)
+    let cid_capitol_end: u32 = b.next_cid - 1u32
+    let capitol_bricks: u32 = b.dcnt - cap_b0
+
+    // =========================================================================
+    // 4. SPRAWLING METROPOLIS SKYLINE (37 More Distinct Buildings -> 46 TOTAL!!)
+    //    Spanning x: -136..+136, z: 54..216 across Midtown, Harbor & Horizon Ridge!
+    // =========================================================================
+    let sky_b0: u32 = b.dcnt
+    let cid_skyline_start: u32 = b.next_cid
+
+    // --- Midtown Row & Harbor Industrial Warehouses (z = 54 .. 96, base_y = 6.0) ---
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 34.0f32,   cz: 92.0f32,  base_y: 6.0f32, nx: 14i32, nz: 12i32, floors: 46i32, style: 1u32, wall_col: UC_COL_MEDIUM_BLUE, trim_col: COL_WHITE, crown_col: UC_COL_PEARL_SILVER, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 10u32, clutch: 105.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -34.0f32,  cz: 92.0f32,  base_y: 6.0f32, nx: 14i32, nz: 12i32, floors: 48i32, style: 0u32, wall_col: UC_COL_ARTDECO_TAN, trim_col: COL_GOLD, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_CLEAR, bld_id: 11u32, clutch: 105.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 64.0f32,   cz: 92.0f32,  base_y: 6.0f32, nx: 14i32, nz: 12i32, floors: 38i32, style: 1u32, wall_col: UC_COL_SAND_GREEN, trim_col: UC_COL_WARM_CREAM, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_SMOKE, bld_id: 12u32, clutch: 120.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -64.0f32,  cz: 92.0f32,  base_y: 6.0f32, nx: 13i32, nz: 11i32, floors: 30i32, style: 2u32, wall_col: COL_TERRACOTTA, trim_col: UC_COL_WARM_CREAM, crown_col: COL_DBG, glass_col: UC_COL_GLASS_CLEAR, bld_id: 13u32, clutch: 120.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -94.0f32,  cz: 92.0f32,  base_y: 6.0f32, nx: 13i32, nz: 11i32, floors: 26i32, style: 2u32, wall_col: COL_RED, trim_col: COL_SAND_TAN, crown_col: COL_DBG, glass_col: UC_COL_GLASS_CLEAR, bld_id: 14u32, clutch: 135.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -124.0f32, cz: 60.0f32,  base_y: 6.0f32, nx: 13i32, nz: 12i32, floors: 18i32, style: 3u32, wall_col: UC_COL_DARK_RED, trim_col: COL_LBG, crown_col: COL_DBG, glass_col: UC_COL_GLASS_CLEAR, bld_id: 15u32, clutch: 145.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 104.0f32,  cz: 56.0f32,  base_y: 6.0f32, nx: 14i32, nz: 12i32, floors: 15i32, style: 3u32, wall_col: COL_DBG, trim_col: UC_COL_BRIGHT_ORANGE, crown_col: COL_LBG, glass_col: UC_COL_GLASS_CLEAR, bld_id: 16u32, clutch: 125.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 128.0f32,  cz: 56.0f32,  base_y: 6.0f32, nx: 12i32, nz: 12i32, floors: 14i32, style: 3u32, wall_col: UC_COL_STEEL_BLUE, trim_col: COL_YELLOW, crown_col: COL_LBG, glass_col: UC_COL_GLASS_CLEAR, bld_id: 17u32, clutch: 140.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 94.0f32,   cz: 92.0f32,  base_y: 6.0f32, nx: 13i32, nz: 11i32, floors: 34i32, style: 1u32, wall_col: COL_WHITE, trim_col: COL_DARK_BLUE, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 18u32, clutch: 135.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 124.0f32,  cz: 92.0f32,  base_y: 6.0f32, nx: 12i32, nz: 11i32, floors: 26i32, style: 2u32, wall_col: COL_TERRACOTTA, trim_col: COL_SAND_TAN, crown_col: COL_BROWN, glass_col: UC_COL_GLASS_CLEAR, bld_id: 19u32, clutch: 145.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -124.0f32, cz: 94.0f32,  base_y: 6.0f32, nx: 12i32, nz: 11i32, floors: 28i32, style: 2u32, wall_col: COL_SAND_TAN, trim_col: COL_TERRACOTTA, crown_col: COL_DBG, glass_col: UC_COL_GLASS_CLEAR, bld_id: 20u32, clutch: 150.0f32 })
+
+    // --- Uptown Financial Skyline Row (z = 126 .. 168, base_y = 6.0) ---
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 42.0f32,   cz: 132.0f32, base_y: 6.0f32, nx: 15i32, nz: 13i32, floors: 56i32, style: 0u32, wall_col: COL_WHITE, trim_col: COL_BLUE, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 21u32, clutch: 160.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -42.0f32,  cz: 132.0f32, base_y: 6.0f32, nx: 15i32, nz: 13i32, floors: 54i32, style: 0u32, wall_col: UC_COL_ARTDECO_TAN, trim_col: COL_GOLD, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_CLEAR, bld_id: 22u32, clutch: 160.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 76.0f32,   cz: 132.0f32, base_y: 6.0f32, nx: 14i32, nz: 12i32, floors: 46i32, style: 1u32, wall_col: UC_COL_STEEL_BLUE, trim_col: UC_COL_PEARL_SILVER, crown_col: COL_AZURE, glass_col: UC_COL_GLASS_SMOKE, bld_id: 23u32, clutch: 170.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -76.0f32,  cz: 132.0f32, base_y: 6.0f32, nx: 14i32, nz: 12i32, floors: 44i32, style: 0u32, wall_col: COL_WHITE, trim_col: COL_RED, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 24u32, clutch: 170.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 108.0f32,  cz: 132.0f32, base_y: 6.0f32, nx: 13i32, nz: 12i32, floors: 40i32, style: 1u32, wall_col: COL_GUNMETAL, trim_col: COL_AZURE, crown_col: COL_WHITE, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 25u32, clutch: 180.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -108.0f32, cz: 132.0f32, base_y: 6.0f32, nx: 13i32, nz: 12i32, floors: 38i32, style: 2u32, wall_col: COL_SAND_TAN, trim_col: COL_TERRACOTTA, crown_col: UC_COL_SAND_GREEN, glass_col: UC_COL_GLASS_CLEAR, bld_id: 26u32, clutch: 180.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -134.0f32, cz: 128.0f32, base_y: 6.0f32, nx: 11i32, nz: 11i32, floors: 32i32, style: 2u32, wall_col: UC_COL_DARK_RED, trim_col: COL_WHITE, crown_col: COL_DBG, glass_col: UC_COL_GLASS_CLEAR, bld_id: 27u32, clutch: 190.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 134.0f32,  cz: 128.0f32, base_y: 6.0f32, nx: 11i32, nz: 11i32, floors: 32i32, style: 2u32, wall_col: COL_DBG, trim_col: COL_YELLOW, crown_col: COL_LBG, glass_col: UC_COL_GLASS_CLEAR, bld_id: 28u32, clutch: 190.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 22.0f32,   cz: 164.0f32, base_y: 6.0f32, nx: 14i32, nz: 12i32, floors: 50i32, style: 0u32, wall_col: UC_COL_WARM_CREAM, trim_col: COL_GOLD, crown_col: COL_RED, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 29u32, clutch: 200.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -22.0f32,  cz: 164.0f32, base_y: 6.0f32, nx: 14i32, nz: 12i32, floors: 52i32, style: 1u32, wall_col: COL_BLUE, trim_col: COL_WHITE, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 30u32, clutch: 200.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 58.0f32,   cz: 166.0f32, base_y: 6.0f32, nx: 14i32, nz: 12i32, floors: 48i32, style: 0u32, wall_col: COL_TERRACOTTA, trim_col: UC_COL_WARM_CREAM, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_CLEAR, bld_id: 31u32, clutch: 210.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -58.0f32,  cz: 166.0f32, base_y: 6.0f32, nx: 14i32, nz: 12i32, floors: 46i32, style: 1u32, wall_col: UC_COL_SAND_GREEN, trim_col: COL_WHITE, crown_col: UC_COL_PEARL_SILVER, glass_col: UC_COL_GLASS_SMOKE, bld_id: 32u32, clutch: 210.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 94.0f32,   cz: 166.0f32, base_y: 6.0f32, nx: 13i32, nz: 11i32, floors: 42i32, style: 1u32, wall_col: COL_WHITE, trim_col: COL_AZURE, crown_col: COL_BLUE, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 33u32, clutch: 215.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -94.0f32,  cz: 166.0f32, base_y: 6.0f32, nx: 13i32, nz: 11i32, floors: 42i32, style: 0u32, wall_col: UC_COL_ARTDECO_TAN, trim_col: COL_DARK_TAN, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_CLEAR, bld_id: 34u32, clutch: 215.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 128.0f32,  cz: 164.0f32, base_y: 6.0f32, nx: 12i32, nz: 11i32, floors: 36i32, style: 1u32, wall_col: UC_COL_STEEL_BLUE, trim_col: COL_WHITE, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_SMOKE, bld_id: 35u32, clutch: 220.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -128.0f32, cz: 164.0f32, base_y: 6.0f32, nx: 12i32, nz: 11i32, floors: 36i32, style: 2u32, wall_col: COL_RED, trim_col: UC_COL_WARM_CREAM, crown_col: COL_DBG, glass_col: UC_COL_GLASS_CLEAR, bld_id: 36u32, clutch: 220.0f32 })
+
+    // --- Elevated Horizon Supertall Ridge (z = 200..212, base_y = 10.8 — exact V3 match!) ---
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 0.0f32,    cz: 204.0f32, base_y: 10.8f32, nx: 16i32, nz: 14i32, floors: 64i32, style: 0u32, wall_col: COL_WHITE, trim_col: COL_GOLD, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 37u32, clutch: 230.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -36.0f32,  cz: 204.0f32, base_y: 10.8f32, nx: 14i32, nz: 12i32, floors: 54i32, style: 1u32, wall_col: UC_COL_STEEL_BLUE, trim_col: COL_WHITE, crown_col: COL_AZURE, glass_col: UC_COL_GLASS_SMOKE, bld_id: 38u32, clutch: 230.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 36.0f32,   cz: 204.0f32, base_y: 10.8f32, nx: 14i32, nz: 12i32, floors: 56i32, style: 0u32, wall_col: COL_SAND_TAN, trim_col: COL_TERRACOTTA, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_CLEAR, bld_id: 39u32, clutch: 230.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -72.0f32,  cz: 202.0f32, base_y: 10.8f32, nx: 14i32, nz: 12i32, floors: 48i32, style: 1u32, wall_col: COL_WHITE, trim_col: COL_BLUE, crown_col: COL_RED, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 40u32, clutch: 230.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 72.0f32,   cz: 202.0f32, base_y: 10.8f32, nx: 14i32, nz: 12i32, floors: 50i32, style: 0u32, wall_col: COL_BLUE, trim_col: COL_YELLOW, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 41u32, clutch: 230.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -108.0f32, cz: 200.0f32, base_y: 10.8f32, nx: 13i32, nz: 11i32, floors: 42i32, style: 2u32, wall_col: COL_TERRACOTTA, trim_col: COL_WHITE, crown_col: COL_DBG, glass_col: UC_COL_GLASS_CLEAR, bld_id: 42u32, clutch: 230.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 108.0f32,  cz: 200.0f32, base_y: 10.8f32, nx: 13i32, nz: 11i32, floors: 44i32, style: 1u32, wall_col: COL_GUNMETAL, trim_col: UC_COL_PEARL_SILVER, crown_col: COL_AZURE, glass_col: UC_COL_GLASS_SMOKE, bld_id: 43u32, clutch: 230.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -138.0f32, cz: 198.0f32, base_y: 10.8f32, nx: 11i32, nz: 10i32, floors: 36i32, style: 0u32, wall_col: UC_COL_ARTDECO_TAN, trim_col: COL_GOLD, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_CLEAR, bld_id: 44u32, clutch: 230.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 138.0f32,  cz: 198.0f32, base_y: 10.8f32, nx: 11i32, nz: 10i32, floors: 36i32, style: 1u32, wall_col: UC_COL_SAND_GREEN, trim_col: COL_WHITE, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 45u32, clutch: 230.0f32 })
+
+    // --- Outer Coastal Metropolis Wings (x = +-154..+-176, filling the full 360-stud horizon!) ---
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -156.0f32, cz: 62.0f32,  base_y: 6.0f32,  nx: 12i32, nz: 11i32, floors: 28i32, style: 2u32, wall_col: COL_TERRACOTTA, trim_col: UC_COL_WARM_CREAM, crown_col: COL_DBG, glass_col: UC_COL_GLASS_CLEAR, bld_id: 46u32, clutch: 200.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -158.0f32, cz: 102.0f32, base_y: 6.0f32,  nx: 13i32, nz: 11i32, floors: 38i32, style: 1u32, wall_col: UC_COL_STEEL_BLUE, trim_col: COL_WHITE, crown_col: COL_AZURE, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 47u32, clutch: 210.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -162.0f32, cz: 146.0f32, base_y: 6.0f32,  nx: 13i32, nz: 11i32, floors: 44i32, style: 0u32, wall_col: UC_COL_ARTDECO_TAN, trim_col: COL_GOLD, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_CLEAR, bld_id: 48u32, clutch: 220.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -166.0f32, cz: 196.0f32, base_y: 10.8f32, nx: 12i32, nz: 10i32, floors: 40i32, style: 1u32, wall_col: COL_WHITE, trim_col: COL_BLUE, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 49u32, clutch: 230.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 156.0f32,  cz: 62.0f32,  base_y: 6.0f32,  nx: 12i32, nz: 11i32, floors: 24i32, style: 3u32, wall_col: COL_DBG, trim_col: UC_COL_BRIGHT_ORANGE, crown_col: COL_LBG, glass_col: UC_COL_GLASS_CLEAR, bld_id: 56u32, clutch: 200.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 158.0f32,  cz: 102.0f32, base_y: 6.0f32,  nx: 13i32, nz: 11i32, floors: 36i32, style: 2u32, wall_col: COL_RED, trim_col: UC_COL_WARM_CREAM, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_CLEAR, bld_id: 57u32, clutch: 210.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 162.0f32,  cz: 146.0f32, base_y: 6.0f32,  nx: 13i32, nz: 11i32, floors: 42i32, style: 1u32, wall_col: UC_COL_MEDIUM_BLUE, trim_col: COL_WHITE, crown_col: UC_COL_PEARL_SILVER, glass_col: UC_COL_GLASS_SMOKE, bld_id: 58u32, clutch: 220.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 166.0f32,  cz: 196.0f32, base_y: 10.8f32, nx: 12i32, nz: 10i32, floors: 38i32, style: 0u32, wall_col: COL_SAND_TAN, trim_col: COL_TERRACOTTA, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_CLEAR, bld_id: 59u32, clutch: 230.0f32 })
+
+    // --- Far-Back Panoramic Horizon Skyline Row (z = 232, base_y = 10.8, 7 Monumental Towers -> 60 Total Buildings!) ---
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -120.0f32, cz: 232.0f32, base_y: 10.8f32, nx: 13i32, nz: 11i32, floors: 46i32, style: 1u32, wall_col: UC_COL_STEEL_BLUE, trim_col: COL_WHITE, crown_col: COL_AZURE, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 63u32, clutch: 240.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -80.0f32,  cz: 232.0f32, base_y: 10.8f32, nx: 14i32, nz: 11i32, floors: 52i32, style: 0u32, wall_col: UC_COL_WARM_CREAM, trim_col: COL_GOLD, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_CLEAR, bld_id: 64u32, clutch: 240.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: -40.0f32,  cz: 234.0f32, base_y: 10.8f32, nx: 14i32, nz: 12i32, floors: 58i32, style: 1u32, wall_col: COL_BLUE, trim_col: COL_WHITE, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 65u32, clutch: 240.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 0.0f32,    cz: 236.0f32, base_y: 10.8f32, nx: 15i32, nz: 12i32, floors: 62i32, style: 0u32, wall_col: UC_COL_ARTDECO_TAN, trim_col: COL_GOLD, crown_col: COL_RED, glass_col: UC_COL_GLASS_CLEAR, bld_id: 66u32, clutch: 240.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 40.0f32,   cz: 234.0f32, base_y: 10.8f32, nx: 14i32, nz: 12i32, floors: 56i32, style: 1u32, wall_col: COL_WHITE, trim_col: COL_AZURE, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_LIGHT_BLUE, bld_id: 67u32, clutch: 240.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 80.0f32,   cz: 232.0f32, base_y: 10.8f32, nx: 14i32, nz: 11i32, floors: 50i32, style: 0u32, wall_col: COL_TERRACOTTA, trim_col: UC_COL_WARM_CREAM, crown_col: COL_GOLD, glass_col: UC_COL_GLASS_CLEAR, bld_id: 68u32, clutch: 240.0f32 })
+    uc_build_skyline_tower(mut b, SkylineSpec { cx: 120.0f32,  cz: 232.0f32, base_y: 10.8f32, nx: 13i32, nz: 11i32, floors: 46i32, style: 1u32, wall_col: UC_COL_SAND_GREEN, trim_col: COL_WHITE, crown_col: UC_COL_PEARL_SILVER, glass_col: UC_COL_GLASS_SMOKE, bld_id: 69u32, clutch: 240.0f32 })
+
+    let cid_skyline_end: u32 = b.next_cid - 1u32
+    let skyline_bricks: u32 = b.dcnt - sky_b0
+
+    // =========================================================================
+    // 5. GRAND SUSPENSION BRIDGE + 3 INDUSTRIAL HARBOR CRANES + 14 CONTAINERS
+    // =========================================================================
+    let br_b0: u32 = b.dcnt
+    let cid_bridge_start: u32 = b.next_cid
+
+    uc_build_suspension_bridge(mut b, 50u32)
+    // 3 Harbor Gantry Cranes (booms pointing -Z out over harbor water!)
+    uc_build_cargo_crane(mut b, 66.0f32,   12.0f32, 4.8f32, -1.0f32, 51u32)
+    uc_build_cargo_crane(mut b, -96.0f32,  8.0f32,  4.4f32, -1.0f32, 52u32)
+    uc_build_cargo_crane(mut b, -110.0f32, -4.0f32, 4.4f32, -1.0f32, 53u32)
+    // 12 Stacked Shipping Containers on West & East Wharves!
+    uc_add_shipping_container(mut b, -110.0f32, 4.4f32, 16.0f32, COL_RED, 54u32)
+    uc_add_shipping_container(mut b, -110.0f32, 8.0f32, 16.0f32, COL_BLUE, 54u32)
+    uc_add_shipping_container(mut b, -102.0f32, 4.4f32, 16.0f32, UC_COL_BRIGHT_ORANGE, 54u32)
+    uc_add_shipping_container(mut b, -102.0f32, 8.0f32, 16.0f32, COL_YELLOW, 54u32)
+    uc_add_shipping_container(mut b, -92.0f32,  4.4f32, -6.0f32, UC_COL_BRIGHT_GREEN, 54u32)
+    uc_add_shipping_container(mut b, -92.0f32,  8.0f32, -6.0f32, COL_RED, 54u32)
+    uc_add_shipping_container(mut b, 58.0f32,   4.8f32, 14.0f32, COL_YELLOW, 55u32)
+    uc_add_shipping_container(mut b, 58.0f32,   8.4f32, 14.0f32, COL_RED, 55u32)
+    uc_add_shipping_container(mut b, 75.0f32,   4.8f32, 16.0f32, COL_BLUE, 55u32)
+    uc_add_shipping_container(mut b, 75.0f32,   8.4f32, 16.0f32, UC_COL_BRIGHT_GREEN, 55u32)
+    uc_add_shipping_container(mut b, 75.0f32,   4.8f32, 4.0f32,  UC_COL_BRIGHT_ORANGE, 55u32)
+    uc_add_shipping_container(mut b, 58.0f32,   4.8f32, 2.0f32,  COL_BLUE, 55u32)
+
+    let cid_bridge_end: u32 = b.next_cid - 1u32
+    let bridge_and_cranes_bricks: u32 = b.dcnt - br_b0
+
+    // =========================================================================
+    // 6. HARBOR FLEET FLOATING ON THE OCEAN (Container Ship + Tugboat + Ferry!)
+    //    Clearly positioned off asteroid flight cylinder so Tsunami rocks them!
+    // =========================================================================
+    let ship_b0: u32 = b.dcnt
+    let cid_ships_start: u32 = b.next_cid
+    uc_build_container_ship(mut b, -62.0f32, -34.0f32, 60u32)
+    uc_build_tugboat(mut b, 34.0f32, -40.0f32, 61u32)
+    uc_build_harbor_ferry(mut b, 65.0f32, -68.0f32, 62u32)
+    let cid_ships_end: u32 = b.next_cid - 1u32
+    let harbor_fleet_bricks: u32 = b.dcnt - ship_b0
+
+    // =========================================================================
+    // 7. 24 DETAILED MOVABLE LEGO VEHICLES ON GRAND HARBOR BOULEVARD!
+    // =========================================================================
+    let st_dyn_b0: u32 = b.dcnt
+    let cid_vehicles_start: u32 = b.next_cid
+
+    // Westbound South Lane (z = 38.0, facing -X):
+    uc_build_vehicle(mut b, -76.0f32, 6.0f32, 38.0f32, false, 2u32, COL_RED, UC_COL_TAXI_YELLOW, 70u32)
+    uc_build_vehicle(mut b, -56.0f32, 6.0f32, 38.0f32, false, 1u32, COL_BLUE, COL_WHITE, 70u32)
+    uc_build_vehicle(mut b, -42.0f32, 6.0f32, 38.0f32, false, 0u32, UC_COL_TAXI_YELLOW, COL_BLACK, 70u32)
+    uc_build_vehicle(mut b, -26.0f32, 6.0f32, 38.0f32, false, 3u32, COL_BLUE, COL_WHITE, 71u32)           // Hero City Bus #1!
+    uc_build_vehicle(mut b, -12.0f32, 6.0f32, 38.0f32, false, 0u32, UC_COL_TAXI_YELLOW, COL_BLACK, 71u32) // Hero Yellow Taxi!
+    uc_build_vehicle(mut b, 2.0f32,   6.0f32, 38.0f32, false, 5u32, COL_DARK_BLUE, COL_WHITE, 72u32)      // Police Cruiser #1!
+    uc_build_vehicle(mut b, 14.0f32,  6.0f32, 38.0f32, false, 1u32, COL_RED, COL_WHITE, 72u32)            // Red Coupe in blast zone!
+    uc_build_vehicle(mut b, 26.0f32,  6.0f32, 38.0f32, false, 2u32, COL_WHITE, COL_BLUE, 73u32)           // Delivery Box Truck!
+    uc_build_vehicle(mut b, 42.0f32,  6.0f32, 38.0f32, false, 4u32, COL_RED, COL_WHITE, 73u32)            // Fire Engine #1!
+    uc_build_vehicle(mut b, 58.0f32,  6.0f32, 38.0f32, false, 0u32, UC_COL_TAXI_YELLOW, COL_BLACK, 74u32)
+    uc_build_vehicle(mut b, 74.0f32,  6.0f32, 38.0f32, false, 1u32, UC_COL_BRIGHT_GREEN, COL_WHITE, 74u32)
+    uc_build_vehicle(mut b, 92.0f32,  6.0f32, 38.0f32, false, 2u32, UC_COL_MEDIUM_BLUE, COL_WHITE, 75u32)
+
+    // Eastbound North Lane (z = 42.0, facing +X):
+    uc_build_vehicle(mut b, -84.0f32, 6.0f32, 42.0f32, true, 1u32, COL_WHITE, COL_RED, 75u32)
+    uc_build_vehicle(mut b, -64.0f32, 6.0f32, 42.0f32, true, 3u32, UC_COL_BRIGHT_GREEN, COL_WHITE, 76u32) // City Bus #3!
+    uc_build_vehicle(mut b, -46.0f32, 6.0f32, 42.0f32, true, 2u32, COL_WHITE, UC_COL_BRIGHT_ORANGE, 76u32)
+    uc_build_vehicle(mut b, -32.0f32, 6.0f32, 42.0f32, true, 5u32, COL_DARK_BLUE, COL_WHITE, 77u32)       // Police Cruiser #2!
+    uc_build_vehicle(mut b, -18.0f32, 6.0f32, 42.0f32, true, 0u32, UC_COL_TAXI_YELLOW, COL_BLACK, 77u32)  // Hero Yellow Taxi #2!
+    uc_build_vehicle(mut b, -2.0f32,  6.0f32, 42.0f32, true, 4u32, COL_RED, COL_WHITE, 78u32)             // Fire Engine #2!
+    uc_build_vehicle(mut b, 18.0f32,  6.0f32, 42.0f32, true, 0u32, UC_COL_TAXI_YELLOW, COL_BLACK, 78u32)  // Yellow Taxi by Apex Spire!
+    uc_build_vehicle(mut b, 34.0f32,  6.0f32, 42.0f32, true, 3u32, COL_RED, COL_WHITE, 79u32)             // Hero City Bus #2!
+    uc_build_vehicle(mut b, 50.0f32,  6.0f32, 42.0f32, true, 1u32, COL_AZURE, COL_WHITE, 79u32)
+    uc_build_vehicle(mut b, 66.0f32,  6.0f32, 42.0f32, true, 2u32, COL_YELLOW, COL_BLUE, 80u32)
+    uc_build_vehicle(mut b, 82.0f32,  6.0f32, 42.0f32, true, 0u32, UC_COL_TAXI_YELLOW, COL_BLACK, 80u32)
+    uc_build_vehicle(mut b, 100.0f32, 6.0f32, 42.0f32, true, 1u32, COL_RED, COL_WHITE, 81u32)
+
+    let cid_vehicles_end: u32 = b.next_cid - 1u32
+
+    // =========================================================================
+    // 8. 32 BREAKABLE GLOWING STREETLAMPS, 6 TRAFFIC LIGHTS & 4 PROMENADE KIOSKS!
+    // =========================================================================
+    let cid_street_props_start: u32 = b.next_cid
+    for li in -8i32..8i32 {
+        let lx: f32 = li.to_f32() * 12.0f32 + 4.0f32
+        uc_build_streetlamp_dyn(mut b, lx, 6.24f32, 44.6f32, -1.0f32, 90u32)
+        uc_build_streetlamp_dyn(mut b, lx - 6.0f32, 6.24f32, 35.4f32, 1.0f32, 90u32)
+    }
+    uc_build_traffic_light(mut b, -10.2f32, 6.24f32, 44.6f32, -1.0f32, 91u32)
+    uc_build_traffic_light(mut b, 10.2f32,  6.24f32, 35.4f32, 1.0f32, 91u32)
+    uc_build_traffic_light(mut b, -36.0f32, 6.24f32, 44.6f32, -1.0f32, 91u32)
+    uc_build_traffic_light(mut b, 36.0f32,  6.24f32, 35.4f32, 1.0f32, 91u32)
+    uc_build_traffic_light(mut b, -64.0f32, 6.24f32, 44.6f32, -1.0f32, 91u32)
+    uc_build_traffic_light(mut b, 64.0f32,  6.24f32, 35.4f32, 1.0f32, 91u32)
+
+    // 4 Colorful Striped Waterfront Coffee & Newsstand Kiosks along Promenade!
+    uc_build_promenade_kiosk(mut b, -44.0f32, 6.0f32, 29.0f32, COL_RED, 92u32)
+    uc_build_promenade_kiosk(mut b, -16.0f32, 6.0f32, 29.0f32, UC_COL_BRIGHT_GREEN, 92u32)
+    uc_build_promenade_kiosk(mut b, 28.0f32,  6.0f32, 29.0f32, COL_BLUE, 92u32)
+    uc_build_promenade_kiosk(mut b, 52.0f32,  6.0f32, 29.0f32, UC_COL_BRIGHT_ORANGE, 92u32)
+
+    let cid_street_props_end: u32 = b.next_cid - 1u32
+    let street_life_dyn_bricks: u32 = b.dcnt - st_dyn_b0
+
+    // =========================================================================
+    // 9. STATIC TERRAIN, BOULEVARD PAVING, LIGHTHOUSE, TREES, FLOWERBEDS & 36 MINIFIGS!
+    // =========================================================================
+    uc_build_boulevard_and_terrain(mut b)
+
+    // Breakable lamps along Central Avenue up to Capitol Plaza.
+    for ci in 0i32..6i32 {
+        let cz: f32 = 52.0f32 + ci.to_f32() * 9.0f32
+        uc_build_avenue_lamp(mut b, -7.2f32, 6.24f32, cz)
+        uc_build_avenue_lamp(mut b, 7.2f32,  6.24f32, cz)
+    }
+
+    // Leave the exhibit and drawbridge approach clear of street furniture.
+    for bi in -9i32..9i32 {
+        let bx: f32 = bi.to_f32() * 12.0f32 + 4.0f32
+        if bx > -11.0f32 && bx < 25.0f32 { continue }
+        uc_add_bench(mut b, bx, 6.0f32, 26.8f32)
+        if bi < 7i32 {
+            uc_add_flowerbed(mut b, bx + 5.5f32, 6.0f32, 31.8f32)
+        }
+    }
+
+    // 16 Iconic Red Fire Hydrants along Boulevard Sidewalks!
+    for hi in -8i32..8i32 {
+        let hx: f32 = hi.to_f32() * 14.0f32 + 2.0f32
+        let hz: f32 = if (hi & 1i32) == 0i32 { 44.4f32 } else { 35.6f32 }
+        uc_add_hydrant(mut b, hx, 6.24f32, hz)
+    }
+
+    // 44 Layered-Plate LEGO Pine & Oak Trees across Promenade, Central Ave, Capitol & Headland!
+    for ti in -8i32..9i32 {
+        let tx: f32 = ti.to_f32() * 15.0f32 - 3.0f32
+        if tx > -22.0f32 && tx < 31.0f32 { continue }
+        uc_add_lego_tree(mut b, tx, 6.0f32, 28.5f32, 1.05f32 + (if (ti & 1i32) == 0i32 { 0.16f32 } else { 0.0f32 }), (ti & 1i32) == 0i32)
+    }
+    for ci in 0i32..10i32 {
+        let side: f32 = if (ci & 1i32) == 0i32 { -1.0f32 } else { 1.0f32 }
+        let row: i32 = ci / 2i32
+        uc_add_lego_tree(mut b, side * (16.0f32 + row.to_f32() * 4.5f32), 6.0f32, 94.0f32 + row.to_f32() * 8.0f32, 1.15f32, (ci % 3i32) == 0i32)
+    }
+    for si in 0i32..6i32 {
+        let zz: f32 = 56.0f32 + si.to_f32() * 8.0f32
+        uc_add_lego_tree(mut b, -8.5f32, 6.0f32, zz, 0.92f32, false)
+        uc_add_lego_tree(mut b, 8.5f32,  6.0f32, zz, 0.92f32, false)
+    }
+    uc_add_lego_tree(mut b, 134.0f32, 14.0f32, -2.0f32,  1.12f32, true)
+    uc_add_lego_tree(mut b, 152.0f32, 14.0f32, -2.0f32,  1.05f32, true)
+    uc_add_lego_tree(mut b, 138.0f32, 14.0f32, -18.0f32, 1.14f32, true)
+    uc_add_lego_tree(mut b, 150.0f32, 14.0f32, -16.0f32, 1.02f32, true)
+
+    // 36 Articulated LEGO Minifigures strolling along Shopfronts, Crosswalks & Waterfront Promenade!
+    let j_cols: Vec<u32> = [COL_RED, COL_BLUE, UC_COL_BRIGHT_GREEN, UC_COL_BRIGHT_ORANGE, COL_AZURE, UC_COL_DARK_RED, COL_WHITE, UC_COL_TAXI_YELLOW]
+    let p_cols: Vec<u32> = [COL_DARK_BLUE, COL_DBG, COL_BLACK, COL_BROWN, COL_BLUE, COL_DARK_TAN]
+    let h_cols: Vec<u32> = [COL_YELLOW, COL_RED, COL_BLACK, COL_BROWN, COL_WHITE, COL_BLUE]
+    for mi in 0i32..36i32 {
+        let u: f32 = mi.to_f32()
+        let mx: f32 = -62.0f32 + u * 3.7f32 + (if (mi & 1i32) == 0i32 { 0.6f32 } else { -0.5f32 })
+        let mz: f32 = if (mi % 3i32) == 0i32 {
+            45.1f32 // Window-shopping right beneath the striped shop awnings!
+        } else if (mi % 3i32) == 1i32 {
+            34.8f32 // Strolling along the Boulevard south sidewalk!
+        } else {
+            26.2f32 // Watching ships from outside the central exhibits.
+        }
+        if mz < 27.0f32 && mx > -12.0f32 && mx < 26.0f32 {
+            mx += 94.0f32
+        }
+        let my: f32 = if mz > 34.0f32 { 6.24f32 } else { 6.0f32 }
+        let jc: u32 = j_cols[(mi % 8i32).to_u64()]
+        let pc: u32 = p_cols[(mi % 6i32).to_u64()]
+        let hc: u32 = h_cols[(mi % 6i32).to_u64()]
+        uc_add_minifig(mut b, mx, my, mz, jc, pc, hc, (mi % 3i32) == 0i32)
+    }
+
+    let total_dyn: u32 = b.dcnt
+    let total_st: u32 = b.scnt
+    let total_all: u32 = total_dyn + total_st
+    let total_chunks: u32 = b.next_cid
+
+    let meta: UltraCityMeta = UltraCityMeta {
+        hero_downtown_bricks: hero_downtown_bricks,
+        capitol_bricks: capitol_bricks,
+        skyline_bricks: skyline_bricks,
+        bridge_and_cranes_bricks: bridge_and_cranes_bricks,
+        harbor_fleet_bricks: harbor_fleet_bricks,
+        street_life_dyn_bricks: street_life_dyn_bricks,
+        asteroid_bricks: asteroid_bricks,
+        total_dynamic_bricks: total_dyn,
+        total_static_bricks: total_st,
+        total_bricks: total_all,
+        cid_asteroid_root: UC_CID_ASTEROID_ROOT,
+        cid_asteroid_sub_start: UC_CID_ASTEROID_SUB_START,
+        cid_asteroid_sub_end: UC_CID_ASTEROID_SUB_END,
+        cid_hero_start: cid_hero_start,
+        cid_hero_end: cid_hero_end,
+        cid_capitol_start: cid_capitol_start,
+        cid_capitol_end: cid_capitol_end,
+        cid_skyline_start: cid_skyline_start,
+        cid_skyline_end: cid_skyline_end,
+        cid_bridge_start: cid_bridge_start,
+        cid_bridge_end: cid_bridge_end,
+        cid_ships_start: cid_ships_start,
+        cid_ships_end: cid_ships_end,
+        cid_vehicles_start: cid_vehicles_start,
+        cid_vehicles_end: cid_vehicles_end,
+        cid_street_props_start: cid_street_props_start,
+        cid_street_props_end: cid_street_props_end,
+        total_chunks: total_chunks,
+        building_count: b.building_count,
+        vehicle_count: b.vehicle_count,
+        minifig_count: b.minifig_count,
+        tree_count: b.tree_count,
+        lamp_count: b.lamp_count,
+        ship_count: b.ship_count,
+        bonds: b.bonds,
+        bonds_gpu: b.bonds_gpu,
+        cameras: ultra_city_camera_waypoints(),
+    }
+
+    let scene: SceneData = SceneData {
+        dynamic_bricks: b.dyn_buf,
+        chunks: b.cbuf,
+        chunk_count: total_chunks,
+        static_bricks: b.st_buf,
+        static_count: total_st,
+    }
+
+    UltraCityBundle {
+        scene: scene,
+        dynamic_count: total_dyn,
+        meta: meta,
+    }
+}
+
+pub fn build_ultra_city_scene() -> SceneData {
+    let bundle: UltraCityBundle = build_ultra_city_bundle()
+    bundle.scene
+}

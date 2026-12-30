@@ -1,0 +1,1869 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Everbrick v6.0</title>
+<meta name="description" content="Everbrick v6.0 — True 1:1 livable brick city, vehicles, raiders, volumetric brick explosions, physics, and solar system explorer.">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0e1821">
+<style>
+:root {
+  --ink: #f4f8fc;
+  --muted: #9eb4c4;
+  --glass: rgba(12, 22, 32, 0.78);
+  --glass-strong: rgba(12, 22, 32, 0.92);
+  --border: rgba(255, 255, 255, 0.15);
+  --border-hi: rgba(255, 214, 102, 0.62);
+  --accent: #ef4d2e;
+  --accent-hi: #ff6b4a;
+  --gold: #ffd45a;
+  --yellow: #f7c92a;
+  --cobalt: #2563eb;
+  --teal: #1fa39c;
+  --ok: #6ef0ae;
+  --danger: #ff5b5b;
+  --purple: #b86cff;
+  --shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+  --font-ui: "Rubik", "SF Pro Rounded", ui-rounded, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100vw;
+  height: 100dvh;
+  overflow: hidden;
+  background: #0b141c;
+  color: var(--ink);
+  font-family: var(--font-ui);
+  overscroll-behavior: none;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+#viewport {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100dvh;
+  display: block;
+  touch-action: none;
+  cursor: grab;
+  background: radial-gradient(circle at 50% 35%, #183145 0%, #0b141c 72%);
+}
+
+#viewport:active { cursor: grabbing; }
+
+/* HUD Layer */
+#hud {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding:
+    max(8px, env(safe-area-inset-top))
+    max(10px, env(safe-area-inset-right))
+    max(10px, env(safe-area-inset-bottom))
+    max(10px, env(safe-area-inset-left));
+}
+
+.hud-top {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.hud-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.hud-left, .hud-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+/* Brand Emblem Badge + Direct ./brand/ Link */
+.brand-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px 5px 7px;
+  border-radius: 13px;
+  background: var(--glass-strong);
+  border: 1px solid rgba(255, 212, 90, 0.32);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  font-weight: 800;
+  font-size: 13.5px;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  color: var(--ink);
+  text-decoration: none;
+  transition: transform 0.12s ease, border-color 0.15s ease;
+}
+
+.brand-pill:hover {
+  border-color: var(--gold);
+  transform: translateY(-1px);
+}
+
+.brand-emblem {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  display: block;
+}
+
+.brand-ver {
+  font-size: 10.5px;
+  font-weight: 800;
+  color: #0e1821;
+  background: linear-gradient(135deg, #ffe376, #f7c92a);
+  padding: 2px 6px;
+  border-radius: 999px;
+}
+
+.brand-kit-tag {
+  font-size: 10px;
+  font-weight: 700;
+  color: #8cc4ff;
+  opacity: 0.9;
+}
+
+/* Subtle Movie vs Engine Comparison Link Pill (iPad & Desktop) */
+.compare-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  min-height: 30px;
+  border-radius: 11px;
+  background: var(--glass);
+  border: 1px solid rgba(140, 196, 255, 0.28);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  font-size: 11px;
+  font-weight: 700;
+  color: #cfe8ff;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: transform 0.12s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.compare-pill:hover {
+  border-color: var(--gold);
+  color: #fff;
+  transform: translateY(-1px);
+}
+
+/* Mode Switcher */
+.mode-switcher {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 13px;
+  background: var(--glass-strong);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.mode-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #cde0ec;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1;
+  min-height: 30px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
+}
+
+.mode-btn:active { transform: scale(0.96); }
+.mode-btn:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
+
+.mode-btn[data-mode="0"][aria-pressed="true"] {
+  background: rgba(37, 99, 235, 0.42);
+  border-color: rgba(125, 195, 255, 0.65);
+  color: #e6f3ff;
+}
+
+.mode-btn[data-mode="1"][aria-pressed="true"] {
+  background: rgba(24, 154, 91, 0.42);
+  border-color: rgba(110, 240, 174, 0.65);
+  color: #e6fff2;
+}
+
+.mode-btn[data-mode="2"][aria-pressed="true"] {
+  background: linear-gradient(180deg, rgba(239, 77, 46, 0.85), rgba(185, 38, 18, 0.9));
+  border-color: rgba(255, 212, 90, 0.72);
+  color: #fff;
+}
+
+/* Joyful Live Kid Gameplay HUD Strip */
+.kid-strip {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 13px;
+  background: var(--glass-strong);
+  border: 1px solid rgba(255, 214, 102, 0.25);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  font-size: 12.5px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.kid-strip::-webkit-scrollbar { display: none; }
+
+.kid-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.kid-badge.hp { color: #ff8585; }
+.kid-badge.hp.low { color: #ff4242; animation: pulse-hp 0.7s ease-in-out infinite alternate; }
+.kid-badge.coins { color: #ffd95c; }
+.kid-badge.score { color: #7ef0e8; }
+.kid-badge.enemies { color: #ff9c6e; }
+
+.kid-combo {
+  font-size: 11px;
+  font-weight: 800;
+  color: #0e1821;
+  background: var(--gold);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.mission-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(31, 163, 156, 0.24);
+  border: 1px solid rgba(110, 240, 174, 0.4);
+  color: #d9fff0;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+@keyframes pulse-hp {
+  from { transform: scale(1); }
+  to { transform: scale(1.08); }
+}
+
+/* Telemetry Pill */
+.telemetry-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 12px;
+  background: var(--glass);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.telemetry-pill::-webkit-scrollbar { display: none; }
+
+.stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.stat-label {
+  color: var(--muted);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.stat-val {
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-weight: 700;
+}
+
+.stat-val.zone { font-family: var(--font-ui); color: var(--gold); }
+.stat-val.bricks { color: var(--ok); }
+.stat-val.detail { color: var(--gold); }
+.stat-val.target { color: #7ef0e8; }
+
+.stat-sep {
+  width: 1px;
+  height: 12px;
+  background: rgba(255, 255, 255, 0.14);
+  flex: none;
+}
+
+/* Action Buttons */
+.hud-btn {
+  pointer-events: auto;
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--glass-strong);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1;
+  min-height: 34px;
+  padding: 7px 11px;
+  border-radius: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  transition: transform 0.1s ease, background-color 0.15s ease, border-color 0.15s ease;
+  white-space: nowrap;
+}
+
+.hud-btn:hover { background: rgba(28, 48, 64, 0.94); border-color: rgba(255, 255, 255, 0.3); }
+.hud-btn:active { transform: scale(0.95); }
+
+.hud-btn.blast {
+  background: linear-gradient(180deg, rgba(239, 77, 46, 0.92), rgba(196, 48, 22, 0.94));
+  border-color: rgba(255, 212, 90, 0.55);
+  color: #fff;
+}
+.hud-btn.blast.firing {
+  transform: scale(0.93);
+  box-shadow: 0 0 0 3px rgba(255, 212, 90, 0.6), var(--shadow);
+}
+
+.hud-btn.ride[aria-pressed="true"] {
+  background: linear-gradient(180deg, rgba(24, 154, 91, 0.92), rgba(16, 114, 68, 0.95));
+  border-color: rgba(110, 240, 174, 0.72);
+  color: #fff;
+}
+
+.hud-btn.wave {
+  background: rgba(155, 77, 232, 0.36);
+  border-color: rgba(196, 138, 255, 0.55);
+}
+
+.hud-btn.fly[aria-pressed="true"] {
+  background: rgba(31, 163, 156, 0.88);
+  border-color: rgba(126, 240, 232, 0.55);
+  color: #fff;
+}
+
+/* 9-Destination Quick-Warp Bar & Perf Strip */
+.hud-subrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.warp-bar {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--glass);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  overflow-x: auto;
+  scrollbar-width: none;
+  max-width: 100%;
+}
+
+.warp-bar::-webkit-scrollbar { display: none; }
+
+.warp-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.06);
+  color: #d6e6f0;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  min-height: 28px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: none;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.warp-btn .warp-idx { font-family: var(--font-mono); font-size: 10px; color: var(--muted); }
+.warp-btn:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
+.warp-btn[aria-pressed="true"] {
+  background: rgba(255, 212, 90, 0.22);
+  border-color: var(--border-hi);
+  color: var(--gold);
+}
+.warp-btn[aria-pressed="true"] .warp-idx { color: var(--gold); }
+
+.perf-strip {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 8px;
+  border-radius: 12px;
+  background: var(--glass);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.perf-strip::-webkit-scrollbar { display: none; }
+
+.fps-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+.fps-pill {
+  appearance: none;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.06);
+  color: #cfe0eb;
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  min-height: 26px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: none;
+}
+
+.fps-pill:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
+.fps-pill[aria-pressed="true"] {
+  background: rgba(31, 163, 156, 0.34);
+  border-color: rgba(110, 240, 174, 0.55);
+  color: var(--ok);
+}
+.fps-pill[data-fps="0"][aria-pressed="true"] {
+  background: rgba(255, 212, 90, 0.22);
+  border-color: var(--border-hi);
+  color: var(--gold);
+}
+
+.detail-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.detail-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.detail-readout {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--gold);
+  min-width: 38px;
+  text-align: right;
+}
+
+.detail-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: clamp(76px, 11vw, 122px);
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(31, 163, 156, 0.45), rgba(255, 212, 90, 0.65));
+  outline: none;
+  cursor: pointer;
+  touch-action: pan-x;
+}
+
+.detail-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--gold);
+  border: 2px solid #0e1821;
+  box-shadow: 0 0 0 2px rgba(255, 212, 90, 0.35), 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+
+.detail-slider::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--gold);
+  border: 2px solid #0e1821;
+}
+
+/* Crosshair */
+#crosshair {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  width: 16px;
+  height: 16px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 5;
+  opacity: 0.72;
+}
+
+#crosshair::before, #crosshair::after {
+  content: "";
+  position: absolute;
+  background: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.75);
+  border-radius: 1px;
+}
+
+#crosshair::before { top: 7px; left: 0; width: 16px; height: 2px; }
+#crosshair::after { left: 7px; top: 0; width: 2px; height: 16px; }
+
+/* Bottom HUD: Big iPad 12-Tool Dock + Touch Pads & Action Cluster */
+.hud-bottom {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  pointer-events: none;
+}
+
+.bottom-play-row {
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  pointer-events: none;
+}
+
+/* 12-Tool Finger-Friendly Dock */
+.tool-dock-wrap {
+  pointer-events: auto;
+  max-width: min(100%, 860px);
+  padding: 5px;
+  border-radius: 16px;
+  background: var(--glass-strong);
+  border: 1.5px solid rgba(255, 214, 102, 0.28);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tool-dock-wrap::-webkit-scrollbar { display: none; }
+
+.tool-dock {
+  display: flex;
+  align-items: stretch;
+  gap: 5px;
+}
+
+.tool-btn {
+  appearance: none;
+  border: 1.5px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e4f0f8;
+  font-family: var(--font-ui);
+  min-width: 60px;
+  min-height: 54px;
+  padding: 6px 7px;
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  cursor: pointer;
+  flex: none;
+  transition: transform 0.1s ease, background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.tool-btn:hover { background: rgba(255, 255, 255, 0.14); }
+.tool-btn:active { transform: scale(0.94); }
+
+.tool-btn .tool-emoji { font-size: 20px; line-height: 1; }
+.tool-btn .tool-name { font-size: 10px; font-weight: 800; line-height: 1.1; white-space: nowrap; }
+
+.tool-btn[aria-pressed="true"] {
+  background: linear-gradient(180deg, rgba(255, 212, 90, 0.30), rgba(239, 77, 46, 0.28));
+  border-color: var(--gold);
+  color: #fff;
+  box-shadow: 0 0 0 2px rgba(255, 212, 90, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  transform: translateY(-2px);
+}
+
+.tool-btn[data-chaos-only="true"] {
+  border-color: rgba(184, 108, 255, 0.32);
+  background: rgba(152, 66, 232, 0.16);
+}
+
+.tool-btn[data-chaos-only="true"][aria-pressed="true"] {
+  background: linear-gradient(180deg, rgba(184, 108, 255, 0.45), rgba(239, 77, 46, 0.42));
+  border-color: #e4b5ff;
+}
+
+.desktop-hints {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(12, 22, 32, 0.7);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  font-size: 11px;
+  font-weight: 600;
+  color: #cfe0eb;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.desktop-hints kbd {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 1.5px 5px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.13);
+  color: var(--gold);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+}
+
+/* iPad / Touch Controls */
+.touch-controls {
+  display: none;
+  width: 100%;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  pointer-events: none;
+}
+
+@media (pointer: coarse) {
+  .desktop-hints { display: none; }
+  .touch-controls { display: flex; }
+}
+
+body.is-touch .desktop-hints { display: none; }
+body.is-touch .touch-controls { display: flex; }
+
+.pad-group {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  pointer-events: none;
+}
+
+.right-touch-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.thumb-actions {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.thumb-btn {
+  appearance: none;
+  border: 2px solid rgba(255, 255, 255, 0.28);
+  background: rgba(14, 24, 33, 0.8);
+  color: #fff;
+  font-family: var(--font-ui);
+  font-weight: 800;
+  border-radius: 16px;
+  min-height: 52px;
+  padding: 8px 14px;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  touch-action: manipulation;
+  transition: transform 0.08s ease;
+}
+
+.thumb-btn:active { transform: scale(0.93); }
+
+.thumb-btn.use-tool {
+  min-width: 118px;
+  min-height: 58px;
+  font-size: 14.5px;
+  background: linear-gradient(180deg, #ff7048, #df3d1c);
+  border-color: var(--gold);
+  box-shadow: 0 0 0 2px rgba(255, 212, 90, 0.35), 0 10px 26px rgba(239, 77, 46, 0.45);
+}
+
+.thumb-btn.ride-btn[aria-pressed="true"] {
+  background: linear-gradient(180deg, #21b870, #14804c);
+  border-color: var(--ok);
+}
+
+.thumb-btn.fly-btn[aria-pressed="true"] {
+  background: rgba(31, 163, 156, 0.9);
+  border-color: #7ef0e8;
+}
+
+.touch-pad {
+  pointer-events: auto;
+  position: relative;
+  width: clamp(114px, 22vw, 140px);
+  height: clamp(114px, 22vw, 140px);
+  border-radius: 50%;
+  background: rgba(14, 24, 33, 0.46);
+  border: 2px solid rgba(255, 255, 255, 0.24);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.touch-pad-label {
+  position: absolute;
+  bottom: 10px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.62);
+  pointer-events: none;
+}
+
+.touch-knob {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, rgba(255, 255, 255, 0.78), rgba(255, 255, 255, 0.26));
+  border: 1.5px solid rgba(255, 255, 255, 0.55);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  transform: translate(0, 0);
+  pointer-events: none;
+  will-change: transform;
+}
+
+.touch-lift {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lift-btn {
+  appearance: none;
+  width: 50px;
+  height: 50px;
+  border-radius: 14px;
+  border: 1.5px solid rgba(255, 255, 255, 0.26);
+  background: rgba(14, 24, 33, 0.68);
+  color: #fff;
+  font-size: 16px;
+  font-weight: 800;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  touch-action: none;
+}
+
+.lift-btn:active, .lift-btn.active {
+  background: rgba(31, 163, 156, 0.88);
+  border-color: var(--gold);
+}
+
+/* Loading & Graceful Error Overlays */
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: radial-gradient(circle at 50% 35%, rgba(20, 42, 60, 0.94), rgba(10, 18, 26, 0.98));
+  transition: opacity 0.28s ease, visibility 0.28s ease;
+}
+
+.overlay.hidden { opacity: 0; visibility: hidden; pointer-events: none; }
+
+.overlay-card {
+  width: min(440px, 100%);
+  padding: 24px;
+  border-radius: 18px;
+  background: rgba(16, 29, 40, 0.95);
+  border: 1px solid rgba(255, 214, 102, 0.28);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.55);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.spinner-logo {
+  width: 58px;
+  height: 58px;
+  animation: brick-bob 1.2s ease-in-out infinite;
+}
+
+@keyframes brick-bob {
+  0%, 100% { transform: translateY(0px) rotate(-3deg); }
+  50% { transform: translateY(-6px) rotate(3deg); }
+}
+
+.overlay-card h1, .overlay-card h2 {
+  margin: 0;
+  font-size: 21px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+
+.overlay-card p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.error-detail {
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 110, 88, 0.35);
+  color: #ffb8aa;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  text-align: left;
+  word-break: break-word;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.retry-btn {
+  appearance: none;
+  border: 1px solid rgba(255, 212, 90, 0.55);
+  background: var(--accent);
+  color: #fff;
+  font-family: var(--font-ui);
+  font-size: 13.5px;
+  font-weight: 800;
+  padding: 10px 18px;
+  border-radius: 11px;
+  cursor: pointer;
+}
+
+.retry-btn:hover { background: var(--accent-hi); }
+
+@media (max-width: 720px) {
+  .brand-pill { padding: 4px 8px 4px 6px; font-size: 12.5px; }
+  .brand-kit-tag { display: none; }
+  .compare-pill { display: none; }
+  .telemetry-pill { display: none; }
+  .mode-btn { padding: 5px 8px; font-size: 11px; min-height: 28px; }
+  .kid-strip { padding: 4px 8px; font-size: 11.5px; gap: 6px; }
+  .hud-btn { padding: 6px 8px; font-size: 11px; min-height: 32px; }
+  .hud-btn .btn-text { display: none; }
+  .hud-btn.blast .btn-text, .hud-btn.ride .btn-text { display: inline; }
+  .tool-btn { min-width: 54px; min-height: 48px; padding: 5px 6px; }
+  .tool-btn .tool-emoji { font-size: 18px; }
+  .thumb-btn { min-height: 46px; padding: 6px 11px; font-size: 12px; }
+  .thumb-btn.use-tool { min-width: 96px; min-height: 50px; font-size: 13px; }
+}
+</style>
+</head>
+<body>
+<canvas id="viewport" aria-label="Everbrick v6.0 3D Open World"></canvas>
+<div id="crosshair" aria-hidden="true"></div>
+
+<div id="hud">
+  <div class="hud-top">
+    <div class="hud-row">
+      <div class="hud-left">
+        <a class="brand-pill" href="./brand/" target="_blank" rel="noopener" title="Open Everbrick Brand Kit">
+          <svg class="brand-emblem" viewBox="0 0 256 256" aria-hidden="true">
+            <defs>
+              <linearGradient id="ebTop" x1="15%" y1="10%" x2="85%" y2="90%">
+                <stop offset="0%" stop-color="#FFE885"/><stop offset="60%" stop-color="#F7C92A"/><stop offset="100%" stop-color="#EAB308"/>
+              </linearGradient>
+              <linearGradient id="ebLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#F2BD1A"/><stop offset="100%" stop-color="#CE9206"/>
+              </linearGradient>
+              <linearGradient id="ebRight" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#DF9E0A"/><stop offset="100%" stop-color="#B57804"/>
+              </linearGradient>
+              <linearGradient id="ebOrbit" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#1D63ED"/><stop offset="50%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#189A5B"/>
+              </linearGradient>
+            </defs>
+            <g stroke="#091124" stroke-width="5" stroke-linejoin="round">
+              <polygon points="64,170 128,207 128,224 64,187" fill="#2563EB"/>
+              <polygon points="128,207 192,170 192,187 128,224" fill="#1D4ED8"/>
+              <polygon points="64,108 128,145 128,207 64,170" fill="url(#ebLeft)"/>
+              <polygon points="128,145 192,108 192,170 128,207" fill="url(#ebRight)"/>
+              <polygon points="128,71 192,108 128,145 64,108" fill="url(#ebTop)"/>
+            </g>
+            <g fill="#FDE047" stroke="#091124" stroke-width="4.5">
+              <ellipse cx="128" cy="78" rx="16" ry="9.5"/>
+              <ellipse cx="96" cy="96" rx="16" ry="9.5"/>
+              <ellipse cx="160" cy="96" rx="16" ry="9.5"/>
+              <ellipse cx="128" cy="114" rx="16" ry="9.5"/>
+            </g>
+            <g transform="rotate(-17 128 134)">
+              <path d="M 232 134 A 104 34 0 0 1 24 134" fill="none" stroke="url(#ebOrbit)" stroke-width="11" stroke-linecap="round"/>
+              <circle cx="214" cy="146" r="11" fill="#E32929" stroke="#091124" stroke-width="4"/>
+            </g>
+          </svg>
+          <span>Everbrick</span>
+          <span class="brand-ver">v6.0</span>
+          <span class="brand-kit-tag">Brand</span>
+        </a>
+
+        <a class="compare-pill" href="./brand/compare.html" target="_blank" rel="noopener" title="Movie Reference vs Live Engine">
+          <span aria-hidden="true">🎬</span><span>Movie vs Engine</span>
+        </a>
+
+        <div class="mode-switcher" id="mode-switcher" role="group" aria-label="Game Mode">
+          <button type="button" class="mode-btn" data-mode="0" aria-pressed="false">🛡️ Survival</button>
+          <button type="button" class="mode-btn" data-mode="1" aria-pressed="true">🧱 Creative</button>
+          <button type="button" class="mode-btn" data-mode="2" aria-pressed="false">🔥 Chaos Arena</button>
+        </div>
+
+        <div class="kid-strip" id="kid-strip" aria-live="polite" aria-label="Player Gameplay Stats">
+          <span class="kid-badge hp" id="hud-hp-wrap">❤️ <span id="hud-hp">100</span></span>
+          <span class="stat-sep" aria-hidden="true"></span>
+          <span class="kid-badge coins">🪙 <span id="hud-coins">0</span></span>
+          <span class="stat-sep" aria-hidden="true"></span>
+          <span class="kid-badge score">⭐ <span id="hud-score">0</span> <span class="kid-combo" id="hud-combo">x1</span></span>
+          <span class="stat-sep" aria-hidden="true"></span>
+          <span class="kid-badge enemies">👾 <span id="hud-enemies">8</span></span>
+          <span class="mission-pill" id="hud-mission">🎯 Collect Studs 0/5</span>
+        </div>
+      </div>
+
+      <div class="hud-actions">
+        <button type="button" class="hud-btn ride" id="btn-ride" aria-pressed="false" title="Enter / Steal / Exit nearest Vehicle (V)">
+          <span aria-hidden="true">🚗</span><span class="btn-text" id="ride-label">Enter/Exit</span>
+        </button>
+        <button type="button" class="hud-btn wave" id="btn-wave" title="Spawn Raider Wave (N)">
+          <span aria-hidden="true">👾</span><span class="btn-text">Wave!</span>
+        </button>
+        <button type="button" class="hud-btn blast" id="btn-blast" title="Mega Brick Explosion (X)">
+          <span aria-hidden="true">💥</span><span class="btn-text">Boom!</span>
+        </button>
+        <button type="button" class="hud-btn fly" id="btn-fly" aria-pressed="true" title="Toggle Fly / Walk mode (F)">
+          <span id="fly-icon" aria-hidden="true">🚀</span><span class="btn-text" id="fly-label">Fly</span>
+        </button>
+        <button type="button" class="hud-btn" id="btn-sound" aria-pressed="true" title="Toggle Retro SFX">
+          <span id="sound-icon" aria-hidden="true">🔊</span>
+        </button>
+        <button type="button" class="hud-btn" id="btn-fs" title="Toggle Fullscreen">
+          <span aria-hidden="true">📷</span><span class="btn-text">Full</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="hud-subrow">
+      <nav class="warp-bar" id="warp-bar" aria-label="Quick-Warp Destinations"></nav>
+
+      <div class="hud-left">
+        <div class="telemetry-pill" aria-live="polite">
+          <span class="stat"><span class="stat-val zone" id="stat-zone">Metropolis</span></span>
+          <span class="stat-sep" aria-hidden="true"></span>
+          <span class="stat"><span class="stat-label">Alt</span><span class="stat-val" id="stat-alt">0m</span></span>
+          <span class="stat-sep" aria-hidden="true"></span>
+          <span class="stat"><span class="stat-label">G</span><span class="stat-val" id="stat-g">1.00</span></span>
+          <span class="stat-sep" aria-hidden="true"></span>
+          <span class="stat"><span class="stat-label">FPS</span><span class="stat-val" id="stat-fps">--</span></span>
+          <span class="stat-sep" aria-hidden="true"></span>
+          <span class="stat"><span class="stat-label">Target</span><span class="stat-val target" id="stat-target">Auto 120</span></span>
+          <span class="stat-sep" aria-hidden="true"></span>
+          <span class="stat"><span class="stat-label">Detail</span><span class="stat-val detail" id="stat-detail">1.00×</span></span>
+          <span class="stat-sep" aria-hidden="true"></span>
+          <span class="stat"><span class="stat-label">1:1 Bricks</span><span class="stat-val bricks" id="stat-bricks">0</span></span>
+        </div>
+
+        <div class="perf-strip" id="perf-strip" role="group" aria-label="Dynamic FPS and Detail Controls">
+          <div class="fps-pills" id="fps-pills" role="group" aria-label="Target FPS Mode">
+            <button type="button" class="fps-pill" data-fps="60" aria-pressed="false">Auto 60</button>
+            <button type="button" class="fps-pill" data-fps="120" aria-pressed="true">Auto 120</button>
+            <button type="button" class="fps-pill" data-fps="200" aria-pressed="false">Auto 200</button>
+            <button type="button" class="fps-pill" data-fps="0" aria-pressed="false">Manual</button>
+          </div>
+          <span class="stat-sep" aria-hidden="true"></span>
+          <div class="detail-control">
+            <label class="detail-label" for="detail-slider">Detail <span class="detail-readout" id="detail-readout">1.00×</span></label>
+            <input type="range" id="detail-slider" class="detail-slider" min="0.20" max="3.50" step="0.05" value="1.00" aria-label="Dynamic Detail Scale">
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="hud-bottom">
+    <div class="touch-controls" aria-label="iPad and Touch Controls">
+      <div class="pad-group">
+        <div class="touch-pad" id="pad-move" role="application" aria-label="Move and Drive Joystick">
+          <div class="touch-knob" id="knob-move"></div>
+          <span class="touch-pad-label">Move</span>
+        </div>
+      </div>
+
+      <div class="right-touch-stack">
+        <div class="thumb-actions" role="group" aria-label="Quick Thumb Actions">
+          <button type="button" class="thumb-btn ride-btn" id="touch-btn-ride" aria-pressed="false">🚗 RIDE</button>
+          <button type="button" class="thumb-btn fly-btn" id="touch-btn-fly" aria-pressed="true">🚀 FLY</button>
+          <button type="button" class="thumb-btn use-tool" id="touch-btn-use">⚡ <span id="touch-use-label">USE TOOL</span></button>
+        </div>
+        <div class="pad-group">
+          <div class="touch-lift">
+            <button type="button" class="lift-btn" id="btn-up" aria-label="Ascend or Boost">▲</button>
+            <button type="button" class="lift-btn" id="btn-down" aria-label="Descend">▼</button>
+          </div>
+          <div class="touch-pad" id="pad-look" role="application" aria-label="Look and Steer Pad">
+            <div class="touch-knob" id="knob-look"></div>
+            <span class="touch-pad-label">Look</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="tool-dock-wrap" aria-label="12-Tool Action Dock">
+      <div class="tool-dock" id="tool-dock" role="toolbar" aria-label="Tools"></div>
+    </div>
+
+    <div class="desktop-hints" aria-label="Desktop Controls">
+      <span><kbd>WASD</kbd> Move/Drive</span>
+      <span><kbd>Click</kbd>/<kbd>B</kbd> Use Tool</span>
+      <span><kbd>V</kbd> Ride Vehicle</span>
+      <span><kbd>N</kbd> Wave</span>
+      <span><kbd>X</kbd> Mega Boom</span>
+      <span><kbd>F</kbd> Fly/Walk</span>
+      <span><kbd>[</kbd><kbd>]</kbd> Tool</span>
+      <span><kbd>0</kbd>–<kbd>8</kbd> Warp</span>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="loading-overlay" role="status" aria-live="polite">
+  <div class="overlay-card">
+    <svg class="spinner-logo" viewBox="0 0 256 256" aria-hidden="true">
+      <g stroke="#091124" stroke-width="5" stroke-linejoin="round">
+        <polygon points="64,170 128,207 128,224 64,187" fill="#2563EB"/>
+        <polygon points="128,207 192,170 192,187 128,224" fill="#1D4ED8"/>
+        <polygon points="64,108 128,145 128,207 64,170" fill="#F2BD1A"/>
+        <polygon points="128,145 192,108 192,170 128,207" fill="#DF9E0A"/>
+        <polygon points="128,71 192,108 128,145 64,108" fill="#FFE476"/>
+      </g>
+      <g fill="#FDE047" stroke="#091124" stroke-width="4.5">
+        <ellipse cx="128" cy="78" rx="16" ry="9.5"/>
+        <ellipse cx="96" cy="96" rx="16" ry="9.5"/>
+        <ellipse cx="160" cy="96" rx="16" ry="9.5"/>
+        <ellipse cx="128" cy="114" rx="16" ry="9.5"/>
+      </g>
+    </svg>
+    <h1>Everbrick v6.0</h1>
+    <p id="loading-status">Starting unified WebGL2 &amp; WebAssembly world engine…</p>
+  </div>
+</div>
+
+<div class="overlay hidden" id="error-overlay" role="alert">
+  <div class="overlay-card">
+    <h2>Unable to Start Everbrick v6.0</h2>
+    <p id="error-summary">Your browser could not initialize WebGL2 or the WebAssembly engine.</p>
+    <pre class="error-detail" id="error-detail"></pre>
+    <button type="button" class="retry-btn" id="btn-retry">Reload Engine</button>
+  </div>
+</div>
+
+<script type="module">
+import { mountUnifiedEngine, TOOLS, MISSIONS } from './js/blood_gpu_canvas.js';
+
+const ZONES = [
+  { id: 0, label: 'Metropolis' },
+  { id: 1, label: 'Vitruvian' },
+  { id: 2, label: 'Harbor Bridge' },
+  { id: 3, label: 'Spaceport' },
+  { id: 4, label: 'Alpine' },
+  { id: 5, label: 'Pyramids' },
+  { id: 6, label: 'Orbit' },
+  { id: 7, label: 'Moon' },
+  { id: 8, label: 'Solar System' }
+];
+
+const canvas = document.getElementById('viewport');
+const warpBar = document.getElementById('warp-bar');
+const modeSwitcher = document.getElementById('mode-switcher');
+const toolDock = document.getElementById('tool-dock');
+const hudHpWrap = document.getElementById('hud-hp-wrap');
+const hudHp = document.getElementById('hud-hp');
+const hudCoins = document.getElementById('hud-coins');
+const hudScore = document.getElementById('hud-score');
+const hudCombo = document.getElementById('hud-combo');
+const hudEnemies = document.getElementById('hud-enemies');
+const hudMission = document.getElementById('hud-mission');
+const statZone = document.getElementById('stat-zone');
+const statAlt = document.getElementById('stat-alt');
+const statG = document.getElementById('stat-g');
+const statFps = document.getElementById('stat-fps');
+const statTarget = document.getElementById('stat-target');
+const statDetail = document.getElementById('stat-detail');
+const statBricks = document.getElementById('stat-bricks');
+const fpsPills = document.getElementById('fps-pills');
+const detailSlider = document.getElementById('detail-slider');
+const detailReadout = document.getElementById('detail-readout');
+const btnRide = document.getElementById('btn-ride');
+const rideLabel = document.getElementById('ride-label');
+const btnWave = document.getElementById('btn-wave');
+const btnBlast = document.getElementById('btn-blast');
+const btnFly = document.getElementById('btn-fly');
+const flyIcon = document.getElementById('fly-icon');
+const flyLabel = document.getElementById('fly-label');
+const btnSound = document.getElementById('btn-sound');
+const soundIcon = document.getElementById('sound-icon');
+const btnFs = document.getElementById('btn-fs');
+const touchBtnRide = document.getElementById('touch-btn-ride');
+const touchBtnFly = document.getElementById('touch-btn-fly');
+const touchBtnUse = document.getElementById('touch-btn-use');
+const touchUseLabel = document.getElementById('touch-use-label');
+const btnUp = document.getElementById('btn-up');
+const btnDown = document.getElementById('btn-down');
+const padMove = document.getElementById('pad-move');
+const knobMove = document.getElementById('knob-move');
+const padLook = document.getElementById('pad-look');
+const knobLook = document.getElementById('knob-look');
+const loadingOverlay = document.getElementById('loading-overlay');
+const loadingStatus = document.getElementById('loading-status');
+const errorOverlay = document.getElementById('error-overlay');
+const errorSummary = document.getElementById('error-summary');
+const errorDetail = document.getElementById('error-detail');
+const btnRetry = document.getElementById('btn-retry');
+
+let engineHandle = null;
+let rafId = 0;
+let activeZone = 0;
+let gameMode = 1; // 0=Survival, 1=Creative, 2=Chaos Arena
+let activeTool = 4; // Start on Blaster for instant kid fun!
+let flyMode = true;
+let soundOn = true;
+let disposed = false;
+let sliderDragging = false;
+const isPhoneDevice = /iPhone|Android.*Mobile/i.test(navigator.userAgent || '');
+const defaultTargetFps = isPhoneDevice ? 60 : 120;
+
+const keys = new Set();
+const pointerLook = { active: false, id: null, startX: 0, startY: 0, lastX: 0, lastY: 0, startTime: 0, moved: false };
+const moveStick = { id: null, cx: 0, cy: 0, radius: 44, x: 0, y: 0 };
+const lookStick = { id: null, cx: 0, cy: 0, radius: 44, x: 0, y: 0 };
+const liftState = { up: false, down: false };
+const inputVec = new Float64Array(12);
+let pendingYaw = 0;
+let pendingPitch = 0;
+let pendingModeReq = -1;
+let pendingFire = 0;
+
+function showError(summary, err) {
+  loadingOverlay.classList.add('hidden');
+  errorSummary.textContent = summary;
+  errorDetail.textContent = err instanceof Error ? (err.message || String(err)) : String(err || 'Unknown error');
+  errorOverlay.classList.remove('hidden');
+}
+
+function buildWarpBar() {
+  const frag = document.createDocumentFragment();
+  for (const z of ZONES) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'warp-btn';
+    btn.dataset.zone = String(z.id);
+    btn.setAttribute('aria-pressed', z.id === activeZone ? 'true' : 'false');
+    btn.innerHTML = `<span class="warp-idx">${z.id}</span><span>${z.label}</span>`;
+    btn.addEventListener('click', () => triggerWarp(z.id));
+    frag.appendChild(btn);
+  }
+  warpBar.appendChild(frag);
+}
+
+function buildToolDock() {
+  const frag = document.createDocumentFragment();
+  for (const t of TOOLS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'tool-btn';
+    btn.dataset.tool = String(t.id);
+    if (t.chaosOnly) btn.dataset.chaosOnly = 'true';
+    btn.setAttribute('aria-pressed', t.id === activeTool ? 'true' : 'false');
+    btn.innerHTML = `<span class="tool-emoji" aria-hidden="true">${t.icon}</span><span class="tool-name">${t.label}</span>`;
+    btn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    btn.addEventListener('click', () => selectToolUI(t.id));
+    frag.appendChild(btn);
+  }
+  toolDock.appendChild(frag);
+  syncModeAndToolsUI();
+}
+
+function syncModeAndToolsUI() {
+  for (const btn of modeSwitcher.querySelectorAll('.mode-btn')) {
+    btn.setAttribute('aria-pressed', Number(btn.dataset.mode) === gameMode ? 'true' : 'false');
+  }
+  const isSurvival = gameMode === 0;
+  if (isSurvival && activeTool >= 9) {
+    activeTool = 0;
+    if (engineHandle) engineHandle.selectTool(0);
+  }
+  for (const btn of toolDock.querySelectorAll('.tool-btn')) {
+    const id = Number(btn.dataset.tool);
+    const hideChaos = isSurvival && btn.dataset.chaosOnly === 'true';
+    btn.style.display = hideChaos ? 'none' : '';
+    btn.hidden = hideChaos;
+    btn.setAttribute('aria-pressed', id === activeTool ? 'true' : 'false');
+  }
+  const cur = TOOLS[activeTool] || TOOLS[0];
+  touchUseLabel.textContent = `${cur.icon} ${cur.label.toUpperCase()}`;
+}
+
+function setGameModeUI(nextMode) {
+  gameMode = Math.max(0, Math.min(2, nextMode | 0));
+  if (engineHandle) {
+    engineHandle.unlockAudio();
+    engineHandle.setGameMode(gameMode);
+  }
+  syncModeAndToolsUI();
+}
+
+function selectToolUI(toolId) {
+  const id = Math.max(0, Math.min(11, toolId | 0));
+  if (gameMode === 0 && id >= 9) return;
+  activeTool = id;
+  if (engineHandle) {
+    engineHandle.unlockAudio();
+    engineHandle.selectTool(id);
+  }
+  syncModeAndToolsUI();
+}
+
+function cycleTool(delta) {
+  const maxAllowed = gameMode === 0 ? 9 : TOOLS.length;
+  const next = (activeTool + delta + maxAllowed) % maxAllowed;
+  selectToolUI(next);
+}
+
+function triggerUseTool() {
+  if (!engineHandle) return;
+  engineHandle.unlockAudio();
+  engineHandle.useActiveTool(activeTool);
+}
+
+function triggerMegaBoom() {
+  btnBlast.classList.add('firing');
+  window.setTimeout(() => btnBlast.classList.remove('firing'), 150);
+  pendingFire = 1;
+  if (engineHandle) {
+    engineHandle.unlockAudio();
+    engineHandle.triggerMegaExplosion(28.0, 18.0);
+  }
+}
+
+function triggerToggleVehicle() {
+  if (!engineHandle) return;
+  engineHandle.unlockAudio();
+  engineHandle.toggleVehicle();
+}
+
+function triggerSpawnWave() {
+  if (!engineHandle) return;
+  engineHandle.unlockAudio();
+  engineHandle.spawnEnemyWave(gameMode === 2 ? 24 : 8);
+}
+
+function setActiveZoneUI(id) {
+  activeZone = id;
+  for (const btn of warpBar.querySelectorAll('.warp-btn')) {
+    btn.setAttribute('aria-pressed', Number(btn.dataset.zone) === id ? 'true' : 'false');
+  }
+  const zone = ZONES[id];
+  if (zone) statZone.textContent = zone.label;
+}
+
+function triggerWarp(id) {
+  if (id < 0 || id >= ZONES.length) return;
+  setActiveZoneUI(id);
+  if (engineHandle && typeof engineHandle.warpTo === 'function') {
+    engineHandle.warpTo(id);
+  }
+}
+
+function setFlyMode(next) {
+  flyMode = Boolean(next);
+  pendingModeReq = flyMode ? 1 : 0;
+  btnFly.setAttribute('aria-pressed', flyMode ? 'true' : 'false');
+  touchBtnFly.setAttribute('aria-pressed', flyMode ? 'true' : 'false');
+  flyIcon.textContent = flyMode ? '🚀' : '🚶';
+  flyLabel.textContent = flyMode ? 'Fly' : 'Walk';
+  touchBtnFly.textContent = flyMode ? '🚀 FLY' : '🚶 WALK';
+}
+
+function toggleSound() {
+  soundOn = !soundOn;
+  btnSound.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
+  soundIcon.textContent = soundOn ? '🔊' : '🔇';
+  if (engineHandle) engineHandle.setAudioEnabled(soundOn);
+}
+
+function toggleFullscreen() {
+  const root = document.documentElement;
+  if (!document.fullscreenElement) {
+    if (typeof root.requestFullscreen === 'function') root.requestFullscreen().catch(() => {});
+  } else if (typeof document.exitFullscreen === 'function') {
+    document.exitFullscreen().catch(() => {});
+  }
+}
+
+function syncGameplayHudUI() {
+  if (!engineHandle || typeof engineHandle.getGameplayHud !== 'function') return;
+  const h = engineHandle.getGameplayHud();
+  hudHp.textContent = String(h.hp);
+  hudHpWrap.classList.toggle('low', h.hp <= 30);
+  hudCoins.textContent = String(h.coins);
+  hudScore.textContent = String(h.score);
+  hudCombo.textContent = `x${Math.max(1, h.combo)}`;
+  hudEnemies.textContent = String(h.aliveEnemies);
+
+  const m = MISSIONS[h.missionId] || MISSIONS[0];
+  hudMission.textContent = `🎯 ${m.label} ${Math.min(m.goal, h.missionProgress)}/${m.goal}`;
+
+  const seated = h.activeVehicleSlot >= 0;
+  btnRide.setAttribute('aria-pressed', seated ? 'true' : 'false');
+  touchBtnRide.setAttribute('aria-pressed', seated ? 'true' : 'false');
+  rideLabel.textContent = seated ? `Exit (${Math.round(h.vehicleSpeed)})` : 'Enter/Exit';
+  touchBtnRide.textContent = seated ? `🚗 EXIT` : '🚗 RIDE';
+}
+
+function bindTouchStick(padEl, knobEl, state) {
+  padEl.addEventListener('pointerdown', (e) => {
+    document.body.classList.add('is-touch');
+    if (engineHandle) engineHandle.unlockAudio();
+    if (state.id !== null) return;
+    e.preventDefault();
+    padEl.setPointerCapture(e.pointerId);
+    const rect = padEl.getBoundingClientRect();
+    state.id = e.pointerId;
+    state.cx = rect.left + rect.width * 0.5;
+    state.cy = rect.top + rect.height * 0.5;
+    state.radius = Math.max(28, rect.width * 0.36);
+    updateStick(e.clientX, e.clientY, knobEl, state);
+  });
+
+  padEl.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== state.id) return;
+    e.preventDefault();
+    updateStick(e.clientX, e.clientY, knobEl, state);
+  });
+
+  const endStick = (e) => {
+    if (e.pointerId !== state.id) return;
+    state.id = null;
+    state.x = 0;
+    state.y = 0;
+    knobEl.style.transform = 'translate(0px, 0px)';
+  };
+  padEl.addEventListener('pointerup', endStick);
+  padEl.addEventListener('pointercancel', endStick);
+}
+
+function updateStick(clientX, clientY, knobEl, state) {
+  const dx = clientX - state.cx;
+  const dy = clientY - state.cy;
+  const dist = Math.hypot(dx, dy);
+  const clamped = Math.min(dist, state.radius);
+  const angle = dist > 0.001 ? Math.atan2(dy, dx) : 0;
+  const ox = Math.cos(angle) * clamped;
+  const oy = Math.sin(angle) * clamped;
+  state.x = ox / state.radius;
+  state.y = oy / state.radius;
+  knobEl.style.transform = `translate(${ox.toFixed(1)}px, ${oy.toFixed(1)}px)`;
+}
+
+function bindLiftButton(btn, key) {
+  const set = (on) => {
+    liftState[key] = on;
+    btn.classList.toggle('active', on);
+  };
+  btn.addEventListener('pointerdown', (e) => {
+    document.body.classList.add('is-touch');
+    e.preventDefault();
+    btn.setPointerCapture(e.pointerId);
+    set(true);
+  });
+  btn.addEventListener('pointerup', () => set(false));
+  btn.addEventListener('pointercancel', () => set(false));
+}
+
+function syncDetailUI(detailScale, targetFps, autoMode, forceSlider = false) {
+  const ds = Number.isFinite(detailScale) ? detailScale : 1.0;
+  const tf = Number.isFinite(targetFps) ? Math.round(targetFps) : 0;
+  const isAuto = Boolean(autoMode) && tf > 0;
+  const dsText = `${ds.toFixed(2)}×`;
+  const targetText = isAuto ? `Auto ${tf}` : 'Manual';
+
+  statDetail.textContent = dsText;
+  statTarget.textContent = targetText;
+  detailReadout.textContent = dsText;
+  if (forceSlider || !sliderDragging) {
+    const clampedSlider = Math.max(0.20, Math.min(3.50, ds));
+    detailSlider.value = clampedSlider.toFixed(2);
+  }
+  const activeKey = isAuto ? String(tf) : '0';
+  for (const btn of fpsPills.querySelectorAll('.fps-pill')) {
+    btn.setAttribute('aria-pressed', btn.dataset.fps === activeKey ? 'true' : 'false');
+  }
+}
+
+function bindPerfControls() {
+  syncDetailUI(1.0, defaultTargetFps, true, true);
+
+  for (const btn of fpsPills.querySelectorAll('.fps-pill')) {
+    btn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    btn.addEventListener('click', () => {
+      const fps = Number(btn.dataset.fps) || 0;
+      if (engineHandle && typeof engineHandle.setTargetFps === 'function') {
+        const st = engineHandle.setTargetFps(fps);
+        syncDetailUI(st.detailScale, st.targetFps, st.autoMode, true);
+      } else {
+        syncDetailUI(parseFloat(detailSlider.value) || 1.0, fps, fps > 0, false);
+      }
+    });
+  }
+
+  detailSlider.addEventListener('pointerdown', (e) => {
+    e.stopPropagation();
+    sliderDragging = true;
+  });
+  const endSlider = () => { sliderDragging = false; };
+  detailSlider.addEventListener('pointerup', endSlider);
+  detailSlider.addEventListener('pointercancel', endSlider);
+  detailSlider.addEventListener('change', endSlider);
+  detailSlider.addEventListener('input', () => {
+    const val = Math.max(0.20, Math.min(3.50, parseFloat(detailSlider.value) || 1.0));
+    if (engineHandle && typeof engineHandle.setDetailScale === 'function') {
+      const st = engineHandle.setDetailScale(val);
+      syncDetailUI(st.detailScale, st.targetFps, st.autoMode, false);
+    } else {
+      syncDetailUI(val, 0, false, false);
+    }
+  });
+}
+
+function bindInputs() {
+  bindPerfControls();
+
+  for (const btn of modeSwitcher.querySelectorAll('.mode-btn')) {
+    btn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    btn.addEventListener('click', () => setGameModeUI(Number(btn.dataset.mode)));
+  }
+
+  btnRide.addEventListener('click', triggerToggleVehicle);
+  btnWave.addEventListener('click', triggerSpawnWave);
+  btnBlast.addEventListener('click', triggerMegaBoom);
+  btnFly.addEventListener('click', () => setFlyMode(!flyMode));
+  btnSound.addEventListener('click', toggleSound);
+  btnFs.addEventListener('click', toggleFullscreen);
+  btnRetry.addEventListener('click', () => window.location.reload());
+
+  touchBtnRide.addEventListener('pointerdown', (e) => { e.stopPropagation(); e.preventDefault(); triggerToggleVehicle(); });
+  touchBtnFly.addEventListener('pointerdown', (e) => { e.stopPropagation(); e.preventDefault(); setFlyMode(!flyMode); });
+  touchBtnUse.addEventListener('pointerdown', (e) => { e.stopPropagation(); e.preventDefault(); triggerUseTool(); });
+
+  bindTouchStick(padMove, knobMove, moveStick);
+  bindTouchStick(padLook, knobLook, lookStick);
+  bindLiftButton(btnUp, 'up');
+  bindLiftButton(btnDown, 'down');
+
+  window.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (engineHandle) engineHandle.unlockAudio();
+    const code = e.code;
+    keys.add(code);
+
+    if (code === 'KeyF' && !e.repeat) setFlyMode(!flyMode);
+    else if (code === 'KeyB' && !e.repeat) triggerUseTool();
+    else if (code === 'KeyV' && !e.repeat) triggerToggleVehicle();
+    else if (code === 'KeyN' && !e.repeat) triggerSpawnWave();
+    else if (code === 'KeyX' && !e.repeat) triggerMegaBoom();
+    else if (code === 'BracketLeft' && !e.repeat) cycleTool(-1);
+    else if (code === 'BracketRight' && !e.repeat) cycleTool(1);
+    else if (code === 'KeyC' && !e.repeat) setGameModeUI((gameMode + 1) % 3);
+    else if (code.startsWith('Digit') && !e.repeat) {
+      const idx = Number(code.slice(5));
+      if (idx >= 0 && idx < ZONES.length) triggerWarp(idx);
+    }
+  });
+
+  window.addEventListener('keyup', (e) => { keys.delete(e.code); });
+  window.addEventListener('wheel', (e) => {
+    if (Math.abs(e.deltaY) > 10) cycleTool(e.deltaY > 0 ? 1 : -1);
+  }, { passive: true });
+
+  window.addEventListener('blur', () => {
+    keys.clear();
+    liftState.up = false;
+    liftState.down = false;
+  });
+
+  canvas.addEventListener('dblclick', () => {
+    if (document.pointerLockElement !== canvas && typeof canvas.requestPointerLock === 'function') {
+      canvas.requestPointerLock();
+    }
+  });
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (engineHandle) engineHandle.unlockAudio();
+    if (e.pointerType === 'touch') document.body.classList.add('is-touch');
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if (document.pointerLockElement === canvas) {
+      triggerUseTool();
+      return;
+    }
+    canvas.setPointerCapture(e.pointerId);
+    pointerLook.active = true;
+    pointerLook.id = e.pointerId;
+    pointerLook.startX = e.clientX;
+    pointerLook.startY = e.clientY;
+    pointerLook.lastX = e.clientX;
+    pointerLook.lastY = e.clientY;
+    pointerLook.startTime = performance.now();
+    pointerLook.moved = false;
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (document.pointerLockElement === canvas) {
+      pendingYaw += (e.movementX || 0) * 0.0024;
+      pendingPitch -= (e.movementY || 0) * 0.0024;
+      return;
+    }
+    if (!pointerLook.active || e.pointerId !== pointerLook.id) return;
+    const dx = e.clientX - pointerLook.lastX;
+    const dy = e.clientY - pointerLook.lastY;
+    pointerLook.lastX = e.clientX;
+    pointerLook.lastY = e.clientY;
+    if (Math.hypot(e.clientX - pointerLook.startX, e.clientY - pointerLook.startY) > 6) {
+      pointerLook.moved = true;
+    }
+    pendingYaw += dx * 0.0042;
+    pendingPitch -= dy * 0.0038;
+  });
+
+  const endLook = (e) => {
+    if (!pointerLook.active || e.pointerId !== pointerLook.id) return;
+    const elapsed = performance.now() - pointerLook.startTime;
+    const wasTap = !pointerLook.moved && elapsed < 260;
+    pointerLook.active = false;
+    pointerLook.id = null;
+    if (wasTap) triggerUseTool();
+  };
+  canvas.addEventListener('pointerup', endLook);
+  canvas.addEventListener('pointercancel', endLook);
+
+  canvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    showError('Graphics context was lost.', 'WebGL2 context lost. Reload to restore the 3D scene.');
+  });
+}
+
+// Exact unified ABI: [moveFwd, moveRight, moveUp, turnYawRadPerSec, turnPitchRadPerSec, boost, modeReq, fireBlast]
+function fillInputVector(dt) {
+  let moveFwd = 0;
+  let moveRight = 0;
+  let moveUp = 0;
+
+  if (keys.has('KeyW') || keys.has('ArrowUp')) moveFwd += 1;
+  if (keys.has('KeyS') || keys.has('ArrowDown')) moveFwd -= 1;
+  if (keys.has('KeyD') || keys.has('ArrowRight')) moveRight += 1;
+  if (keys.has('KeyA') || keys.has('ArrowLeft')) moveRight -= 1;
+  if (keys.has('Space') || keys.has('KeyE') || liftState.up) moveUp += 1;
+  if (keys.has('KeyQ') || keys.has('ControlLeft') || liftState.down) moveUp -= 1;
+
+  const safeDt = Math.max(0.004, dt);
+  inputVec[0] = Math.max(-1, Math.min(1, moveFwd - moveStick.y));
+  inputVec[1] = Math.max(-1, Math.min(1, moveRight + moveStick.x));
+  inputVec[2] = Math.max(-1, Math.min(1, moveUp));
+  inputVec[3] = Math.max(-6, Math.min(6, (pendingYaw + lookStick.x * dt * 2.2) / safeDt));
+  inputVec[4] = Math.max(-6, Math.min(6, (pendingPitch - lookStick.y * dt * 1.7) / safeDt));
+  inputVec[5] = (keys.has('ShiftLeft') || keys.has('ShiftRight')) ? 1 : 0;
+  inputVec[6] = pendingModeReq;
+  inputVec[7] = pendingFire;
+  inputVec[8] = 0;
+  inputVec[9] = 0;
+  inputVec[10] = 0;
+  inputVec[11] = 0;
+
+  pendingYaw = 0;
+  pendingPitch = 0;
+  pendingModeReq = -1;
+  pendingFire = 0;
+  return inputVec;
+}
+
+function formatBricks(n) {
+  const v = Number(n) || 0;
+  if (v >= 1000000) return `${(v / 1000000).toFixed(2)}M`;
+  if (v >= 10000) return `${(v / 1000).toFixed(1)}k`;
+  return Math.round(v).toLocaleString();
+}
+
+function formatAltitude(a) {
+  const v = Number(a) || 0;
+  if (Math.abs(v) >= 10000) return `${(v / 1000).toFixed(1)}km`;
+  return `${Math.round(v)}m`;
+}
+
+async function loadEngineWasm(url) {
+  if (typeof WebAssembly !== 'object') {
+    throw new Error('WebAssembly is not supported in this browser.');
+  }
+  const resp = await fetch(url, { cache: 'no-cache' });
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status} while loading ${url}`);
+  }
+  let module;
+  if (typeof WebAssembly.compileStreaming === 'function') {
+    try {
+      module = await WebAssembly.compileStreaming(resp.clone());
+    } catch {
+      const bytes = await resp.arrayBuffer();
+      module = await WebAssembly.compile(bytes);
+    }
+  } else {
+    const bytes = await resp.arrayBuffer();
+    module = await WebAssembly.compile(bytes);
+  }
+
+  const imports = {};
+  for (const desc of WebAssembly.Module.imports(module)) {
+    if (!imports[desc.module]) imports[desc.module] = {};
+    if (desc.kind === 'function') {
+      imports[desc.module][desc.name] = () => 0;
+    }
+  }
+  const instance = await WebAssembly.instantiate(module, imports);
+  if (typeof instance.exports.__wasm_call_ctors === 'function') {
+    instance.exports.__wasm_call_ctors();
+  }
+  return instance.exports;
+}
+
+function syncCanvasSize() {
+  const w = Math.max(1, Math.floor(window.innerWidth));
+  const h = Math.max(1, Math.floor(window.innerHeight));
+  if (engineHandle && typeof engineHandle.resize === 'function') {
+    engineHandle.resize(w, h);
+  }
+}
+
+async function boot() {
+  buildWarpBar();
+  buildToolDock();
+  bindInputs();
+
+  if (typeof window.WebGL2RenderingContext !== 'function') {
+    showError('WebGL2 is required to play Everbrick v6.0.', 'window.WebGL2RenderingContext is unavailable on this device or browser.');
+    return;
+  }
+
+  try {
+    loadingStatus.textContent = 'Loading WebAssembly world & gameplay engine…';
+    const wasmExports = await loadEngineWasm('./engine/everbrick.wasm');
+
+    loadingStatus.textContent = 'Initializing WebGL2 brick renderer…';
+    engineHandle = await mountUnifiedEngine(canvas, wasmExports, {
+      autoStart: false,
+      attachInput: false,
+      gameMode,
+      targetFps: defaultTargetFps
+    });
+
+    if (!engineHandle || typeof engineHandle.stepFrame !== 'function') {
+      throw new Error('Renderer failed to return a valid engine handle.');
+    }
+
+    engineHandle.selectTool(activeTool);
+    if (typeof engineHandle.getDetailState === 'function') {
+      const ds = engineHandle.getDetailState();
+      syncDetailUI(ds.detailScale, ds.targetFps, ds.autoMode, true);
+    }
+
+    syncCanvasSize();
+    syncGameplayHudUI();
+    window.addEventListener('resize', syncCanvasSize);
+    window.addEventListener('orientationchange', () => window.setTimeout(syncCanvasSize, 80));
+
+    let lastTs = performance.now();
+    let fpsSmooth = defaultTargetFps;
+    let lastHudUpdate = 0;
+
+    const tick = (now) => {
+      if (disposed) return;
+      const rawFrameMs = Math.max(0.5, Math.min(250, now - lastTs));
+      const dt = Math.min(0.05, Math.max(0.001, rawFrameMs * 0.001));
+      lastTs = now;
+      const instFps = 1000 / rawFrameMs;
+      fpsSmooth = fpsSmooth * 0.9 + instFps * 0.1;
+
+      const inp = fillInputVector(dt);
+      try {
+        engineHandle.stepFrame(dt, inp, rawFrameMs);
+      } catch (err) {
+        showError('An error occurred while rendering a frame.', err);
+        return;
+      }
+
+      if (now - lastHudUpdate >= 100) {
+        lastHudUpdate = now;
+        const t = typeof engineHandle.getTelemetry === 'function' ? (engineHandle.getTelemetry() || {}) : {};
+        const zoneId = t.activeCityId ?? t.activeTargetId ?? t.zoneId ?? t.zone_id;
+        if (typeof zoneId === 'number' && zoneId !== activeZone && zoneId >= 0 && zoneId < ZONES.length) {
+          setActiveZoneUI(zoneId);
+        }
+        const alt = t.camAlt ?? t.altitude ?? t.alt ?? 0;
+        const rawG = t.gForce ?? (typeof t.localG === 'number' ? t.localG / 9.81 : 1.0);
+        const bricks = (t.lod0Bricks && t.lod0Bricks > 0)
+          ? t.lod0Bricks
+          : (t.totalInstances ?? t.brickCount ?? t.instanceCount ?? 0);
+        const fps = t.actualFps ?? t.fps ?? fpsSmooth;
+
+        statAlt.textContent = formatAltitude(alt);
+        statG.textContent = Number(rawG).toFixed(2);
+        statFps.textContent = String(Math.round(Number(fps) || 0));
+        statBricks.textContent = formatBricks(bricks);
+        syncDetailUI(t.detailScale ?? 1.0, t.targetFps ?? 0, t.autoMode ?? false, false);
+        syncGameplayHudUI();
+      }
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    loadingOverlay.classList.add('hidden');
+    rafId = window.requestAnimationFrame(tick);
+  } catch (err) {
+    showError('Could not initialize the Everbrick v6.0 engine.', err);
+  }
+}
+
+function cleanup() {
+  if (disposed) return;
+  disposed = true;
+  if (rafId) window.cancelAnimationFrame(rafId);
+  if (engineHandle && typeof engineHandle.dispose === 'function') {
+    try { engineHandle.dispose(); } catch {}
+  }
+}
+
+window.addEventListener('pagehide', cleanup);
+window.addEventListener('beforeunload', cleanup);
+
+boot();
+</script>
+</body>
+</html>

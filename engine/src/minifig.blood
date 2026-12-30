@@ -1,0 +1,795 @@
+namespace everbrick
+
+// ============================================================================
+// Authentic Articulated LEGO Minifigure Main Character in Pure Blood 0.0.23
+// ============================================================================
+//
+// Physics-First Character Controller inside `UnifiedWorld` (NO kinematic ghost!):
+//   - Real dynamic `UnifiedBody` with mass, inertia, buoyancy, and full OBB contact
+//   - Classic 4-brick (4.80 stud) authentic LEGO minifigure proportions:
+//       0: Pelvis / Hips block
+//       1: Left Leg (hinged at hip for stride / jump / seated -90 deg)
+//       2: Right Leg (hinged at hip)
+//       3: Tapered Trapezoidal Torso (classic color + chest emblem + back stud)
+//       4: Left Arm (shoulder pitch + roll articulation)
+//       5: Right Arm (shoulder pitch + roll articulation)
+//       6: Left C-Claw Hand (clutches brick tools, weapons, or cockpit steering yoke)
+//       7: Right C-Claw Hand
+//       8: Neck + Cylindrical Head with Top Hollow Stud + Visor/Face + Helmet/Hair
+//   - Moving-platform velocity & momentum inheritance via traction impulses (zero slip)
+//   - Staircase & plate step-up climbing (climbs 1-plate to 1-brick LEGO steps cleanly)
+//   - Real blast / explosion knockback arcs & clean landings
+//   - Real `UJOINT_SEAT_CLUTCH` vehicle/plane cockpit mounting & velocity-conserving dismount
+//   - Exports all 9 articulated world-space part transforms directly for `fast_renderer.blood`
+
+pub const MINIFIG_PART_COUNT: u64 = 9u64
+pub const MINIFIG_PART_STRIDE: u64 = 16u64
+
+// Authentic LEGO Minifigure dimensions in stud units (1 stud = 8.0 mm, 1 brick = 1.2 studs)
+pub const MINIFIG_TOTAL_H: f64 = 4.80
+pub const MINIFIG_HALF_X: f64 = 0.85
+pub const MINIFIG_HALF_Y: f64 = 2.40
+pub const MINIFIG_HALF_Z: f64 = 0.55
+
+// 9 Articulated Sub-Part IDs
+pub const MF_PART_PELVIS: u32 = 0u32
+pub const MF_PART_LEFT_LEG: u32 = 1u32
+pub const MF_PART_RIGHT_LEG: u32 = 2u32
+pub const MF_PART_TORSO: u32 = 3u32
+pub const MF_PART_LEFT_ARM: u32 = 4u32
+pub const MF_PART_RIGHT_ARM: u32 = 5u32
+pub const MF_PART_LEFT_CLAW: u32 = 6u32
+pub const MF_PART_RIGHT_CLAW: u32 = 7u32
+pub const MF_PART_HEAD: u32 = 8u32
+
+// Appearance / Emblems / Headwear IDs
+pub const MF_EMBLEM_CLASSIC_SPACE: u32 = 1u32
+pub const MF_EMBLEM_PILOT_WINGS: u32 = 2u32
+pub const MF_EMBLEM_BUILDER_WRENCH: u32 = 3u32
+pub const MF_EMBLEM_ROYAL_CREST: u32 = 4u32
+
+pub const MF_HELMET_NONE: u32 = 0u32
+pub const MF_HELMET_CLASSIC_HAIR: u32 = 1u32
+pub const MF_HELMET_EXPLORER_HARDHAT: u32 = 2u32
+pub const MF_HELMET_PILOT_VISOR: u32 = 3u32
+pub const MF_HELMET_SPACE_CLASSIC: u32 = 4u32
+
+pub const MF_FACE_CLASSIC_SMILE: u32 = 0u32
+pub const MF_FACE_DETERMINED_VISOR: u32 = 1u32
+pub const MF_FACE_EXCITED_GRIN: u32 = 2u32
+pub const MF_FACE_PILOT_GOGGLES: u32 = 3u32
+
+@inline(always)
+priv fn mf_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn mf_abs(v: f64) -> f64 { std.f64.abs(v) }
+
+@inline(always)
+priv fn mf_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+@inline(always)
+priv fn mf_min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+@derive(Copy)
+pub struct MinifigInput {
+    pub move_x: f64
+    pub move_z: f64
+    pub jump: bool
+    pub sprint: bool
+    pub look_yaw: f64
+    pub look_pitch: f64
+    pub use_tool: bool
+}
+
+pub fn minifig_input_idle() -> MinifigInput {
+    MinifigInput {
+        move_x: 0.0,
+        move_z: 0.0,
+        jump: false,
+        sprint: false,
+        look_yaw: 0.0,
+        look_pitch: 0.0,
+        use_tool: false,
+    }
+}
+
+@derive(Copy)
+pub struct MinifigAppearance {
+    pub head_color: u32
+    pub torso_color: u32
+    pub legs_color: u32
+    pub arms_color: u32
+    pub hands_color: u32
+    pub helmet_color: u32
+    pub chest_emblem_id: u32
+    pub face_visor_id: u32
+    pub helmet_hair_id: u32
+    pub back_stud: bool
+    pub left_held_item: u32
+    pub right_held_item: u32
+}
+
+pub fn minifig_appearance_hero() -> MinifigAppearance {
+    MinifigAppearance {
+        head_color: 14u32,
+        torso_color: 2u32,
+        legs_color: 4u32,
+        arms_color: 2u32,
+        hands_color: 14u32,
+        helmet_color: 11u32,
+        chest_emblem_id: MF_EMBLEM_CLASSIC_SPACE,
+        face_visor_id: MF_FACE_PILOT_GOGGLES,
+        helmet_hair_id: MF_HELMET_PILOT_VISOR,
+        back_stud: true,
+        left_held_item: 0u32,
+        right_held_item: 1u32,
+    }
+}
+
+pub struct MinifigPartPose {
+    pub part_id: u32
+    pub pos: SectorPos
+    pub quat: Quat
+    pub hx: f64
+    pub hy: f64
+    pub hz: f64
+    pub color_id: u32
+    pub extra0: f64
+    pub extra1: f64
+    pub extra2: f64
+}
+
+pub struct MinifigPose {
+    pub parts: [MinifigPartPose; 9]
+}
+
+pub struct MinifigCharacter {
+    pub body_idx: i32
+    pub appearance: MinifigAppearance
+
+    pub walk_speed: f64
+    pub sprint_speed: f64
+    pub jump_speed: f64
+    pub max_step_height: f64
+    pub ground_accel: f64
+    pub air_accel: f64
+
+    pub facing_yaw: f64
+    pub head_pitch: f64
+    pub grounded: bool
+    pub support_body_idx: i32
+    pub support_normal: Vec3
+    pub platform_vel: Vec3
+    pub coyote_timer: f64
+    pub knockback_timer: f64
+    pub prev_vel: Vec3
+    pub steps_climbed: u32
+    pub swimming: bool
+
+    pub seated: bool
+    pub seat_vehicle_idx: i32
+    pub seat_joint_idx: i32
+    pub seat_local_offset: Vec3
+
+    pub stride_phase: f64
+    pub stride_blend: f64
+    pub action_timer: f64
+    pub anim_time: f64
+}
+
+// ----------------------------------------------------------------------------
+// Spawn Real Physics LEGO Minifigure inside UnifiedWorld
+// ----------------------------------------------------------------------------
+
+pub fn minifig_spawn(
+    mut world: UnifiedWorld,
+    foot_pos: SectorPos,
+    appearance: MinifigAppearance,
+) -> MinifigCharacter {
+    let center: SectorPos = sector_add(foot_pos, vec3(0.0, MINIFIG_HALF_Y, 0.0))
+    let b: UnifiedBody = make_rigid_body(
+        BODY_KIND_MINIFIG,
+        center,
+        MINIFIG_HALF_X,
+        MINIFIG_HALF_Y,
+        MINIFIG_HALF_Z,
+        2.0,
+    )
+    b.lock_rot_x = true
+    b.lock_rot_y = true
+    b.lock_rot_z = true
+    b.inv_inertia_local = vec3_zero()
+    b.restitution = 0.05
+    b.friction_static = 0.02
+    b.friction_dynamic = 0.02
+    b.lin_damping = 0.02
+    b.ang_damping = 0.5
+    b.can_sleep = false
+    b.buoyancy_volume = 7.2
+    b.water_drag_coeff = 0.85
+    b.material_id = appearance.torso_color
+
+    let idx: i32 = world_add_body(mut world, move b)
+
+    MinifigCharacter {
+        body_idx: idx,
+        appearance,
+        walk_speed: 10.5,
+        sprint_speed: 16.0,
+        jump_speed: 14.5,
+        max_step_height: 1.30,
+        ground_accel: 95.0,
+        air_accel: 22.0,
+        facing_yaw: 0.0,
+        head_pitch: 0.0,
+        grounded: false,
+        support_body_idx: -2,
+        support_normal: vec3(0.0, 1.0, 0.0),
+        platform_vel: vec3_zero(),
+        coyote_timer: 0.0,
+        knockback_timer: 0.0,
+        prev_vel: vec3_zero(),
+        steps_climbed: 0u32,
+        swimming: false,
+        seated: false,
+        seat_vehicle_idx: -1,
+        seat_joint_idx: -1,
+        seat_local_offset: vec3_zero(),
+        stride_phase: 0.0,
+        stride_blend: 0.0,
+        action_timer: 0.0,
+        anim_time: 0.0,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Cockpit Seat-Clutch Mounting & Velocity-Conserving Dismount
+// ----------------------------------------------------------------------------
+
+pub fn minifig_mount_seat(
+    mut world: UnifiedWorld,
+    mut mf: MinifigCharacter,
+    vehicle_body_idx: i32,
+    local_seat_offset: Vec3,
+) -> bool {
+    if mf.seated { return false }
+    if mf.body_idx < 0 || vehicle_body_idx < 0 { return false }
+    let bi: u64 = mf.body_idx.to_u64()
+    let vi: u64 = vehicle_body_idx.to_u64()
+    if bi >= world.bodies.len() || vi >= world.bodies.len() { return false }
+    if !world.bodies[vi].active { return false }
+
+    let v_pos: SectorPos = world.bodies[vi].pos
+    let v_q: Quat = world.bodies[vi].quat
+    let v_vel: Vec3 = world.bodies[vi].vel
+    let v_w: Vec3 = world.bodies[vi].ang_vel
+    let r_seat: Vec3 = quat_rotate(v_q, local_seat_offset)
+
+    let grp: u32 = if world.bodies[vi].collision_group != 0u32 {
+        world.bodies[vi].collision_group
+    } else {
+        let new_grp: u32 = 7000u32 + (vehicle_body_idx.to_u32() & 1023u32)
+        world.bodies[vi].collision_group = new_grp
+        new_grp
+    }
+    world.bodies[bi].collision_group = grp
+    world.bodies[bi].pos = sector_add(v_pos, r_seat)
+    world.bodies[bi].quat = v_q
+    world.bodies[bi].vel = vec3_add(v_vel, vec3_cross(v_w, r_seat))
+    world.bodies[bi].ang_vel = v_w
+    world.bodies[bi].asleep = false
+
+    let j: UnifiedJoint = make_seat_clutch_joint(mf.body_idx, vehicle_body_idx, local_seat_offset)
+    let j_idx: i32 = world_add_joint(mut world, move j)
+
+    mf.seated = true
+    mf.seat_vehicle_idx = vehicle_body_idx
+    mf.seat_joint_idx = j_idx
+    mf.seat_local_offset = local_seat_offset
+    mf.grounded = false
+    mf.support_body_idx = vehicle_body_idx
+    mf.knockback_timer = 0.0
+    true
+}
+
+pub fn minifig_dismount_seat(
+    mut world: UnifiedWorld,
+    mut mf: MinifigCharacter,
+    eject_up_vel: f64,
+) -> bool {
+    if !mf.seated { return false }
+    let bi: u64 = mf.body_idx.to_u64()
+    let vi: u64 = mf.seat_vehicle_idx.to_u64()
+
+    if mf.seat_joint_idx >= 0 && mf.seat_joint_idx.to_u64() < world.joints.len() {
+        world.joints[mf.seat_joint_idx.to_u64()].active = false
+    }
+
+    if vi < world.bodies.len() && bi < world.bodies.len() {
+        let v_pos: SectorPos = world.bodies[vi].pos
+        let v_q: Quat = world.bodies[vi].quat
+        let v_vel: Vec3 = world.bodies[vi].vel
+        let v_w: Vec3 = world.bodies[vi].ang_vel
+        let v_hy: f64 = world.bodies[vi].hy
+        let r_seat: Vec3 = quat_rotate(v_q, mf.seat_local_offset)
+        let v_seat: Vec3 = vec3_add(v_vel, vec3_cross(v_w, r_seat))
+        let exit_off: Vec3 = vec3(0.0, v_hy + MINIFIG_HALF_Y + 0.35, 0.0)
+        world.bodies[bi].pos = sector_add(v_pos, exit_off)
+        world.bodies[bi].quat = quat_from_axis_angle(vec3(0.0, 1.0, 0.0), mf.facing_yaw)
+        world.bodies[bi].vel = vec3(v_seat.x, v_seat.y + eject_up_vel, v_seat.z)
+        world.bodies[bi].ang_vel = vec3_zero()
+        world.bodies[bi].collision_group = 0u32
+        world.bodies[bi].asleep = false
+        mf.prev_vel = world.bodies[bi].vel
+    }
+
+    mf.seated = false
+    mf.seat_vehicle_idx = -1
+    mf.seat_joint_idx = -1
+    mf.grounded = false
+    mf.support_body_idx = -2
+    mf.platform_vel = vec3_zero()
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Physics-First Character Controller Step (`minifig_step`)
+// ----------------------------------------------------------------------------
+
+pub fn minifig_step(
+    mut world: UnifiedWorld,
+    mut mf: MinifigCharacter,
+    input: MinifigInput,
+    dt: f64,
+) {
+    if mf.body_idx < 0 || mf.body_idx.to_u64() >= world.bodies.len() { return }
+    let bi: u64 = mf.body_idx.to_u64()
+    if !world.bodies[bi].active { return }
+
+    mf.anim_time += dt
+    mf.head_pitch = mf_clamp(input.look_pitch, -0.7, 0.7)
+    if input.use_tool && mf.action_timer <= 0.0 {
+        mf.action_timer = 0.35
+    } else if mf.action_timer > 0.0 {
+        mf.action_timer = mf_max(0.0, mf.action_timer - dt)
+    }
+
+    if mf.seated {
+        if mf.seat_vehicle_idx >= 0 && mf.seat_vehicle_idx.to_u64() < world.bodies.len() {
+            let vi: u64 = mf.seat_vehicle_idx.to_u64()
+            let fwd: Vec3 = quat_rotate(world.bodies[vi].quat, vec3(0.0, 0.0, 1.0))
+            mf.facing_yaw = std.f64.atan2(fwd.x, fwd.z)
+            mf.platform_vel = world.bodies[vi].vel
+        }
+        mf.stride_blend = 0.0
+        mf.prev_vel = world.bodies[bi].vel
+        return
+    }
+
+    let b_pos: SectorPos = world.bodies[bi].pos
+    let b_vel: Vec3 = world.bodies[bi].vel
+    let b_mass: f64 = world.bodies[bi].mass
+    let b_sub: f64 = world.bodies[bi].submerged_frac
+
+    let dv_ext: Vec3 = vec3_sub(b_vel, mf.prev_vel)
+    let ext_horiz: f64 = std.f64.sqrt(dv_ext.x * dv_ext.x + dv_ext.z * dv_ext.z)
+    if ext_horiz > 5.0 || dv_ext.y > 6.0 {
+        mf.knockback_timer = 0.45
+        mf.grounded = false
+        mf.support_body_idx = -2
+    }
+    if mf.knockback_timer > 0.0 {
+        mf.knockback_timer = mf_max(0.0, mf.knockback_timer - dt)
+    }
+
+    // 1. Multi-point downward foot support probe (center + 4 sole corners)
+    let foot_center: SectorPos = sector_add(b_pos, vec3(0.0, -MINIFIG_HALF_Y + 0.25, 0.0))
+    let probe_offs: [Vec3; 5] = [
+        vec3(0.0, 0.0, 0.0),
+        vec3(0.55, 0.0, 0.30),
+        vec3(-0.55, 0.0, 0.30),
+        vec3(0.55, 0.0, -0.30),
+        vec3(-0.55, 0.0, -0.30),
+    ]
+    let best_hit_ok: bool = false
+    let best_hit_idx: i32 = -2
+    let best_hit_dist: f64 = 10.0
+    let best_hit_pt: SectorPos = foot_center
+    let best_hit_n: Vec3 = vec3(0.0, 1.0, 0.0)
+    let probe_len: f64 = 0.48
+
+    for pi in 0u64..5u64 {
+        let orig: SectorPos = sector_add(foot_center, probe_offs[pi])
+        let h: RaycastHit = world_raycast(world, orig, vec3(0.0, -1.0, 0.0), probe_len, mf.body_idx)
+        if h.hit && h.normal.y > 0.55 && h.dist < best_hit_dist {
+            best_hit_ok = true
+            best_hit_idx = h.body_idx
+            best_hit_dist = h.dist
+            best_hit_pt = h.point
+            best_hit_n = h.normal
+        }
+    }
+
+    let was_grounded: bool = mf.grounded
+    let is_grounded: bool = best_hit_ok && mf.knockback_timer <= 0.15 && b_vel.y <= 3.5
+    mf.grounded = is_grounded
+    mf.swimming = b_sub > 0.35
+
+    if is_grounded {
+        mf.coyote_timer = 0.12
+        mf.support_body_idx = best_hit_idx
+        mf.support_normal = best_hit_n
+        if best_hit_idx >= 0 && best_hit_idx.to_u64() < world.bodies.len() {
+            let si: u64 = best_hit_idx.to_u64()
+            let r_foot: Vec3 = sector_delta(world.bodies[si].pos, best_hit_pt)
+            mf.platform_vel = vec3_add(world.bodies[si].vel, vec3_cross(world.bodies[si].ang_vel, r_foot))
+        } else {
+            mf.platform_vel = vec3_zero()
+        }
+    } else {
+        mf.coyote_timer = mf_max(0.0, mf.coyote_timer - dt)
+        mf.support_body_idx = -2
+        mf.support_normal = vec3(0.0, 1.0, 0.0)
+        if !was_grounded {
+            mf.platform_vel = vec3_scale(mf.platform_vel, mf_max(0.0, 1.0 - 0.15 * dt))
+        }
+    }
+
+    // 2. Desired horizontal velocity & facing yaw
+    let mx: f64 = input.move_x
+    let mz: f64 = input.move_z
+    let mlen: f64 = std.f64.sqrt(mx * mx + mz * mz)
+    let dir_x: f64 = if mlen > 1.0e-5 { mx / mf_max(1.0, mlen) } else { 0.0 }
+    let dir_z: f64 = if mlen > 1.0e-5 { mz / mf_max(1.0, mlen) } else { 0.0 }
+    let top_spd: f64 = if input.sprint { mf.sprint_speed } else { mf.walk_speed }
+    let want_rel_vx: f64 = dir_x * top_spd
+    let want_rel_vz: f64 = dir_z * top_spd
+
+    if mlen > 0.05 {
+        mf.facing_yaw = std.f64.atan2(dir_x, dir_z)
+    } else if mf_abs(input.look_yaw) > 1.0e-9 {
+        mf.facing_yaw = input.look_yaw
+    }
+    world.bodies[bi].quat = quat_from_axis_angle(vec3(0.0, 1.0, 0.0), mf.facing_yaw)
+
+    // 3. Staircase / LEGO Plate Step-Up Climbing
+    if mlen > 0.08 && mf.knockback_timer <= 0.0 && (is_grounded || mf.coyote_timer > 0.0) {
+        let mdir: Vec3 = vec3_norm(vec3(dir_x, 0.0, dir_z))
+        let shin_origin: SectorPos = sector_add(b_pos, vec3(0.0, -MINIFIG_HALF_Y + 0.18, 0.0))
+        let reach: f64 = MINIFIG_HALF_X + 0.55
+        let fhit: RaycastHit = world_raycast(world, shin_origin, mdir, reach, mf.body_idx)
+
+        if fhit.hit && fhit.body_idx >= 0 && mf_abs(fhit.normal.y) < 0.35 {
+            let ahead: SectorPos = sector_add(
+                fhit.point,
+                vec3(mdir.x * 0.25, mf.max_step_height + 0.30, mdir.z * 0.25),
+            )
+            let top_hit: RaycastHit = world_raycast(world, ahead, vec3(0.0, -1.0, 0.0), mf.max_step_height + 0.40, mf.body_idx)
+            if top_hit.hit && top_hit.normal.y > 0.70 {
+                let top_delta_y: f64 = sector_delta(b_pos, top_hit.point).y + MINIFIG_HALF_Y
+                if top_delta_y > 0.04 && top_delta_y <= mf.max_step_height {
+                    let head_probe_o: SectorPos = sector_add(top_hit.point, vec3(0.0, 0.25, 0.0))
+                    let ceil_hit: RaycastHit = world_raycast(world, head_probe_o, vec3(0.0, 1.0, 0.0), MINIFIG_TOTAL_H, mf.body_idx)
+                    if !ceil_hit.hit || ceil_hit.dist >= MINIFIG_TOTAL_H - 0.15 {
+                        world.bodies[bi].pos = sector_add(
+                            world.bodies[bi].pos,
+                            vec3(mdir.x * 0.16, top_delta_y + 0.03, mdir.z * 0.16),
+                        )
+                        if world.bodies[bi].vel.y < 0.0 {
+                            world.bodies[bi].vel.y = 0.0
+                        }
+                        mf.steps_climbed += 1u32
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Real Physics Traction Impulse (Zero-Slip Moving Platform Inheritance!)
+    if mf.knockback_timer <= 0.0 {
+        let cur_v: Vec3 = world.bodies[bi].vel
+        if is_grounded {
+            let target_vx: f64 = mf.platform_vel.x + want_rel_vx
+            let target_vz: f64 = mf.platform_vel.z + want_rel_vz
+            let dvx: f64 = target_vx - cur_v.x
+            let dvz: f64 = target_vz - cur_v.z
+            let dv_len: f64 = std.f64.sqrt(dvx * dvx + dvz * dvz)
+            let max_dv: f64 = if mlen < 0.05 { mf.ground_accel * 2.5 * dt } else { mf.ground_accel * dt }
+            let scale: f64 = if dv_len > max_dv && dv_len > 1.0e-9 { max_dv / dv_len } else { 1.0 }
+            let j_tract: Vec3 = vec3(dvx * scale * b_mass, 0.0, dvz * scale * b_mass)
+            world_apply_impulse_at(mut world, mf.body_idx, j_tract, vec3_zero())
+
+            if mf.support_body_idx >= 0 {
+                let si: u64 = mf.support_body_idx.to_u64()
+                if !world.bodies[si].is_static && !world.bodies[si].is_kinematic {
+                    let r_foot: Vec3 = sector_delta(world.bodies[si].pos, best_hit_pt)
+                    world_apply_impulse_at(mut world, mf.support_body_idx, vec3_scale(j_tract, -1.0), r_foot)
+                }
+            }
+        } else if mlen > 0.05 || mf.swimming {
+            let accel: f64 = if mf.swimming { mf.ground_accel * 0.45 } else { mf.air_accel }
+            let target_vx: f64 = mf.platform_vel.x + want_rel_vx
+            let target_vz: f64 = mf.platform_vel.z + want_rel_vz
+            let dvx: f64 = target_vx - cur_v.x
+            let dvz: f64 = target_vz - cur_v.z
+            let dv_len: f64 = std.f64.sqrt(dvx * dvx + dvz * dvz)
+            let max_dv: f64 = accel * dt
+            let scale: f64 = if dv_len > max_dv && dv_len > 1.0e-9 { max_dv / dv_len } else { 1.0 }
+            world_apply_impulse_at(mut world, mf.body_idx, vec3(dvx * scale * b_mass, 0.0, dvz * scale * b_mass), vec3_zero())
+        }
+    }
+
+    // 5. Real Jump Impulse
+    if input.jump && (is_grounded || mf.coyote_timer > 0.0 || mf.swimming) && mf.knockback_timer <= 0.0 {
+        let cur_vy: f64 = world.bodies[bi].vel.y
+        let want_vy: f64 = mf.platform_vel.y + (if mf.swimming { mf.jump_speed * 0.65 } else { mf.jump_speed })
+        if want_vy > cur_vy {
+            let j_jump: Vec3 = vec3(0.0, (want_vy - cur_vy) * b_mass, 0.0)
+            world_apply_impulse_at(mut world, mf.body_idx, j_jump, vec3_zero())
+            if mf.support_body_idx >= 0 {
+                let si: u64 = mf.support_body_idx.to_u64()
+                if !world.bodies[si].is_static && !world.bodies[si].is_kinematic {
+                    let r_foot: Vec3 = sector_delta(world.bodies[si].pos, best_hit_pt)
+                    world_apply_impulse_at(mut world, mf.support_body_idx, vec3_scale(j_jump, -1.0), r_foot)
+                }
+            }
+        }
+        mf.grounded = false
+        mf.coyote_timer = 0.0
+    }
+
+    // 6. Update articulated stride phase from true physical foot speed
+    let rel_vx: f64 = world.bodies[bi].vel.x - mf.platform_vel.x
+    let rel_vz: f64 = world.bodies[bi].vel.z - mf.platform_vel.z
+    let rel_spd: f64 = std.f64.sqrt(rel_vx * rel_vx + rel_vz * rel_vz)
+    let want_blend: f64 = if is_grounded { mf_clamp(rel_spd / mf.walk_speed, 0.0, 1.0) } else { 0.0 }
+    mf.stride_blend += (want_blend - mf.stride_blend) * mf_min(1.0, dt * 12.0)
+    if rel_spd > 0.25 && is_grounded {
+        mf.stride_phase += dt * (4.0 + rel_spd * 0.85)
+    }
+
+    mf.prev_vel = world.bodies[bi].vel
+}
+
+// ----------------------------------------------------------------------------
+// Complete 9-Part Articulated LEGO Minifigure Pose Computation & Export
+// ----------------------------------------------------------------------------
+
+@inline(always)
+priv fn mf_place_part(
+    root_pos: SectorPos,
+    root_quat: Quat,
+    part_id: u32,
+    local_pos: Vec3,
+    local_rot: Quat,
+    hx: f64, hy: f64, hz: f64,
+    color_id: u32,
+    extra0: f64, extra1: f64, extra2: f64,
+) -> MinifigPartPose {
+    let wp: SectorPos = sector_add(root_pos, quat_rotate(root_quat, local_pos))
+    let wq: Quat = quat_norm(quat_mul(root_quat, local_rot))
+    MinifigPartPose {
+        part_id,
+        pos: wp,
+        quat: wq,
+        hx,
+        hy,
+        hz,
+        color_id,
+        extra0,
+        extra1,
+        extra2,
+    }
+}
+
+pub fn minifig_compute_pose(world: UnifiedWorld, mf: MinifigCharacter) -> MinifigPose {
+    let root_pos: SectorPos = if mf.body_idx >= 0 && mf.body_idx.to_u64() < world.bodies.len() {
+        world.bodies[mf.body_idx.to_u64()].pos
+    } else {
+        sector_pos_local(0.0, MINIFIG_HALF_Y, 0.0)
+    }
+    let root_quat: Quat = if mf.body_idx >= 0 && mf.body_idx.to_u64() < world.bodies.len() {
+        world.bodies[mf.body_idx.to_u64()].quat
+    } else {
+        quat_identity()
+    }
+    let app: MinifigAppearance = mf.appearance
+
+    let s: f64 = std.f64.sin(mf.stride_phase)
+    let m: f64 = mf.stride_blend
+    let bob: f64 = mf_abs(s) * 0.10 * m + std.f64.sin(mf.anim_time * 2.2) * 0.015
+    let air: bool = !mf.grounded && !mf.seated
+    let kb: bool = mf.knockback_timer > 0.0
+    let sw: f64 = if mf.action_timer > 0.0 {
+        std.f64.sin((1.0 - mf.action_timer / 0.35) * std.f64.PI)
+    } else {
+        0.0
+    }
+
+    let left_leg_pitch: f64 = if mf.seated {
+        -std.f64.HALF_PI
+    } else if kb {
+        -0.65
+    } else if air {
+        -0.42
+    } else {
+        -s * 0.72 * m
+    }
+    let right_leg_pitch: f64 = if mf.seated {
+        -std.f64.HALF_PI
+    } else if kb {
+        0.55
+    } else if air {
+        0.28
+    } else {
+        s * 0.72 * m
+    }
+
+    let left_arm_pitch: f64 = if mf.seated {
+        -0.95
+    } else if kb {
+        -2.20
+    } else if air {
+        -1.35
+    } else {
+        s * 0.62 * m
+    }
+    let right_arm_pitch: f64 = if mf.seated {
+        -0.95
+    } else if kb {
+        -2.10
+    } else if air {
+        -1.25
+    } else {
+        -s * 0.62 * m - sw * 1.45
+    }
+    let arm_roll_out: f64 = if kb { 0.45 } else if mf.seated { 0.08 } else { 0.12 }
+
+    let torso_lean: f64 = if mf.seated { 0.05 } else if kb { -0.22 } else { 0.12 * m }
+    let torso_twist: f64 = if mf.seated { 0.0 } else { s * 0.10 * m }
+
+    let hip_y: f64 = 1.75 - MINIFIG_HALF_Y + bob
+    let pelvis_y: f64 = 1.96 - MINIFIG_HALF_Y + bob
+    let torso_y: f64 = 2.88 - MINIFIG_HALF_Y + bob
+    let shoulder_y: f64 = 3.45 - MINIFIG_HALF_Y + bob
+    let head_y: f64 = 4.18 - MINIFIG_HALF_Y + bob * 1.1
+
+    let p0: MinifigPartPose = mf_place_part(
+        root_pos, root_quat, MF_PART_PELVIS,
+        vec3(0.0, pelvis_y, 0.0), quat_identity(),
+        0.84, 0.21, 0.44, app.legs_color, 0.0, 0.0, 0.0,
+    )
+
+    let l_leg_rot: Quat = quat_from_axis_angle(vec3(1.0, 0.0, 0.0), left_leg_pitch)
+    let l_leg_off: Vec3 = vec3_add(vec3(0.42, hip_y, 0.0), quat_rotate(l_leg_rot, vec3(0.0, -0.875, 0.0)))
+    let p1: MinifigPartPose = mf_place_part(
+        root_pos, root_quat, MF_PART_LEFT_LEG,
+        l_leg_off, l_leg_rot,
+        0.39, 0.875, 0.425, app.legs_color, left_leg_pitch, 0.0, 0.0,
+    )
+
+    let r_leg_rot: Quat = quat_from_axis_angle(vec3(1.0, 0.0, 0.0), right_leg_pitch)
+    let r_leg_off: Vec3 = vec3_add(vec3(-0.42, hip_y, 0.0), quat_rotate(r_leg_rot, vec3(0.0, -0.875, 0.0)))
+    let p2: MinifigPartPose = mf_place_part(
+        root_pos, root_quat, MF_PART_RIGHT_LEG,
+        r_leg_off, r_leg_rot,
+        0.39, 0.875, 0.425, app.legs_color, right_leg_pitch, 0.0, 0.0,
+    )
+
+    let torso_rot: Quat = quat_mul(
+        quat_from_axis_angle(vec3(0.0, 1.0, 0.0), torso_twist),
+        quat_from_axis_angle(vec3(1.0, 0.0, 0.0), torso_lean),
+    )
+    let p3: MinifigPartPose = mf_place_part(
+        root_pos, root_quat, MF_PART_TORSO,
+        vec3(0.0, torso_y, 0.0), torso_rot,
+        0.84, 0.725, 0.44, app.torso_color,
+        0.81, app.chest_emblem_id.to_f64(), if app.back_stud { 1.0 } else { 0.0 },
+    )
+
+    let l_arm_rot: Quat = quat_mul(
+        torso_rot,
+        quat_mul(
+            quat_from_axis_angle(vec3(1.0, 0.0, 0.0), left_arm_pitch),
+            quat_from_axis_angle(vec3(0.0, 0.0, 1.0), -arm_roll_out),
+        ),
+    )
+    let l_sh: Vec3 = vec3(0.86, shoulder_y, 0.0)
+    let l_arm_off: Vec3 = vec3_add(l_sh, quat_rotate(l_arm_rot, vec3(0.0, -0.58, 0.06)))
+    let p4: MinifigPartPose = mf_place_part(
+        root_pos, root_quat, MF_PART_LEFT_ARM,
+        l_arm_off, l_arm_rot,
+        0.19, 0.625, 0.19, app.arms_color, left_arm_pitch, arm_roll_out, 0.0,
+    )
+
+    let r_arm_rot: Quat = quat_mul(
+        torso_rot,
+        quat_mul(
+            quat_from_axis_angle(vec3(1.0, 0.0, 0.0), right_arm_pitch),
+            quat_from_axis_angle(vec3(0.0, 0.0, 1.0), arm_roll_out),
+        ),
+    )
+    let r_sh: Vec3 = vec3(-0.86, shoulder_y, 0.0)
+    let r_arm_off: Vec3 = vec3_add(r_sh, quat_rotate(r_arm_rot, vec3(0.0, -0.58, 0.06)))
+    let p5: MinifigPartPose = mf_place_part(
+        root_pos, root_quat, MF_PART_RIGHT_ARM,
+        r_arm_off, r_arm_rot,
+        0.19, 0.625, 0.19, app.arms_color, right_arm_pitch, arm_roll_out, 0.0,
+    )
+
+    let l_claw_off: Vec3 = vec3_add(l_sh, quat_rotate(l_arm_rot, vec3(0.0, -1.24, 0.16)))
+    let p6: MinifigPartPose = mf_place_part(
+        root_pos, root_quat, MF_PART_LEFT_CLAW,
+        l_claw_off, l_arm_rot,
+        0.24, 0.24, 0.28, app.hands_color,
+        0.39, app.left_held_item.to_f64(), if mf.seated { 1.0 } else { 0.0 },
+    )
+
+    let r_claw_off: Vec3 = vec3_add(r_sh, quat_rotate(r_arm_rot, vec3(0.0, -1.24, 0.16)))
+    let p7: MinifigPartPose = mf_place_part(
+        root_pos, root_quat, MF_PART_RIGHT_CLAW,
+        r_claw_off, r_arm_rot,
+        0.24, 0.24, 0.28, app.hands_color,
+        0.39, app.right_held_item.to_f64(), if mf.seated { 1.0 } else { 0.0 },
+    )
+
+    let head_rot: Quat = quat_mul(
+        torso_rot,
+        quat_from_axis_angle(vec3(1.0, 0.0, 0.0), -mf.head_pitch * 0.6),
+    )
+    let p8: MinifigPartPose = mf_place_part(
+        root_pos, root_quat, MF_PART_HEAD,
+        vec3(0.0, head_y, torso_lean * 0.25), head_rot,
+        0.62, 0.51, 0.62, app.head_color,
+        CAT_STUD_R, app.face_visor_id.to_f64(), app.helmet_hair_id.to_f64(),
+    )
+
+    MinifigPose { parts: [move p0, move p1, move p2, move p3, move p4, move p5, move p6, move p7, move p8] }
+}
+
+pub fn minifig_export_pose_flat(
+    world: UnifiedWorld,
+    mf: MinifigCharacter,
+    cam_sx: i64,
+    cam_sy: i64,
+    cam_sz: i64,
+    mut out_parts: [f64],
+) -> u32 {
+    if out_parts.len() < MINIFIG_PART_COUNT * MINIFIG_PART_STRIDE { return 0u32 }
+    let pose: MinifigPose = minifig_compute_pose(world, mf)
+    let fl: u32 = (if mf.seated { 1u32 } else { 0u32 })
+        | (if mf.grounded { 2u32 } else { 0u32 })
+        | (if mf.knockback_timer > 0.0 { 4u32 } else { 0u32 })
+        | (if mf.swimming { 8u32 } else { 0u32 })
+
+    for i in 0u64..MINIFIG_PART_COUNT {
+        let rp: Vec3 = sector_relative_to(pose.parts[i].pos, cam_sx, cam_sy, cam_sz)
+        let pq: Quat = pose.parts[i].quat
+        let o: u64 = i * MINIFIG_PART_STRIDE
+        out_parts[o] = rp.x
+        out_parts[o + 1u64] = rp.y
+        out_parts[o + 2u64] = rp.z
+        out_parts[o + 3u64] = pq.x
+        out_parts[o + 4u64] = pq.y
+        out_parts[o + 5u64] = pq.z
+        out_parts[o + 6u64] = pq.w
+        out_parts[o + 7u64] = pose.parts[i].hx
+        out_parts[o + 8u64] = pose.parts[i].hy
+        out_parts[o + 9u64] = pose.parts[i].hz
+        out_parts[o + 10u64] = pose.parts[i].part_id.to_f64()
+        out_parts[o + 11u64] = pose.parts[i].color_id.to_f64()
+        out_parts[o + 12u64] = pose.parts[i].extra0
+        out_parts[o + 13u64] = pose.parts[i].extra1
+        out_parts[o + 14u64] = pose.parts[i].extra2
+        out_parts[o + 15u64] = fl.to_f64()
+    }
+    MINIFIG_PART_COUNT.to_u32()
+}
+
+@export("eb_minifig_part_count")
+pub fn eb_minifig_part_count() -> u32 {
+    MINIFIG_PART_COUNT.to_u32()
+}

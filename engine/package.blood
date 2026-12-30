@@ -1,0 +1,19 @@
+Package {
+    name: "everbrick"
+    version: "0.3.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "part",
+            "profile",
+            "impulse",
+            "edit",
+            "bond",
+            "batch",
+            "newer",
+            "extent",
+            "contact",
+            "eb_*"
+        ]
+    }
+}

@@ -1,0 +1,609 @@
+namespace everbrick
+
+// SI dynamics. Positive follower coordinates point along the driven sense
+// (opposite the pinion in a common right-handed spur frame).
+pub const TM_GEAR_MODULE: f64 = 0.001
+pub const TM_GEAR_STUD: f64 = 0.008
+pub const TM_GEAR_CLUTCH: f64 = 0.032
+pub const TM_GEAR_WORDS: u32 = 24u32
+priv const TM_GEAR_HERTZ: f64 = 1.6e8
+priv const TM_GEAR_DAMP: f64 = 12000.0
+
+priv fn tm_gear_limit(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn tm_gear_finite(s: [f64], n: u64) -> bool {
+    if s.len() < n { return false }
+    for i in 0u64..n {
+        if !std.f64.is_finite(s[i]) { return false }
+    }
+    true
+}
+
+pub fn tm_gear_supported(z: u32) -> bool {
+    z == 8u32 || z == 12u32 || z == 16u32 || z == 20u32 || z == 24u32 || z == 36u32 || z == 40u32
+}
+
+priv fn tm_gear_pitch(z: f64) -> f64 {
+    0.5 * TM_GEAR_MODULE * z
+}
+
+priv fn tm_gear_pressure() -> f64 {
+    // One compatible family. 8 tan(alpha) must exceed pi to cover a
+    // full base pitch for two unmodified 8T involutes at nominal spacing.
+    std.f64.PI / 8.0
+}
+
+priv fn tm_gear_lash() -> f64 {
+    std.f64.PI / 120.0
+}
+
+@export("eb_tm_pitch_mm")
+pub fn eb_tm_pitch_mm(z: u32) -> f64 {
+    if !tm_gear_supported(z) { return 0.0 }
+    2000.0 * tm_gear_pitch(z.to_f64())
+}
+
+@export("eb_tm_center_studs")
+pub fn eb_tm_center_studs(z1: u32, z2: u32) -> f64 {
+    if !tm_gear_supported(z1) || !tm_gear_supported(z2) { return 0.0 }
+    (tm_gear_pitch(z1.to_f64()) + tm_gear_pitch(z2.to_f64())) / TM_GEAR_STUD
+}
+
+// Point on the unmodified involute, in mm, from base circle to addendum.
+// roll = tan(local pressure angle). Back-cone development for straight bevels.
+@export("eb_tm_involute")
+pub fn eb_tm_involute(z: u32, mate: u32, bevel: u32, roll: f64, mut out: [f64]) -> u32 {
+    if !tm_gear_supported(z) || !tm_gear_supported(mate) || bevel > 1u32 || out.len() < 5u64
+        || !std.f64.is_finite(roll) || roll < 0.0 { return 0u32 }
+    let cone: f64 = if bevel == 1u32 { std.f64.atan2(z.to_f64(), mate.to_f64()) } else { 0.0 }
+    let r: f64 = 1000.0 * tm_gear_pitch(z.to_f64()) / std.f64.cos(cone)
+    let base: f64 = r * std.f64.cos(tm_gear_pressure())
+    if base * std.f64.sqrt(1.0 + roll * roll) > r + 1.0 { return 0u32 }
+    let c: f64 = std.f64.cos(roll)
+    let t: f64 = std.f64.sin(roll)
+    out[0] = base * (c + roll * t)
+    out[1] = base * (t - roll * c)
+    out[2] = cone
+    out[3] = base
+    out[4] = std.f64.PI * TM_GEAR_MODULE * 1000.0 * std.f64.cos(tm_gear_pressure())
+    1u32
+}
+
+// The length of active involute from pitch point to addendum, measured
+// along the common tangent to the two base circles.
+priv fn tm_gear_path(r: f64, cosine: f64, sine: f64) -> f64 {
+    let tip: f64 = r + TM_GEAR_MODULE
+    std.f64.sqrt(tip * tip - r * r * cosine * cosine) - r * sine
+}
+
+@derive(Copy)
+priv struct TmMesh {
+    pub a: f64
+    pub b: f64
+    pub gap: f64
+    pub phase: f64
+    pub cosine: f64
+    pub pairs: f64
+}
+
+priv fn tm_gear_mesh(s: [f64]) -> TmMesh {
+    let r1: f64 = tm_gear_pitch(s[9])
+    let r2: f64 = tm_gear_pitch(s[10])
+    let cosine: f64 = std.f64.cos(tm_gear_pressure())
+    let sine: f64 = std.f64.sin(tm_gear_pressure())
+    let a: f64 = r1 * cosine
+    let b: f64 = r2 * cosine
+    let cone: f64 = if s[11] == 1.0 { std.f64.atan2(r1, r2) } else { 0.0 }
+    let v1: f64 = r1 / std.f64.cos(cone)
+    let v2: f64 = if s[11] == 1.0 { r2 / std.f64.sin(cone) } else { r2 }
+    let pitch: f64 = std.f64.PI * TM_GEAR_MODULE * cosine
+    let approach: f64 = tm_gear_limit(tm_gear_path(v2, cosine, sine), 0.0, v1 * sine)
+    let recess: f64 = tm_gear_limit(tm_gear_path(v1, cosine, sine), 0.0, v2 * sine)
+    let turns: f64 = s[0] * a / pitch
+    let travel: f64 = (turns - std.f64.floor(turns)) * pitch
+    let pairs: f64 = 0.0
+    // Each tooth pair has its own pitch-length interval of engagement.
+    for j in -2i32..3i32 {
+        let distance: f64 = travel + j.to_f64() * pitch
+        if distance >= -approach && distance <= recess { pairs += 1.0 }
+    }
+    TmMesh {
+        a, b, gap: a * tm_gear_lash(), phase: a * s[0] - b * s[2], cosine, pairs,
+    }
+}
+
+// Implicit, unilateral Hertz law. Solve for end compression, not a velocity
+// ratio. Damping acts only on closing teeth, with no traction across the gap.
+priv fn tm_gear_force(depth: f64, old: f64, dt: f64, pairs: f64) -> f64 {
+    let rate: f64 = if depth > old { (depth - old) / dt } else { 0.0 }
+    pairs * std.f64.sqrt(depth) * (TM_GEAR_HERTZ * depth + TM_GEAR_DAMP * rate)
+}
+
+@derive(Copy)
+priv struct TmFlank {
+    pub w1: f64
+    pub w2: f64
+    pub force: f64
+    pub depth: f64
+}
+
+priv fn tm_gear_contact(m: TmMesh, dt: f64, u: f64, v: f64, i1: f64, i2: f64) -> TmFlank {
+    let free: f64 = m.phase + dt * (m.a * u - m.b * v)
+    let over: f64 = std.f64.abs(free) - m.gap
+    if over <= 0.0 || m.pairs == 0.0 {
+        return TmFlank { w1: u, w2: v, force: 0.0, depth: 0.0 }
+    }
+    let side: f64 = if free > 0.0 { 1.0 } else { -1.0 }
+    let old: f64 = side * m.phase - m.gap
+    if old < 0.0 { old = 0.0 }
+    let mobility: f64 = m.a * m.a / i1 + m.b * m.b / i2
+    let low: f64 = 0.0
+    let high: f64 = over
+    for _iteration in 0i32..52i32 {
+        let d: f64 = (low + high) * 0.5
+        let trial: f64 = d + dt * dt * mobility * tm_gear_force(d, old, dt, m.pairs)
+        if trial < over { low = d } else { high = d }
+    }
+    let depth: f64 = (low + high) * 0.5
+    let force: f64 = side * tm_gear_force(depth, old, dt, m.pairs)
+    let impulse: f64 = dt * force
+    TmFlank { w1: u - m.a * impulse / i1, w2: v + m.b * impulse / i2, force, depth }
+}
+
+@export("eb_tm_state_words")
+pub fn eb_tm_state_words() -> u32 {
+    TM_GEAR_WORDS
+}
+
+// 0..5: input rim, output rim, motor hub (angle, rate) pairs
+// 6..8: respective inertias, 9..10: tooth counts, 11..13: bevel, clutch, jam
+// 14..23: Ft, mesh torques, transmitted torque, jam reactions, slip rate,
+//         active tooth pairs, flank compression in metres, signed normal force.
+@export("eb_tm_reset")
+pub fn eb_tm_reset(mut s: [f64], z1: u32, z2: u32, bevel: u32, clutch: u32,
+    i1: f64, i2: f64, ih: f64) -> u32 {
+    if s.len() < TM_GEAR_WORDS.to_u64() || !tm_gear_supported(z1) || !tm_gear_supported(z2)
+        || bevel > 1u32 || clutch > 1u32 || (clutch == 1u32 && (z1 != 24u32 || ih <= 0.0))
+        || i1 <= 0.0 || i2 <= 0.0 || ih < 0.0 || !std.f64.is_finite(i1 + i2 + ih) { return 0u32 }
+    for i in 0u64..24u64 { s[i] = 0.0 }
+    s[6] = i1
+    s[7] = i2
+    s[8] = ih
+    s[9] = z1.to_f64()
+    s[10] = z2.to_f64()
+    s[11] = bevel.to_f64()
+    s[12] = clutch.to_f64()
+    1u32
+}
+
+priv fn tm_gear_valid(s: [f64]) -> bool {
+    if !tm_gear_finite(s, 24u64) || s[6] <= 0.0 || s[7] <= 0.0 || s[8] < 0.0 { return false }
+    for i in 9u64..11u64 {
+        if s[i] < 8.0 || s[i] > 40.0 || std.f64.floor(s[i]) != s[i] { return false }
+        if !tm_gear_supported(s[i].to_u32()) { return false }
+    }
+    for i in 11u64..14u64 {
+        if s[i] != 0.0 && s[i] != 1.0 { return false }
+    }
+    s[12] == 0.0 || (s[8] > 0.0 && s[9] == 24.0)
+}
+
+// Swept box against the throat of the two addendum envelopes. Coordinates
+// are in a pitch-point frame in mm: radial, tangential and face-width axes.
+// A lodged brick remains a bilateral tooth stop until the caller clears it.
+@export("eb_tm_brick")
+pub fn eb_tm_brick(mut s: [f64], previous: [f64], current: [f64], half: [f64]) -> u32 {
+    if !tm_gear_valid(s) || !tm_gear_finite(previous, 3u64) || !tm_gear_finite(current, 3u64)
+        || !tm_gear_finite(half, 3u64) { return 0u32 }
+    let smaller: f64 = if s[9] < s[10] { s[9] } else { s[10] }
+    let throat: [f64; 3] = [1.0, std.f64.sqrt(smaller + 1.0), 3.0]
+    let enter: f64 = 0.0
+    let leave: f64 = 1.0
+    for i in 0u64..3u64 {
+        if half[i] <= 0.0 { return 0u32 }
+        let limit: f64 = half[i] + throat[i]
+        let delta: f64 = current[i] - previous[i]
+        if std.f64.abs(delta) < 1.0e-14 {
+            if std.f64.abs(previous[i]) > limit { return 0u32 }
+        } else {
+            let a: f64 = (-limit - previous[i]) / delta
+            let b: f64 = (limit - previous[i]) / delta
+            let lo: f64 = if a < b { a } else { b }
+            let hi: f64 = if a < b { b } else { a }
+            if lo > enter { enter = lo }
+            if hi < leave { leave = hi }
+            if enter > leave { return 0u32 }
+        }
+    }
+    s[13] = 1.0
+    1u32
+}
+
+@export("eb_tm_clear_brick")
+pub fn eb_tm_clear_brick(mut s: [f64]) -> u32 {
+    if !tm_gear_valid(s) { return 0u32 }
+    s[13] = 0.0
+    1u32
+}
+
+// Solve the rim and hub as a single inertia first. If that would require
+// excessive clutch impulse, re-solve the mesh with a saturated hub impulse.
+// The jam reaction includes the momentum needed to arrest a moving gear.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tm_gear_step_impl(mut s: [f64], dt: f64, motor: f64, load: f64) -> u32 {
+    if !tm_gear_valid(s) || !std.f64.is_finite(motor) || !std.f64.is_finite(load)
+        || !(dt > 0.0 && dt <= 1.0) { return 0u32 }
+    let mesh: TmMesh = tm_gear_mesh(s)
+    let i1: f64 = s[6]
+    let i2: f64 = s[7]
+    let ih: f64 = s[8]
+    let clutch: bool = s[12] == 1.0
+    let jam: bool = s[13] == 1.0
+    let free2: f64 = s[3] - dt * load / i2
+    let hub: f64 = s[5]
+    let drive: f64 = motor
+    let contact: TmFlank = TmFlank { w1: 0.0, w2: 0.0, force: 0.0, depth: 0.0 }
+    let reaction1: f64 = 0.0
+    let reaction2: f64 = 0.0
+    if jam {
+        if clutch {
+            drive = tm_gear_limit(motor + ih * hub / dt, -TM_GEAR_CLUTCH, TM_GEAR_CLUTCH)
+            hub += (motor - drive) * dt / ih
+        }
+        let d: f64 = std.f64.abs(mesh.phase) - mesh.gap
+        if d > 0.0 {
+            let sign: f64 = if mesh.phase > 0.0 { 1.0 } else { -1.0 }
+            contact.depth = d
+            contact.force = sign * tm_gear_force(d, d, dt, mesh.pairs)
+        }
+        reaction1 = mesh.a * contact.force - drive - i1 * s[1] / dt
+        reaction2 = load - mesh.b * contact.force - i2 * s[3] / dt
+    } else if clutch {
+        let together: f64 = (i1 * s[1] + ih * hub + motor * dt) / (i1 + ih)
+        contact = tm_gear_contact(mesh, dt, together, free2, i1 + ih, i2)
+        let required: f64 = motor + ih * (hub - contact.w1) / dt
+        if std.f64.abs(required) <= TM_GEAR_CLUTCH {
+            drive = required
+            hub = contact.w1
+        } else {
+            drive = tm_gear_limit(required, -TM_GEAR_CLUTCH, TM_GEAR_CLUTCH)
+            hub += (motor - drive) * dt / ih
+            contact = tm_gear_contact(mesh, dt, s[1] + drive * dt / i1, free2, i1, i2)
+        }
+    } else {
+        contact = tm_gear_contact(mesh, dt, s[1] + motor * dt / i1, free2, i1, i2)
+    }
+    if !clutch { hub = contact.w1 }
+    let angle1: f64 = s[0] + contact.w1 * dt
+    let angle2: f64 = s[2] + contact.w2 * dt
+    let hub_angle: f64 = if clutch { s[4] + hub * dt } else { angle1 }
+    if !std.f64.is_finite(angle1 + angle2 + hub_angle) || !std.f64.is_finite(contact.force)
+        || !std.f64.is_finite(reaction1 + reaction2) { return 0u32 }
+    s[0] = angle1
+    s[1] = contact.w1
+    s[2] = angle2
+    s[3] = contact.w2
+    s[4] = hub_angle
+    s[5] = hub
+    s[14] = mesh.cosine * contact.force
+    s[15] = mesh.a * contact.force
+    s[16] = mesh.b * contact.force
+    s[17] = drive
+    s[18] = reaction1
+    s[19] = reaction2
+    s[20] = hub - contact.w1
+    s[21] = mesh.pairs
+    s[22] = contact.depth
+    s[23] = contact.force
+    1u32
+}
+
+@export("eb_tm_step")
+pub fn eb_tm_step(mut s: [f64], dt: f64, motor: f64, load: f64) -> u32 {
+    tm_gear_step_impl(mut s, dt, motor, load)
+}
+
+// Single-start 4716 approximation. s = worm angle and speed, wheel angle
+// and speed, lead angle, friction angle, resisting reaction, lock flag.
+// Both raising and lowering thresholds follow screw friction. A zero motor
+// need not mean a locked worm if the supplied friction is too low.
+@export("eb_tm_worm")
+pub fn eb_tm_worm(mut s: [f64], dt: f64, motor: f64, load: f64, iw: f64, ig: f64,
+    diameter_mm: f64, friction: f64) -> u32 {
+    if !tm_gear_finite(s, 8u64) || !std.f64.is_finite(dt + motor + load + iw + ig + diameter_mm + friction)
+        || dt <= 0.0 || iw <= 0.0 || ig <= 0.0 || diameter_mm <= 0.0 || friction < 0.0 { return 0u32 }
+    let lead: f64 = std.f64.atan(1.0 / diameter_mm)
+    let rho: f64 = std.f64.atan(friction)
+    if lead + rho >= 0.5 * std.f64.PI { return 0u32 }
+    let ratio: f64 = 24.0
+    let reflected: f64 = iw + ig / (ratio * ratio)
+    let scale: f64 = std.f64.abs(load) / (ratio * std.f64.tan(lead))
+    let raise_tau: f64 = scale * std.f64.tan(lead + rho)
+    let lower_tau: f64 = scale * std.f64.tan(lead - rho)
+    let lo: f64 = if load >= 0.0 { lower_tau } else { -raise_tau }
+    let hi: f64 = if load >= 0.0 { raise_tau } else { -lower_tau }
+    let free: f64 = s[1] * reflected / dt + motor
+    let held: f64 = tm_gear_limit(free, lo, hi)
+    let speed: f64 = (free - held) * dt / reflected
+    s[0] += dt * speed
+    s[1] = speed
+    s[2] += dt * speed / ratio
+    s[3] = speed / ratio
+    s[4] = lead
+    s[5] = rho
+    s[6] = held
+    s[7] = if lead < rho && speed == 0.0 { 1.0 } else { 0.0 }
+    1u32
+}
+
+// 6573. s = C,L,R angular rates, then their angles and the spider impulse.
+// Inverse inertia zero prescribes a speed, including a held wheel or carrier.
+// Row J = (-2,1,1) gives equal axle torque and zero ideal constraint power.
+@export("eb_tm_differential")
+pub fn eb_tm_differential(mut s: [f64], dt: f64, inv_c: f64, inv_l: f64, inv_r: f64,
+    torque_c: f64, torque_l: f64, torque_r: f64) -> u32 {
+    if !tm_gear_finite(s, 7u64) || !std.f64.is_finite(dt + inv_c + inv_l + inv_r + torque_c + torque_l + torque_r)
+        || dt <= 0.0 || inv_c < 0.0 || inv_l < 0.0 || inv_r < 0.0 { return 0u32 }
+    let denom: f64 = 4.0 * inv_c + inv_l + inv_r
+    if denom <= 0.0 { return 0u32 }
+    let c: f64 = s[0] + dt * torque_c * inv_c
+    let l: f64 = s[1] + dt * torque_l * inv_l
+    let r: f64 = s[2] + dt * torque_r * inv_r
+    let impulse: f64 = (2.0 * c - l - r) / denom
+    s[0] = c - 2.0 * inv_c * impulse
+    s[1] = l + inv_l * impulse
+    s[2] = r + inv_r * impulse
+    s[3] += dt * s[0]
+    s[4] += dt * s[1]
+    s[5] += dt * s[2]
+    s[6] = impulse
+    1u32
+}
+
+// 3743. Reduced coordinate with reflected carriage mass. The unilateral
+// stop consumes only the remaining stroke and arrests BOTH velocities.
+// s = shaft angle, rate, rack metres, m/s, signed stop impulse in N s.
+@export("eb_tm_rack")
+pub fn eb_tm_rack(mut s: [f64], z: u32, dt: f64, inertia: f64, mass: f64,
+    motor: f64, force: f64, lower: f64, upper: f64) -> u32 {
+    if !tm_gear_finite(s, 5u64) || !tm_gear_supported(z) || !std.f64.is_finite(dt + inertia + mass + motor + force + lower + upper)
+        || dt <= 0.0 || inertia <= 0.0 || mass <= 0.0 || lower >= upper || s[2] < lower || s[2] > upper { return 0u32 }
+    let r: f64 = tm_gear_pitch(z.to_f64())
+    let effective: f64 = inertia + mass * r * r
+    let free: f64 = (inertia * s[1] + mass * r * s[3] + (motor + force * r) * dt) / effective
+    let trial: f64 = s[2] + dt * free * r
+    let end: f64 = tm_gear_limit(trial, lower, upper)
+    let stopped: bool = (trial >= upper && free > 0.0) || (trial <= lower && free < 0.0)
+    s[0] += (end - s[2]) / r
+    s[1] = if stopped { 0.0 } else { free }
+    s[2] = end
+    s[3] = s[1] * r
+    s[4] = if stopped { -effective * free / r } else { 0.0 }
+    1u32
+}
+
+// Closed slider-crank loop. out = extension, linear speed, dx/dtheta,
+// rod angle, generalized torque from a signed piston force.
+@export("eb_tm_piston")
+pub fn eb_tm_piston(theta: f64, omega: f64, radius: f64, rod: f64, force: f64, mut out: [f64]) -> u32 {
+    if out.len() < 5u64 || !std.f64.is_finite(theta + omega + radius + rod + force)
+        || radius <= 0.0 || rod <= radius { return 0u32 }
+    let y: f64 = radius * std.f64.sin(theta)
+    let x: f64 = radius * std.f64.cos(theta)
+    let link: f64 = std.f64.sqrt((rod - y) * (rod + y))
+    let jac: f64 = -y - x * y / link
+    out[0] = x + link
+    out[1] = omega * jac
+    out[2] = jac
+    out[3] = std.f64.atan2(y, link)
+    out[4] = force * jac
+    1u32
+}
+
+// 61903 Hooke joint. atan2 of the phase difference preserves full turns.
+// out = unwrapped output angle, rate, velocity ratio, reflected input torque.
+@export("eb_tm_universal")
+pub fn eb_tm_universal(theta: f64, omega: f64, bend: f64, load: f64, mut out: [f64]) -> u32 {
+    if out.len() < 4u64 || !std.f64.is_finite(theta + omega + bend + load)
+        || std.f64.abs(bend) >= 0.5 * std.f64.PI { return 0u32 }
+    let c: f64 = std.f64.cos(bend)
+    let x: f64 = std.f64.cos(theta)
+    let y: f64 = std.f64.sin(theta)
+    let ratio: f64 = c / (x * x + c * c * y * y)
+    out[0] = theta + std.f64.atan2((c - 1.0) * x * y, x * x + c * y * y)
+    out[1] = omega * ratio
+    out[2] = ratio
+    out[3] = load * ratio
+    1u32
+}
+
+test "tm pitch geometry and involute pitch point for all spur and straight bevel sizes" {
+    let sizes: [u32; 7] = [8u32, 12u32, 16u32, 20u32, 24u32, 36u32, 40u32]
+    let out: [f64; 5] = [0.0; 5]
+    let s: [f64; 24] = [0.0; 24]
+    for i in 0u64..7u64 {
+        let z: u32 = sizes[i]
+        assert std.f64.abs(eb_tm_pitch_mm(z) - z.to_f64()) < 1.0e-12
+        assert std.f64.abs(eb_tm_center_studs(z, 24u32) - (z.to_f64() + 24.0) / 16.0) < 1.0e-12
+        for bevel in 0u32..2u32 {
+            assert eb_tm_involute(z, 24u32, bevel, std.f64.tan(tm_gear_pressure()), mut out) == 1u32
+            let radius: f64 = std.f64.sqrt(out[0] * out[0] + out[1] * out[1])
+            assert std.f64.abs(2.0 * radius * std.f64.cos(out[2]) - z.to_f64()) < 1.0e-10
+            if bevel == 1u32 { assert out[2] > 0.0 }
+            assert eb_tm_reset(mut s, z, 24u32, bevel, 0u32, 2.0e-6, 8.0e-6, 0.0) == 1u32
+            s[0] = tm_gear_lash() + 0.0005
+            assert eb_tm_step(mut s, 0.0001, 0.0, 0.0) == 1u32
+            assert s[1] < 0.0 && s[3] > 0.0 && s[21] >= 1.0
+            assert std.f64.abs(s[16] * z.to_f64() - s[15] * 24.0) < 1.0e-9
+        }
+    }
+    assert eb_tm_center_studs(8u32, 24u32) == 2.0
+    assert eb_tm_reset(mut s, 9u32, 24u32, 0u32, 0u32, 1.0, 1.0, 0.0) == 0u32
+}
+
+test "tm loaded 8T to 24T steady flank gives exact 3 to 1 speed, torque and equal power" {
+    let s: [f64; 24] = [0.0; 24]
+    assert eb_tm_reset(mut s, 8u32, 24u32, 0u32, 0u32, 2.0e-6, 8.0e-6, 0.0) == 1u32
+    let d: f64 = 0.00001
+    let arm: f64 = 0.004 * std.f64.cos(std.f64.PI / 8.0)
+    let motor: f64 = arm * TM_GEAR_HERTZ * d * std.f64.sqrt(d)
+    s[0] = std.f64.PI / 120.0 + d / arm
+    s[1] = 30.0
+    s[3] = 10.0
+    for _step in 0i32..64i32 {
+        assert eb_tm_step(mut s, 0.0001, motor, 3.0 * motor) == 1u32
+        assert s[14] > 0.0 && s[21] == 1.0
+        assert std.f64.abs(s[15] - motor) < 1.0e-10
+        assert std.f64.abs(s[16] / s[15] - 3.0) < 1.0e-11
+        assert std.f64.abs(s[1] - 3.0 * s[3]) < 1.0e-8
+        assert std.f64.abs(s[15] * s[1] - s[16] * s[3]) < 1.0e-9
+    }
+}
+
+test "tm motor takes up both sides of backlash and accelerates a free inertial follower" {
+    let s: [f64; 24] = [0.0; 24]
+    for side in 0i32..2i32 {
+        let sign: f64 = if side == 0 { 1.0 } else { -1.0 }
+        assert eb_tm_reset(mut s, 8u32, 24u32, 0u32, 0u32, 2.0e-6, 8.0e-6, 0.0) == 1u32
+        s[0] = sign * 1.49 * std.f64.PI / 180.0
+        assert eb_tm_step(mut s, 0.0001, 0.0, 0.0) == 1u32
+        assert s[3] == 0.0 && s[14] == 0.0 && s[22] == 0.0
+        let motor: f64 = 0.01 * sign
+        let dt: f64 = 0.0001
+        for _step in 0i32..100i32 {
+            let w1: f64 = s[1]
+            let w2: f64 = s[3]
+            assert eb_tm_step(mut s, dt, motor, 0.0) == 1u32
+            assert std.f64.abs((s[1] - w1) * s[6] - (motor - s[15]) * dt) < 1.0e-13
+            assert std.f64.abs((s[3] - w2) * s[7] - s[16] * dt) < 1.0e-13
+        }
+        assert sign * s[3] > 1.0 && sign * s[1] < 50.0
+        assert sign * s[2] > 0.0 && tm_gear_finite(s, 24u64)
+    }
+}
+
+test "tm falling brick jams moving rims, spikes reaction and slips only the protected 24T hub" {
+    let s: [f64; 24] = [0.0; 24]
+    let above: [f64; 3] = [0.0, 20.0, 0.0]
+    let below: [f64; 3] = [0.0, -20.0, 0.0]
+    let clear: [f64; 3] = [20.0, 20.0, 0.0]
+    let half: [f64; 3] = [3.9, 4.8, 3.9]
+    for clutch in 0u32..2u32 {
+        assert eb_tm_reset(mut s, 24u32, 8u32, 0u32, clutch, 1.0e-5, 2.0e-6, 1.0e-5) == 1u32
+        s[1] = 12.0
+        s[3] = 36.0
+        s[5] = 12.0
+        assert eb_tm_brick(mut s, above, clear, half) == 0u32 && s[13] == 0.0
+        assert eb_tm_brick(mut s, above, below, half) == 1u32
+        assert eb_tm_step(mut s, 0.001, 0.08, 0.0) == 1u32
+        let peak: f64 = std.f64.abs(s[18])
+        assert peak > 0.1 && std.f64.abs(s[19]) > 0.05
+        assert eb_tm_step(mut s, 0.001, 0.08, 0.0) == 1u32
+        assert peak > std.f64.abs(s[18]) && s[1] == 0.0 && s[3] == 0.0
+        assert s[0] == 0.0 && s[2] == 0.0
+        if clutch == 1u32 {
+            assert s[4] > 0.0 && s[20] > 0.0
+            assert std.f64.abs(100.0 * s[17] - 3.2) < 1.0e-12
+            assert std.f64.abs(s[18] + 0.032) < 1.0e-12
+        } else {
+            assert s[5] == 0.0 && s[20] == 0.0 && s[18] == -0.08
+        }
+        assert eb_tm_clear_brick(mut s) == 1u32
+        assert eb_tm_step(mut s, 0.001, 0.08, 0.0) == 1u32
+        assert s[1] > 0.0 && s[18] == 0.0
+    }
+    assert eb_tm_reset(mut s, 24u32, 8u32, 0u32, 1u32, 1.0e-5, 2.0e-6, 1.0e-5) == 1u32
+    assert eb_tm_brick(mut s, above, below, half) == 1u32
+    assert eb_tm_step(mut s, 0.001, 0.02, 0.0) == 1u32 && s[5] == 0.0
+    assert eb_tm_step(mut s, 0.001, -0.08, 0.0) == 1u32
+    assert s[17] == -0.032 && s[20] < 0.0
+}
+
+test "tm 4716 ratio, self-lock at rest and low-friction counterexample" {
+    let s: [f64; 8] = [0.0; 8]
+    for _step in 0i32..60i32 {
+        assert eb_tm_worm(mut s, 0.001, 0.0, 0.1, 0.00001, 0.0001, 8.0, 0.25) == 1u32
+        assert s[4] < s[5] && s[7] == 1.0 && s[0] == 0.0 && s[1] == 0.0 && s[3] == 0.0
+    }
+    assert eb_tm_worm(mut s, 0.001, 0.05, 0.1, 0.00001, 0.0001, 8.0, 0.25) == 1u32
+    assert s[3] > 0.0 && std.f64.abs(s[1] / s[3] - 24.0) < 1.0e-10
+    let free: [f64; 8] = [0.0; 8]
+    assert eb_tm_worm(mut free, 0.001, 0.0, 0.1, 0.00001, 0.0001, 8.0, 0.01) == 1u32
+    assert free[4] > free[5] && free[1] < 0.0 && free[7] == 0.0
+}
+
+test "tm 6573 locked carrier reverses exactly and held left axle doubles right" {
+    let s: [f64; 7] = [0.0; 7]
+    s[1] = 7.0
+    assert eb_tm_differential(mut s, 0.01, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0) == 1u32
+    assert s[2] / s[1] == -1.0 && s[0] == 0.0
+    s[0] = 5.0
+    s[1] = 0.0
+    assert eb_tm_differential(mut s, 0.01, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0) == 1u32
+    assert s[2] == 10.0 && s[1] == 0.0
+    assert eb_tm_differential(mut s, 0.01, 2.0, 3.0, 1.0, 1.0, 0.0, -0.2) == 1u32
+    assert std.f64.abs(2.0 * s[0] - s[1] - s[2]) < 1.0e-12
+}
+
+test "tm 3743 rack stroke, impact reaction and release from both stops" {
+    let s: [f64; 5] = [0.0; 5]
+    s[1] = 10.0
+    s[3] = 0.04
+    assert eb_tm_rack(mut s, 8u32, 0.1, 0.00001, 0.1, 0.0, 0.0, -0.006, 0.006) == 1u32
+    assert std.f64.abs(s[2] - 0.004) < 1.0e-12 && std.f64.abs(s[0] - 1.0) < 1.0e-12
+    assert eb_tm_rack(mut s, 8u32, 0.1, 0.00001, 0.1, 0.0, 0.0, -0.006, 0.006) == 1u32
+    assert s[2] == 0.006 && s[1] == 0.0 && s[3] == 0.0 && s[4] < 0.0
+    assert eb_tm_rack(mut s, 8u32, 0.1, 0.00001, 0.1, -0.01, 0.0, -0.006, 0.006) == 1u32
+    assert s[2] == -0.006 && s[4] > 0.0 && std.f64.abs(s[2] - 0.004 * s[0]) < 1.0e-12
+}
+
+test "tm crank slider full cycle and 61903 Hooke joint angle derivative and power" {
+    let p: [f64; 5] = [0.0; 5]
+    let u: [f64; 4] = [0.0; 4]
+    let next: [f64; 4] = [0.0; 4]
+    let low: f64 = 1.0
+    let high: f64 = 0.0
+    for i in 0i32..361i32 {
+        let theta: f64 = i.to_f64() * std.f64.PI / 180.0
+        assert eb_tm_piston(theta, 12.0, 0.008, 0.032, 2.0, mut p) == 1u32
+        assert tm_gear_finite(p, 5u64)
+        if p[0] < low { low = p[0] }
+        if p[0] > high { high = p[0] }
+        assert std.f64.abs(p[4] * 12.0 - p[1] * 2.0) < 1.0e-12
+        assert eb_tm_universal(theta, 12.0, 0.6, 0.04, mut u) == 1u32
+        assert eb_tm_universal(theta + 1.0e-6, 12.0, 0.6, 0.04, mut next) == 1u32
+        assert tm_gear_finite(u, 4u64)
+        assert std.f64.abs((next[0] - u[0]) * 1.0e6 - u[2]) < 1.0e-5
+        assert std.f64.abs(u[3] * 12.0 - u[1] * 0.04) < 1.0e-12
+    }
+    assert std.f64.abs(high - low - 0.016) < 1.0e-12
+    assert eb_tm_piston(0.0, 1.0, 0.02, 0.01, 1.0, mut p) == 0u32
+    assert eb_tm_universal(0.0, 1.0, std.f64.PI / 2.0, 0.0, mut u) == 0u32
+}
+
+test "tm continuous contact over one base pitch for all 98 pairings and invalid state rejection" {
+    let s: [f64; 24] = [0.0; 24]
+    let teeth: [u32; 7] = [8u32, 12u32, 16u32, 20u32, 24u32, 36u32, 40u32]
+    for i in 0u64..7u64 {
+        for j in 0u64..7u64 {
+            for mode in 0u32..2u32 {
+                assert eb_tm_reset(mut s, teeth[i], teeth[j], mode, 0u32, 1.0e-5, 1.0e-5, 0.0) == 1u32
+                for sample in 0i32..65i32 {
+                    s[0] = 2.0 * std.f64.PI * sample.to_f64() / (64.0 * teeth[i].to_f64())
+                    let mesh: TmMesh = tm_gear_mesh(s)
+                    assert mesh.pairs >= 1.0 && mesh.pairs <= 2.0
+                }
+            }
+        }
+    }
+    let prior: f64 = s[0]
+    s[9] = 8.5
+    assert eb_tm_step(mut s, 0.001, 0.05, 0.0) == 0u32 && s[0] == prior
+    s[9] = 9.0
+    assert eb_tm_step(mut s, 0.001, 0.05, 0.0) == 0u32 && s[0] == prior
+    s[9] = 8.0
+    s[13] = -1.0
+    assert eb_tm_step(mut s, 0.001, 0.05, 0.0) == 0u32 && s[0] == prior
+}

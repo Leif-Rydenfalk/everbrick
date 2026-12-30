@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="ebMarkTitle ebMarkDesc">
+  <title id="ebMarkTitle">EVERBRICK Isometric Studded Brick Emblem</title>
+  <desc id="ebMarkDesc">Iconic 2x2 yellow studded isometric brick cube with an interlocking cobalt base plate and sweeping orbital flight ring.</desc>
+  <defs>
+    <linearGradient id="ebTopFace" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#FFE885"/>
+      <stop offset="55%" stop-color="#F7C92A"/>
+      <stop offset="100%" stop-color="#EAB308"/>
+    </linearGradient>
+    <linearGradient id="ebLeftFace" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F2BD1A"/>
+      <stop offset="100%" stop-color="#CE9206"/>
+    </linearGradient>
+    <linearGradient id="ebRightFace" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#DF9E0A"/>
+      <stop offset="100%" stop-color="#B57804"/>
+    </linearGradient>
+    <linearGradient id="ebStudSide" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#D99808"/>
+      <stop offset="32%" stop-color="#FFE47A"/>
+      <stop offset="72%" stop-color="#F2BD1A"/>
+      <stop offset="100%" stop-color="#BA7E05"/>
+    </linearGradient>
+    <linearGradient id="ebStudTop" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#FFF5B8"/>
+      <stop offset="55%" stop-color="#FDE047"/>
+      <stop offset="100%" stop-color="#EAB308"/>
+    </linearGradient>
+    <linearGradient id="ebPlateLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="ebPlateRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E40AF"/>
+      <stop offset="100%" stop-color="#132B78"/>
+    </linearGradient>
+    <linearGradient id="ebOrbitFront" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1D63ED"/>
+      <stop offset="48%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#189A5B"/>
+    </linearGradient>
+    <linearGradient id="ebOrbitBack" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1D63ED" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.32"/>
+    </linearGradient>
+    <radialGradient id="ebShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#091124" stop-opacity="0.30"/>
+      <stop offset="65%" stop-color="#091124" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#091124" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Soft ambient studio shadow -->
+  <ellipse cx="128" cy="222" rx="76" ry="20" fill="url(#ebShadow)"/>
+
+  <!-- Back half of orbital flight ring (behind brick) -->
+  <g transform="rotate(-17 128 134)">
+    <path d="M 22 134 A 106 34 0 0 1 234 134" fill="none" stroke="url(#ebOrbitBack)" stroke-width="8" stroke-linecap="round"/>
+  </g>
+
+  <!-- Interlocking Sky Cobalt base plate -->
+  <g stroke="#091124" stroke-width="3" stroke-linejoin="round">
+    <polygon points="64,170 128,207 128,220 64,183" fill="url(#ebPlateLeft)"/>
+    <polygon points="128,207 192,170 192,183 128,220" fill="url(#ebPlateRight)"/>
+  </g>
+
+  <!-- Main 2x2 Iconic Brick Yellow cube body -->
+  <g stroke="#091124" stroke-width="3.2" stroke-linejoin="round">
+    <polygon points="64,108 128,145 128,207 64,170" fill="url(#ebLeftFace)"/>
+    <polygon points="128,145 192,108 192,170 128,207" fill="url(#ebRightFace)"/>
+    <polygon points="128,71 192,108 128,145 64,108" fill="url(#ebTopFace)"/>
+  </g>
+
+  <!-- Sculpted bevel highlights on cube edges -->
+  <polyline points="67,108 128,73.5 189,108" fill="none" stroke="#FFF9D6" stroke-width="2.2" stroke-linecap="round" opacity="0.85"/>
+  <line x1="128" y1="147" x2="128" y2="204" stroke="#FFE98A" stroke-width="1.8" stroke-linecap="round" opacity="0.6"/>
+  <polyline points="66,169 128,205 190,169" fill="none" stroke="#091124" stroke-width="2.4" opacity="0.9"/>
+
+  <!-- Stud 1: Back (North) -->
+  <g>
+    <ellipse cx="130" cy="92" rx="16.5" ry="9.4" fill="#8A5700" opacity="0.28"/>
+    <path d="M 112.5 78 L 112.5 90 A 15.5 9 0 0 0 143.5 90 L 143.5 78 Z" fill="url(#ebStudSide)" stroke="#091124" stroke-width="2.6" stroke-linejoin="round"/>
+    <ellipse cx="128" cy="78" rx="15.5" ry="9" fill="url(#ebStudTop)" stroke="#091124" stroke-width="2.6"/>
+    <path d="M 118 76 A 11 5.5 0 0 1 136 74.5" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" opacity="0.85"/>
+  </g>
+
+  <!-- Stud 2: Left (West) -->
+  <g>
+    <ellipse cx="98" cy="110" rx="16.5" ry="9.4" fill="#8A5700" opacity="0.28"/>
+    <path d="M 80.5 96 L 80.5 108 A 15.5 9 0 0 0 111.5 108 L 111.5 96 Z" fill="url(#ebStudSide)" stroke="#091124" stroke-width="2.6" stroke-linejoin="round"/>
+    <ellipse cx="96" cy="96" rx="15.5" ry="9" fill="url(#ebStudTop)" stroke="#091124" stroke-width="2.6"/>
+    <path d="M 86 94 A 11 5.5 0 0 1 104 92.5" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" opacity="0.85"/>
+  </g>
+
+  <!-- Stud 3: Right (East) -->
+  <g>
+    <ellipse cx="162" cy="110" rx="16.5" ry="9.4" fill="#8A5700" opacity="0.28"/>
+    <path d="M 144.5 96 L 144.5 108 A 15.5 9 0 0 0 175.5 108 L 175.5 96 Z" fill="url(#ebStudSide)" stroke="#091124" stroke-width="2.6" stroke-linejoin="round"/>
+    <ellipse cx="160" cy="96" rx="15.5" ry="9" fill="url(#ebStudTop)" stroke="#091124" stroke-width="2.6"/>
+    <path d="M 150 94 A 11 5.5 0 0 1 168 92.5" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" opacity="0.85"/>
+  </g>
+
+  <!-- Stud 4: Front (South) -->
+  <g>
+    <ellipse cx="130" cy="128" rx="16.5" ry="9.4" fill="#8A5700" opacity="0.30"/>
+    <path d="M 112.5 114 L 112.5 126 A 15.5 9 0 0 0 143.5 126 L 143.5 114 Z" fill="url(#ebStudSide)" stroke="#091124" stroke-width="2.6" stroke-linejoin="round"/>
+    <ellipse cx="128" cy="114" rx="15.5" ry="9" fill="url(#ebStudTop)" stroke="#091124" stroke-width="2.6"/>
+    <path d="M 118 112 A 11 5.5 0 0 1 136 110.5" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" opacity="0.9"/>
+  </g>
+
+  <!-- Front half of orbital flight ring (sweeping in front of brick) -->
+  <g transform="rotate(-17 128 134)">
+    <path d="M 234 134 A 106 34 0 0 1 22 134" fill="none" stroke="#091124" stroke-width="13" stroke-linecap="round"/>
+    <path d="M 234 134 A 106 34 0 0 1 22 134" fill="none" stroke="url(#ebOrbitFront)" stroke-width="8" stroke-linecap="round"/>
+    <path d="M 218 143 A 104 32 0 0 1 40 144" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" opacity="0.55"/>
+    <!-- Crimson action orbiter & Emerald micro-spark -->
+    <circle cx="215" cy="146" r="9.5" fill="#E32929" stroke="#091124" stroke-width="2.8"/>
+    <circle cx="212.5" cy="143.5" r="2.8" fill="#FFA8A8"/>
+    <circle cx="44" cy="115" r="5.5" fill="#189A5B" stroke="#091124" stroke-width="2.2"/>
+  </g>
+</svg>

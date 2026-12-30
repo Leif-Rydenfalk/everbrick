@@ -1,0 +1,2600 @@
+namespace everbrick_gpu
+
+// Pure Blood (0.0.26) Vulkan GPU Space & Planets Renderer (--cosmos mode)
+// Renders 4 ultra-high-detail 1280x720 space & planetary LEGO screenshots (165k-230k real micro-bevel bricks each)
+// on NVIDIA GTX 1060 6GB:
+//   1. space_01_flat_earth_from_orbit.png         - Entire Square Flat-Earth LEGO continent (12 biomes, cities, edge waterfalls, bedrock/lava core)
+//   2. space_02_real_sphere_moon_and_flat_earth.png - Massive Real 3D Spherical LEGO Moon (terraced craters, maria, rays, Lunar Base & Rover) + Flat-Earthrise + Starship
+//   3. space_03_full_solar_system_planets.png     - Full Cosmic Solar System Panorama (Sun, Flat Earth, Sphere Moon, Mars, Ringed Gas Giant, Europa, Io, Asteroid Belt, Starships)
+//   4. space_04_orbital_station_and_cities.png    - Low-Orbit Space Station & Starfighter above Flat Earth Metropolis/Mountains/Canyon with Giant Moon & Ringed Planet rising!
+
+// =============================================================================
+// COSMOS PALETTE (0xAARRGGBB)
+// =============================================================================
+priv const CS_SNOW: u32           = 0xFFF4F7FCu32
+priv const CS_ICE_LIGHT: u32      = 0xFFCBEBF8u32
+priv const CS_ICE_BLUE: u32       = 0xFF7EC8E8u32
+priv const CS_ICE_TRANS: u32      = 0xB89EE8FFu32
+priv const CS_GRANITE_LT: u32     = 0xFF9EA4ACu32
+priv const CS_GRANITE_DK: u32     = 0xFF5D636Cu32
+priv const CS_BASALT: u32         = 0xFF2E323Au32
+priv const CS_BEDROCK: u32        = 0xFF1F2228u32
+priv const CS_EARTH_BROWN: u32    = 0xFF6B4428u32
+priv const CS_SOIL_TAN: u32       = 0xFF8C6640u32
+
+priv const CS_FOREST_DK: u32      = 0xFF174A2Eu32
+priv const CS_FOREST_MD: u32      = 0xFF257A3Eu32
+priv const CS_FOREST_LT: u32      = 0xFF42A648u32
+priv const CS_MEADOW: u32         = 0xFF6EC248u32
+priv const CS_FARM_GOLD: u32      = 0xFFD9B84Au32
+
+priv const CS_DESERT_LT: u32      = 0xFFF0D496u32
+priv const CS_DESERT_MD: u32      = 0xFFE0B462u32
+priv const CS_DESERT_DK: u32      = 0xFFC68E42u32
+priv const CS_CANYON_RED: u32     = 0xFFB84422u32
+priv const CS_CANYON_ORG: u32     = 0xFFD46428u32
+priv const CS_CANYON_DK: u32      = 0xFF7E2B18u32
+
+priv const CS_OCEAN_DEEP: u32     = 0xFF0A2E68u32
+priv const CS_OCEAN_MID: u32      = 0xFF1256A6u32
+priv const CS_CORAL_TEAL: u32     = 0xFF1CB8B4u32
+priv const CS_WATER_TRANS: u32    = 0xC81A82DCu32
+priv const CS_WATER_SHALLOW: u32  = 0xBC28D4D8u32
+priv const CS_WATER_FOAM: u32     = 0xE6EAF8FFu32
+priv const CS_CORAL_PINK: u32     = 0xFFF05A8Au32
+priv const CS_CORAL_ORG: u32      = 0xFFFF8830u32
+
+priv const CS_LAVA_CORE: u32      = 0xFFFFF268u32
+priv const CS_LAVA_ORG: u32       = 0xFFFF6812u32
+priv const CS_LAVA_RED: u32       = 0xFFE82408u32
+priv const CS_ASH_DK: u32         = 0xFF42464Eu32
+priv const CS_ASH_LT: u32         = 0xFF888E98u32
+
+priv const CS_CITY_GLASS: u32     = 0xFF467CA8u32
+priv const CS_CITY_STEEL: u32     = 0xFF78889Au32
+priv const CS_CITY_CREAM: u32     = 0xFFEAE0CAu32
+priv const CS_CITY_WHITE: u32     = 0xFFF2F3F5u32
+priv const CS_CITY_RED: u32       = 0xFFD41E1Eu32
+priv const CS_CITY_GOLD: u32      = 0xFFE8B838u32
+priv const CS_WIN_WARM: u32       = 0xFFFFDC78u32
+priv const CS_WIN_AMBER: u32      = 0xFFFFA838u32
+priv const CS_WIN_CYAN: u32       = 0xFF68EAFFu32
+
+priv const CS_MOON_HIGH: u32      = 0xFFBABFC6u32
+priv const CS_MOON_MID: u32       = 0xFF949AA2u32
+priv const CS_MOON_RAY: u32       = 0xFFDADEE4u32
+priv const CS_MOON_MARIA: u32     = 0xFF545A64u32
+priv const CS_MOON_MARIA_DK: u32  = 0xFF3E444Eu32
+
+priv const CS_MARS_RUST: u32      = 0xFFC85428u32
+priv const CS_MARS_OCHRE: u32     = 0xFFDE783Cu32
+priv const CS_MARS_DARK: u32      = 0xFF742C18u32
+priv const CS_MARS_RIFT: u32      = 0xFF4E1B10u32
+
+priv const CS_GAS_CREAM: u32      = 0xFFF2DEC0u32
+priv const CS_GAS_TAN: u32        = 0xFFDAB478u32
+priv const CS_GAS_OCHRE: u32      = 0xFFC88642u32
+priv const CS_GAS_RUST: u32       = 0xFFB0582Cu32
+priv const CS_GAS_BAND_DK: u32    = 0xFF8C4828u32
+priv const CS_GAS_STORM: u32      = 0xFFD84424u32
+
+priv const CS_IO_SULFUR: u32      = 0xFFF2D43Cu32
+priv const CS_IO_OCHRE: u32       = 0xFFDCA228u32
+priv const CS_IO_RUST: u32        = 0xFFC65A1Cu32
+
+priv const CS_SHIP_WHITE: u32     = 0xFFF0F4FAu32
+priv const CS_SHIP_SILVER: u32    = 0xFFB8C2CEu32
+priv const CS_SHIP_BLUE: u32      = 0xFF14428Eu32
+priv const CS_SHIP_SOLAR: u32     = 0xFF10347Au32
+priv const CS_SHIP_GOLD: u32      = 0xFFE8B42Cu32
+priv const CS_SHIP_ORANGE: u32    = 0xFFFF7A18u32
+priv const CS_CANOPY_TRANS: u32   = 0xB862DCFFu32
+priv const CS_EXHAUST_CORE: u32   = 0xFFFFEE70u32
+priv const CS_EXHAUST_ORG: u32    = 0xD8FF7614u32
+priv const CS_EXHAUST_CYAN: u32   = 0xD850E6FFu32
+
+// =============================================================================
+// SELF-CONTAINED LINEAR ALGEBRA, QUATERNIONS & TRANSFORMS
+// =============================================================================
+priv fn cs_v3_sub(a: [f32], b: [f32]) -> Vec<f32> {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+priv fn cs_v3_cross(a: [f32], b: [f32]) -> Vec<f32> {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64]
+    ]
+}
+
+priv fn cs_v3_dot(a: [f32], b: [f32]) -> f32 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+priv fn cs_v3_norm(a: [f32]) -> Vec<f32> {
+    let l: f32 = std.f32.sqrt(cs_v3_dot(a, a))
+    let inv: f32 = if l > 0.000001f32 { 1.0f32 / l } else { 1.0f32 }
+    [a[0u64] * inv, a[1u64] * inv, a[2u64] * inv]
+}
+
+priv fn cs_m4_mul(a: [f32], b: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(16u64, 0.0f32)
+    for col in 0u64..4u64 {
+        for row in 0u64..4u64 {
+            let sum: f32 = 0.0f32
+            for k in 0u64..4u64 {
+                sum += a[k * 4u64 + row] * b[col * 4u64 + k]
+            }
+            out[col * 4u64 + row] = sum
+        }
+    }
+    out
+}
+
+priv fn cs_m4_inv(m: [f32]) -> Vec<f32> {
+    let inv: Vec<f32> = Vec.filled(16u64, 0.0f32)
+    inv[0u64] = m[5u64] * m[10u64] * m[15u64] - m[5u64] * m[11u64] * m[14u64] - m[9u64] * m[6u64] * m[15u64] + m[9u64] * m[7u64] * m[14u64] + m[13u64] * m[6u64] * m[11u64] - m[13u64] * m[7u64] * m[10u64]
+    inv[4u64] = -m[4u64] * m[10u64] * m[15u64] + m[4u64] * m[11u64] * m[14u64] + m[8u64] * m[6u64] * m[15u64] - m[8u64] * m[7u64] * m[14u64] - m[12u64] * m[6u64] * m[11u64] + m[12u64] * m[7u64] * m[10u64]
+    inv[8u64] = m[4u64] * m[9u64] * m[15u64] - m[4u64] * m[11u64] * m[13u64] - m[8u64] * m[5u64] * m[15u64] + m[8u64] * m[7u64] * m[13u64] + m[12u64] * m[5u64] * m[11u64] - m[12u64] * m[7u64] * m[9u64]
+    inv[12u64] = -m[4u64] * m[9u64] * m[14u64] + m[4u64] * m[10u64] * m[13u64] + m[8u64] * m[5u64] * m[14u64] - m[8u64] * m[6u64] * m[13u64] - m[12u64] * m[5u64] * m[10u64] + m[12u64] * m[6u64] * m[9u64]
+
+    inv[1u64] = -m[1u64] * m[10u64] * m[15u64] + m[1u64] * m[11u64] * m[14u64] + m[9u64] * m[2u64] * m[15u64] - m[9u64] * m[3u64] * m[14u64] - m[13u64] * m[2u64] * m[11u64] + m[13u64] * m[3u64] * m[10u64]
+    inv[5u64] = m[0u64] * m[10u64] * m[15u64] - m[0u64] * m[11u64] * m[14u64] - m[8u64] * m[2u64] * m[15u64] + m[8u64] * m[3u64] * m[14u64] + m[12u64] * m[2u64] * m[11u64] - m[12u64] * m[3u64] * m[10u64]
+    inv[9u64] = -m[0u64] * m[9u64] * m[15u64] + m[0u64] * m[11u64] * m[13u64] + m[8u64] * m[1u64] * m[15u64] - m[8u64] * m[3u64] * m[13u64] - m[12u64] * m[1u64] * m[11u64] + m[12u64] * m[3u64] * m[9u64]
+    inv[13u64] = m[0u64] * m[9u64] * m[14u64] - m[0u64] * m[10u64] * m[13u64] - m[8u64] * m[1u64] * m[14u64] + m[8u64] * m[2u64] * m[13u64] + m[12u64] * m[1u64] * m[10u64] - m[12u64] * m[2u64] * m[9u64]
+
+    inv[2u64] = m[1u64] * m[6u64] * m[15u64] - m[1u64] * m[7u64] * m[14u64] - m[5u64] * m[2u64] * m[15u64] + m[5u64] * m[3u64] * m[14u64] + m[13u64] * m[2u64] * m[7u64] - m[13u64] * m[3u64] * m[6u64]
+    inv[6u64] = -m[0u64] * m[6u64] * m[15u64] + m[0u64] * m[7u64] * m[14u64] + m[4u64] * m[2u64] * m[15u64] - m[4u64] * m[3u64] * m[14u64] - m[12u64] * m[2u64] * m[7u64] + m[12u64] * m[3u64] * m[6u64]
+    inv[10u64] = m[0u64] * m[5u64] * m[15u64] - m[0u64] * m[7u64] * m[13u64] - m[4u64] * m[1u64] * m[15u64] + m[4u64] * m[3u64] * m[13u64] + m[12u64] * m[1u64] * m[7u64] - m[12u64] * m[3u64] * m[5u64]
+    inv[14u64] = -m[0u64] * m[5u64] * m[14u64] + m[0u64] * m[6u64] * m[13u64] + m[4u64] * m[1u64] * m[14u64] - m[4u64] * m[2u64] * m[13u64] - m[12u64] * m[1u64] * m[6u64] + m[12u64] * m[2u64] * m[5u64]
+
+    inv[3u64] = -m[1u64] * m[6u64] * m[11u64] + m[1u64] * m[7u64] * m[10u64] + m[5u64] * m[2u64] * m[11u64] - m[5u64] * m[3u64] * m[10u64] - m[9u64] * m[2u64] * m[7u64] + m[9u64] * m[3u64] * m[6u64]
+    inv[7u64] = m[0u64] * m[6u64] * m[11u64] - m[0u64] * m[7u64] * m[10u64] - m[4u64] * m[2u64] * m[11u64] + m[4u64] * m[3u64] * m[10u64] + m[8u64] * m[2u64] * m[7u64] - m[8u64] * m[3u64] * m[6u64]
+    inv[11u64] = -m[0u64] * m[5u64] * m[11u64] + m[0u64] * m[7u64] * m[9u64] + m[4u64] * m[1u64] * m[11u64] - m[4u64] * m[3u64] * m[9u64] - m[8u64] * m[1u64] * m[7u64] + m[8u64] * m[3u64] * m[5u64]
+    inv[15u64] = m[0u64] * m[5u64] * m[10u64] - m[0u64] * m[6u64] * m[9u64] - m[4u64] * m[1u64] * m[10u64] + m[4u64] * m[2u64] * m[9u64] + m[8u64] * m[1u64] * m[6u64] - m[8u64] * m[2u64] * m[5u64]
+
+    let det: f32 = m[0u64] * inv[0u64] + m[1u64] * inv[4u64] + m[2u64] * inv[8u64] + m[3u64] * inv[12u64]
+    let inv_det: f32 = if std.f32.abs(det) > 0.00000001f32 { 1.0f32 / det } else { 1.0f32 }
+    for i in 0u64..16u64 { inv[i] = inv[i] * inv_det }
+    inv
+}
+
+priv fn cs_m4_look_at(eye: [f32], target: [f32], up: [f32]) -> Vec<f32> {
+    let f: Vec<f32> = cs_v3_norm(cs_v3_sub(target, eye))
+    let s: Vec<f32> = cs_v3_norm(cs_v3_cross(f, up))
+    let u: Vec<f32> = cs_v3_cross(s, f)
+    let m: Vec<f32> = Vec.filled(16u64, 0.0f32)
+    m[0u64] = s[0u64]
+    m[4u64] = s[1u64]
+    m[8u64] = s[2u64]
+    m[12u64] = -cs_v3_dot(s, eye)
+    m[1u64] = u[0u64]
+    m[5u64] = u[1u64]
+    m[9u64] = u[2u64]
+    m[13u64] = -cs_v3_dot(u, eye)
+    m[2u64] = -f[0u64]
+    m[6u64] = -f[1u64]
+    m[10u64] = -f[2u64]
+    m[14u64] = cs_v3_dot(f, eye)
+    m[15u64] = 1.0f32
+    m
+}
+
+priv fn cs_m4_persp_vk(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Vec<f32> {
+    let f: f32 = 1.0f32 / std.f32.tan(fov_y_rad * 0.5f32)
+    let m: Vec<f32> = Vec.filled(16u64, 0.0f32)
+    m[0u64] = f / aspect
+    m[5u64] = -f
+    m[10u64] = far / (near - far)
+    m[11u64] = -1.0f32
+    m[14u64] = (near * far) / (near - far)
+    m
+}
+
+priv fn cs_m4_ortho_vk(l: f32, r: f32, b: f32, t: f32, near: f32, far: f32) -> Vec<f32> {
+    let m: Vec<f32> = Vec.filled(16u64, 0.0f32)
+    m[0u64] = 2.0f32 / (r - l)
+    m[5u64] = -2.0f32 / (t - b)
+    m[10u64] = -1.0f32 / (far - near)
+    m[12u64] = -(r + l) / (r - l)
+    m[13u64] = (t + b) / (t - b)
+    m[14u64] = -near / (far - near)
+    m[15u64] = 1.0f32
+    m
+}
+
+priv fn cs_make_draw_reset_pc(slices: [MeshSlice]) -> Vec<u32> {
+    let pc: Vec<u32> = Vec.filled(24u64, 0u32)
+    for i in 0u64..NUM_SHAPES.to_u64() {
+        pc[i] = slices[i].first_index
+        pc[i + 1u64] = slices[i].first_index + slices[i].index_count
+    }
+    pc
+}
+
+@derive(Copy)
+priv struct Quat {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+@derive(Copy)
+priv struct Frame3D {
+    pub ox: f32
+    pub oy: f32
+    pub oz: f32
+    pub q: Quat
+    pub scale: f32
+}
+
+priv fn q_ident() -> Quat {
+    Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+}
+
+priv fn q_norm(q: Quat) -> Quat {
+    let l: f32 = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if l > 0.000001f32 {
+        let inv: f32 = 1.0f32 / l
+        Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+    } else {
+        q_ident()
+    }
+}
+
+priv fn q_mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+priv fn q_rot(q: Quat, vx: f32, vy: f32, vz: f32) -> Vec<f32> {
+    let tx: f32 = 2.0f32 * (q.y * vz - q.z * vy)
+    let ty: f32 = 2.0f32 * (q.z * vx - q.x * vz)
+    let tz: f32 = 2.0f32 * (q.x * vy - q.y * vx)
+    let cx: f32 = q.y * tz - q.z * ty
+    let cy: f32 = q.z * tx - q.x * tz
+    let cz: f32 = q.x * ty - q.y * tx
+    [vx + q.w * tx + cx, vy + q.w * ty + cy, vz + q.w * tz + cz]
+}
+
+priv fn q_from_axis_angle(ax: f32, ay: f32, az: f32, rad: f32) -> Quat {
+    let l: f32 = std.f32.sqrt(ax * ax + ay * ay + az * az)
+    if l < 0.000001f32 { return q_ident() }
+    let inv: f32 = 1.0f32 / l
+    let h: f32 = rad * 0.5f32
+    let s: f32 = std.f32.sin(h)
+    Quat { x: ax * inv * s, y: ay * inv * s, z: az * inv * s, w: std.f32.cos(h) }
+}
+
+priv fn q_from_euler(pitch_x: f32, yaw_y: f32, roll_z: f32) -> Quat {
+    let qy: Quat = q_from_axis_angle(0.0f32, 1.0f32, 0.0f32, yaw_y)
+    let qx: Quat = q_from_axis_angle(1.0f32, 0.0f32, 0.0f32, pitch_x)
+    let qz: Quat = q_from_axis_angle(0.0f32, 0.0f32, 1.0f32, roll_z)
+    q_norm(q_mul(qy, q_mul(qx, qz)))
+}
+
+// Rotates local +Y (0, 1, 0) onto unit normal (nx, ny, nz) — keeps LEGO studs pointing radially outward on spheres!
+priv fn q_from_up_to_dir(nx: f32, ny: f32, nz: f32) -> Quat {
+    let l: f32 = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+    if l < 0.000001f32 { return q_ident() }
+    let ux: f32 = nx / l
+    let uy: f32 = ny / l
+    let uz: f32 = nz / l
+    if uy < -0.9995f32 {
+        return Quat { x: 1.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+    }
+    q_norm(Quat { x: uz, y: 0.0f32, z: -ux, w: 1.0f32 + uy })
+}
+
+// Build quaternion from orthonormal basis where +Z = forward, +Y = up, +X = right
+priv fn q_from_forward_up(fx: f32, fy: f32, fz: f32, upx: f32, upy: f32, upz: f32) -> Quat {
+    let fl: f32 = std.f32.sqrt(fx * fx + fy * fy + fz * fz)
+    let f_inv: f32 = if fl > 0.000001f32 { 1.0f32 / fl } else { 1.0f32 }
+    let zx: f32 = fx * f_inv
+    let zy: f32 = fy * f_inv
+    let zz: f32 = fz * f_inv
+    let rx0: f32 = upy * zz - upz * zy
+    let ry0: f32 = upz * zx - upx * zz
+    let rz0: f32 = upx * zy - upy * zx
+    let rl: f32 = std.f32.sqrt(rx0 * rx0 + ry0 * ry0 + rz0 * rz0)
+    let r_inv: f32 = if rl > 0.000001f32 { 1.0f32 / rl } else { 1.0f32 }
+    let rx: f32 = rx0 * r_inv
+    let ry: f32 = ry0 * r_inv
+    let rz: f32 = rz0 * r_inv
+    let ux: f32 = zy * rz - zz * ry
+    let uy: f32 = zz * rx - zx * rz
+    let uz: f32 = zx * ry - zy * rx
+
+    let tr: f32 = rx + uy + zz
+    if tr > 0.0f32 {
+        let s: f32 = std.f32.sqrt(tr + 1.0f32) * 2.0f32
+        return q_norm(Quat { x: (uz - zy) / s, y: (zx - rz) / s, z: (ry - ux) / s, w: 0.25f32 * s })
+    } else if rx > uy && rx > zz {
+        let s: f32 = std.f32.sqrt(std.f32.max(1.0f32 + rx - uy - zz, 0.000001f32)) * 2.0f32
+        return q_norm(Quat { x: 0.25f32 * s, y: (ux + ry) / s, z: (zx + rz) / s, w: (uz - zy) / s })
+    } else if uy > zz {
+        let s: f32 = std.f32.sqrt(std.f32.max(1.0f32 + uy - rx - zz, 0.000001f32)) * 2.0f32
+        return q_norm(Quat { x: (ux + ry) / s, y: 0.25f32 * s, z: (zy + uz) / s, w: (zx - rz) / s })
+    } else {
+        let s: f32 = std.f32.sqrt(std.f32.max(1.0f32 + zz - rx - uy, 0.000001f32)) * 2.0f32
+        return q_norm(Quat { x: (zx + rz) / s, y: (zy + uz) / s, z: 0.25f32 * s, w: (ry - ux) / s })
+    }
+}
+
+priv fn frame_ident(ox: f32, oy: f32, oz: f32, scale: f32) -> Frame3D {
+    Frame3D { ox: ox, oy: oy, oz: oz, q: q_ident(), scale: scale }
+}
+
+// =============================================================================
+// DETERMINISTIC 3D VALUE NOISE & FBM FOR TERRAIN, BIOMES & PLANETARY CRATERS
+// =============================================================================
+@overflow(wrap)
+priv fn cs_hash_u32(v: u32) -> u32 {
+    let s: u32 = v * 747796405u32 + 2891336453u32
+    let w: u32 = ((s >> ((s >> 28u32) + 4u32)) ^ s) * 277803737u32
+    (w >> 22u32) ^ w
+}
+
+@overflow(wrap)
+priv fn cs_hash2(ix: i32, iz: i32) -> f32 {
+    let h: u32 = cs_hash_u32((ix.to_u32() * 374761393u32) ^ (iz.to_u32() * 668265263u32) ^ 1442695041u32)
+    (h & 65535u32).to_f32() / 65535.0f32
+}
+
+@overflow(wrap)
+priv fn cs_hash3(ix: i32, iy: i32, iz: i32) -> f32 {
+    let h: u32 = cs_hash_u32((ix.to_u32() * 374761393u32) ^ (iy.to_u32() * 668265263u32) ^ (iz.to_u32() * 2147483647u32))
+    (h & 65535u32).to_f32() / 65535.0f32
+}
+
+priv fn cs_noise2(x: f32, z: f32) -> f32 {
+    let fx: f32 = std.f32.floor(x)
+    let fz: f32 = std.f32.floor(z)
+    let ix: i32 = fx.to_i32()
+    let iz: i32 = fz.to_i32()
+    let ux: f32 = x - fx
+    let uz: f32 = z - fz
+    let sx: f32 = ux * ux * (3.0f32 - 2.0f32 * ux)
+    let sz: f32 = uz * uz * (3.0f32 - 2.0f32 * uz)
+    let a: f32 = cs_hash2(ix, iz)
+    let b: f32 = cs_hash2(ix + 1i32, iz)
+    let c: f32 = cs_hash2(ix, iz + 1i32)
+    let d: f32 = cs_hash2(ix + 1i32, iz + 1i32)
+    let ab: f32 = a + (b - a) * sx
+    let cd: f32 = c + (d - c) * sx
+    ab + (cd - ab) * sz
+}
+
+priv fn cs_fbm2(x: f32, z: f32) -> f32 {
+    let v: f32 = 0.0f32
+    v += 0.52f32 * cs_noise2(x, z)
+    v += 0.27f32 * cs_noise2(x * 2.05f32 + 17.3f32, z * 2.05f32 + 9.1f32)
+    v += 0.14f32 * cs_noise2(x * 4.12f32 + 31.7f32, z * 4.12f32 + 23.4f32)
+    v += 0.07f32 * cs_noise2(x * 8.21f32 + 53.2f32, z * 8.21f32 + 41.8f32)
+    v
+}
+
+priv fn cs_noise3(x: f32, y: f32, z: f32) -> f32 {
+    let fx: f32 = std.f32.floor(x)
+    let fy: f32 = std.f32.floor(y)
+    let fz: f32 = std.f32.floor(z)
+    let ix: i32 = fx.to_i32()
+    let iy: i32 = fy.to_i32()
+    let iz: i32 = fz.to_i32()
+    let ux: f32 = x - fx
+    let uy: f32 = y - fy
+    let uz: f32 = z - fz
+    let sx: f32 = ux * ux * (3.0f32 - 2.0f32 * ux)
+    let sy: f32 = uy * uy * (3.0f32 - 2.0f32 * uy)
+    let sz: f32 = uz * uz * (3.0f32 - 2.0f32 * uz)
+
+    let c000: f32 = cs_hash3(ix, iy, iz)
+    let c100: f32 = cs_hash3(ix + 1i32, iy, iz)
+    let c010: f32 = cs_hash3(ix, iy + 1i32, iz)
+    let c110: f32 = cs_hash3(ix + 1i32, iy + 1i32, iz)
+    let c001: f32 = cs_hash3(ix, iy, iz + 1i32)
+    let c101: f32 = cs_hash3(ix + 1i32, iy, iz + 1i32)
+    let c011: f32 = cs_hash3(ix, iy + 1i32, iz + 1i32)
+    let c111: f32 = cs_hash3(ix + 1i32, iy + 1i32, iz + 1i32)
+
+    let x00: f32 = c000 + (c100 - c000) * sx
+    let x10: f32 = c010 + (c110 - c010) * sx
+    let x01: f32 = c001 + (c101 - c001) * sx
+    let x11: f32 = c011 + (c111 - c011) * sx
+    let y0: f32 = x00 + (x10 - x00) * sy
+    let y1: f32 = x01 + (x11 - x01) * sy
+    y0 + (y1 - y0) * sz
+}
+
+priv fn cs_fbm3(x: f32, y: f32, z: f32) -> f32 {
+    let v: f32 = 0.0f32
+    v += 0.54f32 * cs_noise3(x, y, z)
+    v += 0.28f32 * cs_noise3(x * 2.04f32 + 11.7f32, y * 2.04f32 + 5.3f32, z * 2.04f32 + 19.1f32)
+    v += 0.18f32 * cs_noise3(x * 4.11f32 + 29.4f32, y * 4.11f32 + 17.8f32, z * 4.11f32 + 7.2f32)
+    v
+}
+
+// =============================================================================
+// COSMOS SCENE BUILDER (Up to 370,000 real micro-bevel LEGO bricks per shot!)
+// First 120,000 go into static_bricks (64B each), next 250,000 go into dyn_bricks (112B each).
+// =============================================================================
+priv struct CosmosBuilder {
+    pub stat_buf: Vec<f32>
+    pub dyn_buf: Vec<f32>
+    pub stat_cnt: u32
+    pub dyn_cnt: u32
+}
+
+priv fn new_cosmos_builder() -> CosmosBuilder {
+    CosmosBuilder {
+        stat_buf: Vec.with_capacity(120000u64 * 16u64),
+        dyn_buf: Vec.with_capacity(160000u64 * 28u64),
+        stat_cnt: 0u32,
+        dyn_cnt: 0u32,
+    }
+}
+
+priv fn cb_total(b: CosmosBuilder) -> u32 {
+    b.stat_cnt + b.dyn_cnt
+}
+
+priv fn cb_push_world(mut b: CosmosBuilder,
+                      wx: f32, wy: f32, wz: f32,
+                      q: Quat,
+                      hx: f32, hy: f32, hz: f32,
+                      shape: u32, col: u32, is_trans: bool, shader_mat: f32, phys_mat: u32) {
+    let is_em: bool = shader_mat >= 4.0f32
+    let seed: u32 = b.stat_cnt + b.dyn_cnt + 1u32
+    if b.stat_cnt < MAX_STATIC {
+        let fl: u32 = (shape & 255u32)
+            | (if is_trans { 256u32 } else { 0u32 })
+            | (if is_em { 512u32 } else { 0u32 })
+            | ((phys_mat & 15u32) << 12u32)
+        b.stat_buf.push(wx)
+        b.stat_buf.push(wy)
+        b.stat_buf.push(wz)
+        b.stat_buf.push(1.0f32)
+        b.stat_buf.push(q.x)
+        b.stat_buf.push(q.y)
+        b.stat_buf.push(q.z)
+        b.stat_buf.push(q.w)
+        b.stat_buf.push(hx)
+        b.stat_buf.push(hy)
+        b.stat_buf.push(hz)
+        b.stat_buf.push(shader_mat)
+        b.stat_buf.push(std.f32.from_bits(col))
+        b.stat_buf.push(std.f32.from_bits(fl))
+        b.stat_buf.push(std.f32.from_bits(seed))
+        b.stat_buf.push(0.0f32)
+        b.stat_cnt += 1u32
+        return
+    }
+    if b.dyn_cnt < MAX_BRICKS {
+        let fl: u32 = (if is_trans { 1u32 } else { 0u32 })
+            | (if is_em { 4u32 } else { 0u32 })
+            | ((phys_mat & 15u32) << 8u32)
+        b.dyn_buf.push(wx)
+        b.dyn_buf.push(wy)
+        b.dyn_buf.push(wz)
+        b.dyn_buf.push(1.0f32)
+        b.dyn_buf.push(0.0f32)
+        b.dyn_buf.push(0.0f32)
+        b.dyn_buf.push(0.0f32)
+        b.dyn_buf.push(shader_mat)
+        b.dyn_buf.push(q.x)
+        b.dyn_buf.push(q.y)
+        b.dyn_buf.push(q.z)
+        b.dyn_buf.push(q.w)
+        b.dyn_buf.push(0.0f32)
+        b.dyn_buf.push(0.0f32)
+        b.dyn_buf.push(0.0f32)
+        b.dyn_buf.push(0.5f32)
+        b.dyn_buf.push(hx)
+        b.dyn_buf.push(hy)
+        b.dyn_buf.push(hz)
+        b.dyn_buf.push(shape.to_f32())
+        b.dyn_buf.push(0.0f32)
+        b.dyn_buf.push(0.0f32)
+        b.dyn_buf.push(0.0f32)
+        b.dyn_buf.push(0.0f32)
+        b.dyn_buf.push(std.f32.from_bits(col))
+        b.dyn_buf.push(std.f32.from_bits(fl))
+        b.dyn_buf.push(std.f32.from_bits(seed))
+        b.dyn_buf.push(0.0f32)
+        b.dyn_cnt += 1u32
+    }
+}
+
+priv fn cb_push_local(mut b: CosmosBuilder, fr: Frame3D,
+                      lx: f32, ly: f32, lz: f32,
+                      lq: Quat,
+                      hx: f32, hy: f32, hz: f32,
+                      shape: u32, col: u32, is_trans: bool, shader_mat: f32, phys_mat: u32) {
+    let rp: Vec<f32> = q_rot(fr.q, lx * fr.scale, ly * fr.scale, lz * fr.scale)
+    let wq: Quat = q_mul(fr.q, lq)
+    cb_push_world(mut b,
+                  fr.ox + rp[0u64], fr.oy + rp[1u64], fr.oz + rp[2u64],
+                  wq,
+                  hx * fr.scale, hy * fr.scale, hz * fr.scale,
+                  shape, col, is_trans, shader_mat, phys_mat)
+}
+
+priv fn cb_push_box(mut b: CosmosBuilder, fr: Frame3D,
+                    lx: f32, ly: f32, lz: f32,
+                    hx: f32, hy: f32, hz: f32,
+                    shape: u32, col: u32, is_trans: bool, shader_mat: f32, phys_mat: u32) {
+    cb_push_local(mut b, fr, lx, ly, lz, q_ident(), hx, hy, hz, shape, col, is_trans, shader_mat, phys_mat)
+}
+
+// Distribute masonry across 2x4, 2x2, and 1x2 buckets so zero buckets overflow even at 250k+ bricks!
+priv fn masonry_shape(ix: i32, iz: i32) -> u32 {
+    let m: i32 = (ix + iz * 2i32) & 3i32
+    if m == 0i32 { SHAPE_BRICK_2X4 }
+    else if m == 1i32 { SHAPE_BRICK_2X2 }
+    else if m == 2i32 { SHAPE_BRICK_1X2 }
+    else { SHAPE_BRICK_2X2 }
+}
+
+// =============================================================================
+// REUSABLE COSMOS SHADERS (Swapped onto CompiledShaders in --cosmos mode ONLY)
+// =============================================================================
+priv fn glsl_cosmos_header() -> str {
+    r#"#version 450
+#define MAX_BRICKS 250000u
+#define MAT_TOMATO      0u
+#define MAT_GLASS       1u
+#define MAT_WOOD        2u
+#define MAT_LEGO_ABS    3u
+#define MAT_CONCRETE    4u
+#define MAT_STEEL       5u
+#define MAT_CHONDRITE   6u
+#define MAT_CNT_ORBITAL 7u
+
+struct BrickBody {
+    vec4 pos_invmass;
+    vec4 vel_rest;
+    vec4 quat;
+    vec4 angvel_fric;
+    vec4 half_shape;
+    vec4 local_pos_break;
+    uvec4 col_flags_chunk;
+};
+
+struct RenderInst {
+    vec4 pos_scale;
+    vec4 quat;
+    vec4 half_mat;
+    uvec4 col_flags;
+};
+
+struct DrawCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 0) uniform FrameUBO {
+    mat4 view_proj;
+    mat4 inv_view_proj;
+    mat4 light_vp;
+    vec4 cam_pos_time;
+    vec4 sun_dir_int;
+    vec4 sim_params;          // dt, frame, bench_mode, static_count
+    vec4 water_params;
+    uvec4 counts;             // n_bricks, n_chunks, scene_mode, shadow_res
+    vec4 asteroid_vel_launch;
+    vec4 impact_cfg;
+    vec4 post_params;         // render_w, render_h, ssao_strength, bloom_strength
+} ubo;
+
+layout(std430, set = 0, binding = 1) buffer BricksInBuf { BrickBody bricks_in[]; };
+layout(std430, set = 0, binding = 9) buffer StaticBuf { RenderInst statics[]; };
+layout(std430, set = 0, binding = 10) buffer RenderInstBuf { RenderInst render_inst[]; };
+layout(std430, set = 0, binding = 11) buffer DrawCmdBuf { DrawCmd draw_cmds[]; };
+layout(std430, set = 0, binding = 12) buffer StatsBuf { uint stats[]; };
+
+uint pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float hash31(vec3 p) {
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+vec3 hash33(vec3 p3) {
+    p3 = fract(p3 * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yxz + 33.33);
+    return fract((p3.xxy + p3.yxx) * p3.zyx);
+}
+
+float vnoise3(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+    float nx00 = mix(n000, n100, u.x);
+    float nx10 = mix(n010, n110, u.x);
+    float nx01 = mix(n001, n101, u.x);
+    float nx11 = mix(n011, n111, u.x);
+    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
+float fbm3(vec3 p) {
+    float v = 0.0;
+    float a = 0.52;
+    for (int k = 0; k < 4; k++) {
+        v += a * vnoise3(p);
+        p = p * 2.04 + vec3(13.7, 7.1, 19.3);
+        a *= 0.5;
+    }
+    return v;
+}
+"#
+}
+
+priv fn cs_join2(a: str, b: str) -> str {
+    let out: str = a.clone()
+    out.push(b)
+    out
+}
+
+priv fn glsl_cosmos_draw_pack() -> str {
+    cs_join2(glsl_cosmos_header(), r#"
+layout(local_size_x = 256) in;
+
+const uint B_BASE[33] = uint[33](
+    0u, 125000u, 275000u, 370000u, 485000u, 500000u, 512000u, 522000u,
+    531000u, 546000u, 649000u, 679000u, 711000u, 766000u, 846000u, 908000u,
+    1358000u, 1458000u, 1490000u, 1521000u, 1547000u, 1607000u, 1739000u, 1753000u,
+    1769000u, 1770000u, 1771000u, 1772000u, 1773000u, 1774000u, 1775000u, 1776000u,
+    1777000u
+);
+const uint B_CAP[33] = uint[33](
+    125000u, 150000u, 95000u, 115000u, 15000u, 12000u, 10000u, 9000u,
+    15000u, 103000u, 30000u, 32000u, 55000u, 80000u, 62000u, 450000u,
+    100000u, 32000u, 31000u, 26000u, 60000u, 132000u, 14000u, 16000u,
+    1000u, 1000u, 1000u, 1000u, 1000u, 1000u, 1000u, 1000u,
+    36000u
+);
+
+void emit_inst(uint bucket, vec3 pos, vec4 quat, vec3 he, float shader_mat, uint col, uint packed_fl, uint seed) {
+    uint slot = atomicAdd(draw_cmds[bucket].instanceCount, 1u);
+    if (slot < B_CAP[bucket]) {
+        uint dst = B_BASE[bucket] + slot;
+        render_inst[dst].pos_scale = vec4(pos, 1.0);
+        render_inst[dst].quat = quat;
+        render_inst[dst].half_mat = vec4(he, shader_mat);
+        render_inst[dst].col_flags = uvec4(col, packed_fl, seed, 0u);
+        if (bucket < 12u || bucket >= 24u) atomicAdd(stats[16], 1u);
+        else atomicAdd(stats[17], 1u);
+    } else {
+        atomicMin(draw_cmds[bucket].instanceCount, B_CAP[bucket]);
+        atomicAdd(stats[59], 1u);
+    }
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint n_bricks = ubo.counts.x;
+    uint static_cnt = uint(ubo.sim_params.w);
+
+    if (tid < n_bricks) {
+        BrickBody b = bricks_in[tid];
+        uint shape = min(uint(b.half_shape.w + 0.5), 20u);
+        uint fl = b.col_flags_chunk.y;
+        bool is_trans = ((fl & 1u) != 0u) && (shape < 12u);
+        bool is_em = (fl & 4u) != 0u;
+        uint phys_mat = (fl >> 8u) & 15u;
+        uint bucket = (shape >= 12u || is_trans) ? (12u + shape) : shape;
+        float shader_mat = b.vel_rest.w;
+        uint packed_fl = (is_trans ? 1u : 0u) | (is_em ? 4u : 0u) | (phys_mat << 8u) | ((shape <= 15u ? shape : 0u) << 16u);
+        emit_inst(bucket, b.pos_invmass.xyz, b.quat, b.half_shape.xyz, shader_mat, b.col_flags_chunk.x, packed_fl, b.col_flags_chunk.z);
+        return;
+    }
+
+    uint stid = tid - n_bricks;
+    if (stid < static_cnt) {
+        RenderInst si = statics[stid];
+        uint fl = si.col_flags.y;
+        uint shape = min(fl & 255u, 20u);
+        bool is_trans = ((fl & 256u) != 0u) && (shape < 12u);
+        bool is_em = (fl & 512u) != 0u;
+        uint phys_mat = (fl >> 12u) & 15u;
+        uint bucket = (shape >= 12u || is_trans) ? (12u + shape) : shape;
+        uint packed_fl = (is_trans ? 1u : 0u) | (is_em ? 4u : 0u) | (phys_mat << 8u) | ((shape <= 15u ? shape : 0u) << 16u);
+        emit_inst(bucket, si.pos_scale.xyz, si.quat, si.half_mat.xyz, si.half_mat.w, si.col_flags.x, packed_fl, si.col_flags.z);
+    }
+}
+"#)
+}
+
+priv fn glsl_cosmos_sky_frag() -> str {
+    cs_join2(glsl_cosmos_header(), r#"
+layout(location = 0) in vec2 in_uv;
+layout(location = 0) out vec4 out_color;
+
+vec3 star_layer(vec3 dir, float scale, float density, float brightness) {
+    vec3 p = dir * scale;
+    vec3 cell = floor(p);
+    vec3 f = fract(p) - 0.5;
+    vec3 rnd = hash33(cell);
+    if (rnd.x < density) return vec3(0.0);
+    vec3 center = (rnd - 0.5) * 0.62;
+    float d = length(f - center);
+    float core = exp(-d * d * 190.0);
+    float halo = exp(-d * 18.0) * 0.22;
+    float mag = pow((rnd.x - density) / (1.0 - density), 2.2);
+    vec3 tint = mix(vec3(0.72, 0.86, 1.0), vec3(1.0, 0.90, 0.72), rnd.y);
+    tint = mix(tint, vec3(1.0, 0.72, 0.55), step(0.86, rnd.z) * 0.65);
+    return tint * (core + halo) * (0.30 + 1.95 * mag) * brightness;
+}
+
+void main() {
+    vec4 ndc = vec4(in_uv * 2.0 - 1.0, 1.0, 1.0);
+    vec4 wp = ubo.inv_view_proj * ndc;
+    vec3 cam = ubo.cam_pos_time.xyz;
+    vec3 dir = normalize(wp.xyz / wp.w - cam);
+    vec3 sun_dir = normalize(ubo.sun_dir_int.xyz);
+
+    // Rich deep cosmic navy-black void (#030612 in display space)
+    vec3 space = vec3(0.0022, 0.0044, 0.0135);
+
+    // Subtle Milky Way galactic band + cosmic dust lanes
+    vec3 mw_axis = normalize(vec3(0.32, 0.80, -0.50));
+    float mw_lat = abs(dot(dir, mw_axis));
+    float mw_band = exp(-mw_lat * mw_lat * 11.0);
+    float neb1 = fbm3(dir * 3.8 + vec3(1.4, -2.1, 0.8));
+    float neb2 = fbm3(dir * 7.6 + vec3(-4.2, 3.3, 2.7));
+    float dust = smoothstep(0.42, 0.74, neb2);
+    vec3 mw_col = mix(vec3(0.014, 0.024, 0.068), vec3(0.052, 0.036, 0.088), neb1);
+    mw_col += vec3(0.032, 0.054, 0.086) * smoothstep(0.48, 0.82, neb1);
+    mw_col += vec3(0.048, 0.032, 0.022) * smoothstep(0.60, 0.88, neb1 * neb2);
+    space += mw_col * mw_band * (1.0 - 0.50 * dust);
+
+    float wisp = smoothstep(0.56, 0.86, fbm3(dir * 2.6 + vec3(5.2, 1.9, -3.4)));
+    space += vec3(0.006, 0.016, 0.034) * wisp;
+
+    // 3-tier crisp procedural starfield + galactic dust stars
+    vec3 stars = vec3(0.0);
+    stars += star_layer(dir, 230.0, 0.902, 0.78);
+    stars += star_layer(dir, 122.0, 0.930, 1.32);
+    stars += star_layer(dir, 56.0,  0.956, 2.45);
+    stars += star_layer(dir + vec3(0.11), 310.0, 0.855, 0.62) * mw_band;
+
+    float sdot = max(dot(dir, sun_dir), 0.0);
+    vec3 sun_glow = vec3(0.18, 0.11, 0.04) * pow(sdot, 16.0)
+                  + vec3(0.65, 0.44, 0.20) * pow(sdot, 140.0);
+
+    out_color = vec4(space + stars + sun_glow, 1.0);
+}
+"#)
+}
+
+priv fn glsl_cosmos_opaque_frag() -> str {
+    cs_join2(glsl_cosmos_header(), r#"
+layout(set = 1, binding = 0) uniform sampler2D shadow_map;
+
+layout(location = 0) in vec3 in_wpos;
+layout(location = 1) in vec3 in_wnorm;
+layout(location = 2) in vec4 in_color;
+layout(location = 3) in vec4 in_meta;
+layout(location = 4) in vec4 in_shadow_pos;
+layout(location = 5) in vec3 in_lpos;
+layout(location = 6) in vec3 in_lnorm;
+layout(location = 7) flat in uint in_pack;
+layout(location = 8) flat in uint in_temp_bits;
+
+layout(location = 0) out vec4 out_color;
+
+float sample_shadow_vogel16(vec4 sp, float ndl, vec2 frag_xy) {
+    vec3 proj = sp.xyz / sp.w;
+    vec2 uv = proj.xy * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) return 1.0;
+    float bias = max(0.0014 * (1.0 - ndl), 0.00035);
+    float texel = 1.0 / float(ubo.counts.w);
+    float rot = fract(52.9829189 * fract(dot(frag_xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
+    float radius = texel * 1.9;
+    float lit = 0.0;
+    for (int i = 0; i < 16; i++) {
+        float fi = float(i) + 0.5;
+        float r = sqrt(fi / 16.0) * radius;
+        float th = fi * 2.39996323 + rot;
+        float d = texture(shadow_map, uv + vec2(cos(th), sin(th)) * r).r;
+        lit += (proj.z - bias <= d) ? 1.0 : 0.0;
+    }
+    return lit / 16.0;
+}
+
+float ggx_D(float ndh, float rough) {
+    float a = rough * rough;
+    float a2 = a * a;
+    float d = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / (3.14159265 * d * d + 1e-5);
+}
+
+void main() {
+    vec3 N = normalize(in_wnorm);
+    vec3 V = normalize(ubo.cam_pos_time.xyz - in_wpos);
+    vec3 L = normalize(ubo.sun_dir_int.xyz);
+
+    float ao = in_meta.x;
+    float shader_mat = in_meta.y;
+    float dtag = in_meta.z;
+    float ivar = in_meta.w;
+
+    uint phys_mat = in_pack & 0xFu;
+    float inst_seed = float((in_pack >> 12u) & 0xFFFu);
+
+    vec3 mold_tint = vec3(
+        0.986 + 0.028 * fract(ivar * 3.7),
+        0.988 + 0.024 * fract(ivar * 7.3),
+        0.986 + 0.028 * fract(ivar * 11.1)
+    );
+    vec3 albedo = pow(in_color.rgb, vec3(2.2)) * mold_tint;
+
+    if (shader_mat >= 4.0) {
+        float face_shade = 0.78 + 0.22 * max(dot(N, V), 0.0);
+        if (shader_mat >= 5.5) {
+            vec3 sun_em = albedo * (5.8 * face_shade * ao) + vec3(0.42, 0.26, 0.06);
+            out_color = vec4(sun_em, 1.0);
+            return;
+        }
+        vec3 city_em = albedo * (2.65 * face_shade * ao) + vec3(0.08, 0.05, 0.02);
+        out_color = vec4(city_em, 1.0);
+        return;
+    }
+
+    vec3 lp = in_lpos + vec3(inst_seed * 0.37, inst_seed * 0.19, inst_seed * 0.53);
+    float micro = vnoise3(lp * 14.0);
+    if (phys_mat == MAT_CONCRETE || phys_mat == MAT_CHONDRITE) {
+        float r0 = vnoise3(in_wpos * 0.45);
+        albedo *= (0.91 + 0.18 * r0);
+    } else if (phys_mat == MAT_LEGO_ABS) {
+        N = normalize(N + vec3(micro - 0.5, fract(ivar * 5.1) - 0.5, micro - 0.5) * 0.022);
+    }
+
+    float metallic = 0.0;
+    float rough = 0.18;
+    vec3 F0 = vec3(0.045);
+    float clearcoat = 0.42;
+
+    if (phys_mat == MAT_STEEL) {
+        metallic = 0.88;
+        rough = 0.22;
+        F0 = mix(vec3(0.04), albedo, metallic);
+        clearcoat = 0.15;
+    } else if (phys_mat == MAT_CNT_ORBITAL) {
+        metallic = 0.65;
+        rough = 0.16;
+        F0 = mix(vec3(0.06), albedo, metallic);
+        clearcoat = 0.35;
+    } else if (phys_mat == MAT_CONCRETE || phys_mat == MAT_CHONDRITE) {
+        rough = 0.52;
+        F0 = vec3(0.036);
+        clearcoat = 0.14;
+    } else if (phys_mat == MAT_WOOD) {
+        rough = 0.44;
+        F0 = vec3(0.038);
+        clearcoat = 0.12;
+    } else {
+        rough = clamp(0.16 + micro * 0.06 - (dtag >= 0.45 ? 0.03 : 0.0), 0.09, 0.32);
+        F0 = vec3(0.046);
+        clearcoat = 0.48;
+    }
+
+    vec3 H = normalize(V + L + vec3(1e-7));
+    float ndl = clamp(dot(N, L), 0.0, 1.0);
+    float ndv = clamp(dot(N, V), 0.001, 1.0);
+    float ndh = clamp(dot(N, H), 0.0, 1.0);
+    float vdh = clamp(dot(V, H), 0.0, 1.0);
+
+    float D = ggx_D(ndh, rough);
+    float k = (rough + 1.0) * (rough + 1.0) * 0.125;
+    float G = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+    vec3 F = F0 + (1.0 - F0) * pow(1.0 - vdh, 5.0);
+    vec3 spec = (D * G * F) / max(4.0 * ndv * ndl, 0.001);
+
+    if (clearcoat > 0.01) {
+        float Dc = ggx_D(ndh, 0.072);
+        float Fc = 0.04 + 0.96 * pow(1.0 - vdh, 5.0);
+        spec = spec * (1.0 - Fc * clearcoat) + vec3(Dc * Fc * 0.24 * clearcoat);
+    }
+
+    float bevel_boost = (dtag >= 1.15) ? 1.55 : ((dtag >= 0.45) ? 1.30 : 1.0);
+    spec *= bevel_boost;
+
+    float shadow = sample_shadow_vogel16(in_shadow_pos, ndl, gl_FragCoord.xy);
+    vec3 sun_col = vec3(1.88, 1.66, 1.36) * ubo.sun_dir_int.w;
+
+    vec3 diff_albedo = albedo * (1.0 - metallic);
+    float back_fill = max(dot(N, normalize(vec3(-L.x, 0.25, -L.z))), 0.0);
+    float top_star = N.y * 0.5 + 0.5;
+    vec3 cosmic_amb = (mix(vec3(0.032, 0.046, 0.088), vec3(0.068, 0.095, 0.165), top_star)
+                     + vec3(0.055, 0.075, 0.125) * back_fill) * diff_albedo * ao;
+
+    float fres = pow(1.0 - ndv, 3.8);
+    vec3 R = reflect(-V, N);
+    vec3 env_refl = mix(vec3(0.04, 0.08, 0.18), vec3(1.35, 1.12, 0.80), pow(max(dot(R, L), 0.0), 4.0));
+    vec3 refl_tint = mix(vec3(1.0), albedo, metallic);
+    float refl_w = mix(dtag >= 0.45 ? 0.24 : 0.14, 0.72, metallic);
+
+    vec3 col = cosmic_amb + (diff_albedo * (1.0 - F) / 3.14159265 + spec) * sun_col * ndl * shadow * ao;
+    col += env_refl * refl_tint * (fres * (1.0 - metallic) + metallic * 0.48) * refl_w * ao;
+    float rim_sun = pow(1.0 - ndv, 3.2) * smoothstep(-0.15, 0.45, dot(N, L));
+    col += albedo * vec3(0.32, 0.42, 0.62) * rim_sun * 0.28 * ao;
+
+    out_color = vec4(col, 1.0);
+}
+"#)
+}
+
+priv fn glsl_cosmos_trans_frag() -> str {
+    cs_join2(glsl_cosmos_header(), r#"
+layout(set = 1, binding = 0) uniform sampler2D shadow_map;
+layout(set = 1, binding = 1) uniform sampler2D scene_copy_tex;
+layout(set = 1, binding = 2) uniform sampler2D depth_copy_tex;
+
+layout(location = 0) in vec3 in_wpos;
+layout(location = 1) in vec3 in_wnorm;
+layout(location = 2) in vec4 in_color;
+layout(location = 3) in vec4 in_meta;
+layout(location = 4) in vec4 in_shadow_pos;
+layout(location = 5) in vec3 in_lpos;
+layout(location = 6) in vec3 in_lnorm;
+layout(location = 7) flat in uint in_pack;
+layout(location = 8) flat in uint in_temp_bits;
+
+layout(location = 0) out vec4 out_color;
+
+void main() {
+    vec3 N = normalize(in_wnorm);
+    vec3 V = normalize(ubo.cam_pos_time.xyz - in_wpos);
+    vec3 L = normalize(ubo.sun_dir_int.xyz);
+    vec3 R = reflect(-V, N);
+
+    vec3 base = pow(in_color.rgb, vec3(2.2));
+    float ao = in_meta.x;
+    float shader_mat = in_meta.y;
+    float dtag = in_meta.z;
+
+    if (shader_mat >= 4.0) {
+        float rim = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.5);
+        vec3 em = base * (shader_mat >= 5.5 ? 4.8 : 2.6) * ao + vec3(0.18, 0.10, 0.03) * rim;
+        out_color = vec4(em, clamp(in_color.a, 0.35, 0.96));
+        return;
+    }
+
+    float ndl = clamp(dot(N, L), 0.0, 1.0);
+    float ndv = clamp(dot(N, V), 0.001, 1.0);
+    float fres = 0.035 + 0.965 * pow(1.0 - ndv, 4.5);
+    vec3 sun_col = vec3(1.85, 1.62, 1.30) * ubo.sun_dir_int.w;
+    float glint = pow(max(dot(R, L), 0.0), 180.0) * 4.8;
+    float edge_spark = (dtag >= 0.45) ? (0.28 + 0.65 * fres) : 0.0;
+
+    vec2 screen_uv = clamp(gl_FragCoord.xy / ubo.post_params.xy, vec2(0.002), vec2(0.998));
+    vec3 bg = texture(scene_copy_tex, screen_uv).rgb;
+
+    vec3 lit_body = base * (vec3(0.12, 0.22, 0.38) + sun_col * (0.28 + 0.72 * ndl)) * ao;
+    vec3 col = mix(bg * mix(vec3(1.0), base * 1.45, 0.42), lit_body, clamp(in_color.a * 0.74, 0.30, 0.86));
+    col += sun_col * glint + base * edge_spark + vec3(0.32, 0.64, 0.98) * fres * 0.36;
+
+    out_color = vec4(col, clamp(in_color.a + fres * 0.16, 0.42, 0.95));
+}
+"#)
+}
+
+priv fn compile_cosmos_spv(dir: str, name: str, ext: str, src: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    let src_path: str = "$dir/$name.$ext"
+    let spv_path: str = "$dir/$name.spv"
+    std.sys.write_text(src_path, src)?
+
+    let cmd_c: std.sys.Command = std.sys.command("/usr/bin/glslc")
+    cmd_c.args.push("-O")
+    cmd_c.args.push("--target-env=vulkan1.2")
+    cmd_c.args.push(src_path.clone())
+    cmd_c.args.push("-o")
+    cmd_c.args.push(spv_path.clone())
+    let _ = std.sys.Process.run(cmd_c) catch {
+        std.sys.Nonzero { output } => {
+            let err_s: str = std.text.from_utf8_slice(output.stderr) catch { std.Malformed { .. } => "<non-utf8 glslc stderr>" }
+            log_line("COSMOS GLSLC FAILED [$name.$ext]:\n$err_s")
+            fail std.sys.Nonzero { output: output }
+        }
+        _ => ?
+    }
+
+    let cmd_v: std.sys.Command = std.sys.command("/usr/bin/spirv-val")
+    cmd_v.args.push("--target-env")
+    cmd_v.args.push("vulkan1.2")
+    cmd_v.args.push(spv_path.clone())
+    let _ = std.sys.Process.run(cmd_v) catch {
+        std.sys.Nonzero { output } => {
+            let err_s: str = std.text.from_utf8_slice(output.stderr) catch { std.Malformed { .. } => "<non-utf8 spirv-val stderr>" }
+            log_line("COSMOS SPIRV-VAL FAILED [$name.spv]:\n$err_s")
+            fail std.sys.Nonzero { output: output }
+        }
+        _ => ?
+    }
+
+    let bytes: Vec<u8> = std.sys.Fs.read(spv_path)?
+    log_line("  [OK] Cosmos shader $name.$ext -> ${bytes.len()} B SPIR-V (spirv-val PASS)")
+    bytes
+}
+
+// =============================================================================
+// REUSABLE HERO BUILDER 1: ULTRA-DETAILED SQUARE FLAT-EARTH LEGO CONTINENT
+// 12 Biomes + Thick Stepped Bedrock/Lava Underside + Cascading Edge Waterfalls
+// + Metropolis Skyline + Red Suspension Bridge + Vitruvian Citadel + Spaceport + Clouds!
+// =============================================================================
+priv fn flat_earth_river_dist(nx: f32, nz: f32) -> f32 {
+    let rx: f32 = -0.18f32 + 0.28f32 * std.f32.sin(nz * 3.4f32 + 0.6f32) + 0.14f32 * (0.5f32 - nz)
+    let d1: f32 = std.f32.abs(nx - rx)
+    let rz2: f32 = -0.05f32 + 0.12f32 * std.f32.sin(nx * 5.0f32)
+    let d2: f32 = if nx < rx { std.f32.abs(nz - rz2) } else { 10.0f32 }
+    std.f32.min(d1, d2)
+}
+
+priv fn eval_flat_earth_cell(nx: f32, nz: f32, half_w: f32) -> Vec<f32> {
+    let n1: f32 = cs_fbm2(nx * 3.6f32 + 4.2f32, nz * 3.6f32 + 7.1f32)
+    let n2: f32 = cs_fbm2(nx * 7.8f32 + 12.5f32, nz * 7.8f32 - 3.3f32)
+    let elev_scale: f32 = half_w / 120.0f32
+
+    // 1. Deep Ocean & Coral Reef Archipelago (South-East & South rim, plus East waterfall coast)
+    let ocean_line: f32 = -0.44f32 + 0.24f32 * nx + 0.14f32 * std.f32.sin(nx * 4.5f32) + (n1 - 0.5f32) * 0.22f32
+    let east_bay: f32 = 0.56f32 + 0.18f32 * nz + (n1 - 0.5f32) * 0.16f32
+    let in_south_sea: bool = nz < ocean_line && nx > -0.35f32
+    let in_east_sea: bool = nx > east_bay && nz < 0.22f32
+    if in_south_sea || in_east_sea {
+        let islet_d: f32 = std.f32.sqrt((nx - 0.52f32) * (nx - 0.52f32) + (nz + 0.54f32) * (nz + 0.54f32))
+        if islet_d < 0.14f32 + 0.05f32 * n2 {
+            return [(1.8f32 + 2.8f32 * (0.14f32 - islet_d) * 7.0f32) * elev_scale, 1.0f32]
+        }
+        // Only hug coastline & coral atoll with turquoise reef; keep outer ocean rich deep sapphire blue!
+        let d_coast_s: f32 = if in_south_sea { ocean_line - nz } else { 10.0f32 }
+        let d_coast_e: f32 = if in_east_sea { nx - east_bay } else { 10.0f32 }
+        let near_coast: bool = (d_coast_s > 0.0f32 && d_coast_s < 0.12f32) || (d_coast_e > 0.0f32 && d_coast_e < 0.10f32)
+        let near_islet: bool = islet_d < 0.26f32 + 0.04f32 * n2
+        if near_coast || near_islet {
+            return [0.0f32, 1.0f32]
+        }
+        return [0.0f32, 0.0f32]
+    }
+
+    // 2. Polar Ice Shelf (Far North rim nz > 0.72)
+    if nz > 0.72f32 + (n1 - 0.5f32) * 0.12f32 {
+        let h: f32 = (3.0f32 + 5.0f32 * n2 + std.f32.max(0.0f32, nz - 0.80f32) * 18.0f32) * elev_scale
+        return [h, 2.0f32]
+    }
+
+    // 3. Volcanic Caldera (North-East centered at (0.58, 0.44))
+    let vdx: f32 = nx - 0.58f32
+    let vdz: f32 = nz - 0.44f32
+    let vd: f32 = std.f32.sqrt(vdx * vdx + vdz * vdz)
+    if vd < 0.28f32 {
+        let cone: f32 = (1.0f32 - vd / 0.28f32)
+        let vh: f32 = if vd < 0.075f32 {
+            (22.0f32 - (0.075f32 - vd) * 65.0f32) * elev_scale
+        } else {
+            (4.5f32 + cone * cone * 30.0f32 + (n2 - 0.5f32) * 4.0f32) * elev_scale
+        }
+        return [vh, 8.0f32]
+    }
+
+    // 4. Modern Metropolis Flat Waterfront Pad (centered at (0.04, -0.26))
+    if nx > -0.22f32 && nx < 0.30f32 && nz > -0.44f32 && nz < -0.06f32 {
+        return [4.2f32 * elev_scale, 9.0f32]
+    }
+
+    // 5. Vitruvian Classical Citadel Acropolis Plateau (centered at (-0.06, 0.18))
+    let cdx: f32 = nx + 0.06f32
+    let cdz: f32 = nz - 0.18f32
+    let cd: f32 = std.f32.sqrt(cdx * cdx + cdz * cdz)
+    if cd < 0.14f32 {
+        return [12.0f32 * elev_scale, 10.0f32]
+    }
+
+    // 6. Spaceport Coastal Mesa (East-Central plateau at (0.48, -0.06))
+    if nx > 0.34f32 && nx < 0.64f32 && nz > -0.18f32 && nz < 0.08f32 {
+        return [6.0f32 * elev_scale, 11.0f32]
+    }
+
+    // 7. Towering Snow-Capped Alpine Mountain Range (NW-North ridge)
+    let m_ridge: f32 = 0.44f32 - 0.22f32 * nx + 0.08f32 * std.f32.sin(nx * 6.0f32)
+    let md: f32 = std.f32.abs(nz - m_ridge)
+    if nx < 0.36f32 && md < 0.26f32 {
+        let peak_f: f32 = 1.0f32 - md / 0.26f32
+        let jagged: f32 = 0.55f32 + 0.90f32 * std.f32.abs(n1 - 0.5f32) * 2.0f32 + 0.45f32 * n2
+        let mh: f32 = (6.0f32 + peak_f * peak_f * 38.0f32 * jagged) * elev_scale
+        return [mh, 3.0f32]
+    }
+
+    // 8. Winding Terraced River Valley
+    let rdist: f32 = flat_earth_river_dist(nx, nz)
+    if rdist < 0.048f32 && nz < 0.58f32 {
+        return [1.4f32 * elev_scale, 5.0f32]
+    }
+
+    // 9. Golden Saharan Desert Dunes (South-West quadrant)
+    if nx < -0.34f32 && nz < -0.18f32 {
+        let dune: f32 = std.f32.sin((nx * 18.0f32 + nz * 11.0f32) + n1 * 4.0f32) * 0.5f32 + 0.5f32
+        let dh: f32 = (3.5f32 + dune * 7.5f32 + n2 * 2.5f32) * elev_scale
+        return [dh, 6.0f32]
+    }
+
+    // 10. Red Canyon Mesas & Gorge (West-Central strip)
+    if nx < -0.36f32 && nz >= -0.18f32 && nz < 0.22f32 {
+        let terrace: f32 = if n1 > 0.56f32 { 15.5f32 } else if n1 > 0.38f32 { 9.5f32 } else { 3.2f32 }
+        return [(terrace + n2 * 2.0f32) * elev_scale, 7.0f32]
+    }
+
+    // 11. Lush Multi-Shade Emerald Forests & Fertile Valley
+    let fh: f32 = (3.8f32 + n1 * 9.5f32 + n2 * 3.5f32) * elev_scale
+    [fh, 4.0f32]
+}
+
+priv fn build_skyscraper_local(mut b: CosmosBuilder, fr: Frame3D,
+                               cx: f32, base_y: f32, cz: f32,
+                               w: f32, d: f32, floors: i32,
+                               wall_col: u32, trim_col: u32, win_col: u32, spire_h: f32) {
+    let fh: f32 = 2.0f32
+    for fl in 0i32..floors {
+        let y: f32 = base_y + (fl.to_f32() + 0.5f32) * fh
+        let is_setback: bool = fl > (floors * 2i32) / 3i32
+        let cw: f32 = if is_setback { w * 0.72f32 } else { w }
+        let cd: f32 = if is_setback { d * 0.72f32 } else { d }
+        let col_use: u32 = if (fl % 4i32) == 0i32 { trim_col } else { wall_col }
+        cb_push_box(mut b, fr, cx, y, cz, cw, fh * 0.48f32, cd, SHAPE_BRICK_2X2, col_use, false, 0.0f32, MAT_LEGO_ABS)
+
+        let lit_floor: bool = ((fl + cx.to_i32() + cz.to_i32()) % 2i32) == 0i32 || fl == floors - 1i32
+        if lit_floor {
+            cb_push_box(mut b, fr, cx, y, cz - cd - 0.14f32, cw * 0.84f32, fh * 0.24f32, 0.18f32, SHAPE_TILE_2X4, win_col, false, 4.5f32, MAT_LEGO_ABS)
+            cb_push_box(mut b, fr, cx, y, cz + cd + 0.14f32, cw * 0.84f32, fh * 0.24f32, 0.18f32, SHAPE_TILE_2X4, win_col, false, 4.5f32, MAT_LEGO_ABS)
+            cb_push_box(mut b, fr, cx - cw - 0.14f32, y, cz, 0.18f32, fh * 0.24f32, cd * 0.84f32, SHAPE_TILE_2X4, win_col, false, 4.5f32, MAT_LEGO_ABS)
+            cb_push_box(mut b, fr, cx + cw + 0.14f32, y, cz, 0.18f32, fh * 0.24f32, cd * 0.84f32, SHAPE_TILE_2X4, win_col, false, 4.5f32, MAT_LEGO_ABS)
+        }
+    }
+    let top_y: f32 = base_y + floors.to_f32() * fh
+    cb_push_box(mut b, fr, cx, top_y + 0.45f32, cz, w * 0.52f32, 0.45f32, d * 0.52f32, SHAPE_BRICK_2X2, trim_col, false, 0.0f32, MAT_STEEL)
+    if spire_h > 0.5f32 {
+        cb_push_box(mut b, fr, cx, top_y + 0.9f32 + spire_h * 0.5f32, cz, 0.42f32, spire_h * 0.5f32, 0.42f32, SHAPE_CYLINDER, CS_CITY_WHITE, false, 0.0f32, MAT_STEEL)
+        cb_push_box(mut b, fr, cx, top_y + 0.9f32 + spire_h + 0.55f32, cz, 0.55f32, 0.55f32, 0.55f32, SHAPE_STUD_1X1, CS_LAVA_RED, false, 5.2f32, MAT_LEGO_ABS)
+    }
+}
+
+priv fn build_square_flat_earth(mut b: CosmosBuilder, fr: Frame3D, half_w: f32, step: f32, hero_detail: bool) {
+    let elev_s: f32 = half_w / 120.0f32
+    let n_cells: i32 = ((half_w * 2.0f32) / step).to_i32()
+    let hx: f32 = step * 0.505f32
+    let course_h: f32 = 2.4f32 * elev_s
+
+    // 1. MAIN SQUARE CONTINENT SURFACE + 12 BIOMES + REAL STACKED LEGO ELEVATION COURSES!
+    for iz in 0i32..n_cells {
+        let lz: f32 = -half_w + (iz.to_f32() + 0.5f32) * step
+        let nz: f32 = lz / half_w
+        for ix in 0i32..n_cells {
+            let lx: f32 = -half_w + (ix.to_f32() + 0.5f32) * step
+            let nx: f32 = lx / half_w
+
+            let ev: Vec<f32> = eval_flat_earth_cell(nx, nz, half_w)
+            let raw_h: f32 = ev[0u64]
+            let biome: i32 = ev[1u64].to_i32()
+            let h: f32 = std.f32.floor(raw_h / (1.2f32 * elev_s)) * (1.2f32 * elev_s)
+            let rnd: f32 = cs_hash2(ix * 3i32 + 7i32, iz * 5i32 - 11i32)
+
+            let top_col: u32 = CS_FOREST_MD
+            let sub_col: u32 = CS_EARTH_BROWN
+            let top_shape: u32 = masonry_shape(ix, iz)
+            let phys_m: u32 = MAT_LEGO_ABS
+            let shader_m: f32 = 0.0f32
+
+            if biome == 0i32 {
+                // Deep Ocean seabed + translucent sapphire LEGO water tile
+                cb_push_box(mut b, fr, lx, -1.6f32 * elev_s, lz, hx, 1.4f32 * elev_s, hx, masonry_shape(ix, iz), CS_OCEAN_DEEP, false, 0.0f32, MAT_LEGO_ABS)
+                let w_col: u32 = if rnd > 0.92f32 { CS_WATER_FOAM } else { CS_WATER_TRANS }
+                cb_push_box(mut b, fr, lx, 0.45f32 * elev_s, lz, hx, 0.35f32 * elev_s, hx, SHAPE_TILE_2X4, w_col, true, 2.2f32, MAT_GLASS)
+                continue
+            } else if biome == 1i32 {
+                if raw_h > 0.9f32 * elev_s {
+                    cb_push_box(mut b, fr, lx, h * 0.5f32, lz, hx, std.f32.max(h * 0.5f32, 0.7f32 * elev_s), hx, masonry_shape(ix, iz), CS_DESERT_LT, false, 0.0f32, MAT_LEGO_ABS)
+                    if rnd > 0.62f32 {
+                        cb_push_box(mut b, fr, lx, h + 0.9f32 * elev_s, lz, 0.55f32 * elev_s, 0.9f32 * elev_s, 0.55f32 * elev_s, SHAPE_CONE_1X1, CS_FOREST_LT, false, 0.0f32, MAT_LEGO_ABS)
+                    }
+                } else {
+                    let bed_col: u32 = if rnd > 0.80f32 { CS_CORAL_PINK } else if rnd > 0.66f32 { CS_CORAL_ORG } else if rnd > 0.40f32 { CS_CORAL_TEAL } else { CS_DESERT_LT }
+                    cb_push_box(mut b, fr, lx, -0.9f32 * elev_s, lz, hx, 0.9f32 * elev_s, hx, masonry_shape(ix, iz), bed_col, false, 0.0f32, MAT_LEGO_ABS)
+                    cb_push_box(mut b, fr, lx, 0.45f32 * elev_s, lz, hx, 0.32f32 * elev_s, hx, SHAPE_TILE_2X4, CS_WATER_SHALLOW, true, 2.2f32, MAT_GLASS)
+                }
+                continue
+            } else if biome == 2i32 {
+                top_col = if rnd > 0.35f32 { CS_SNOW } else { CS_ICE_LIGHT }
+                sub_col = CS_ICE_BLUE
+                top_shape = if rnd > 0.62f32 { SHAPE_TILE_2X4 } else { masonry_shape(ix, iz) }
+            } else if biome == 3i32 {
+                if raw_h > 20.0f32 * elev_s {
+                    top_col = CS_SNOW
+                    sub_col = CS_GRANITE_LT
+                } else if raw_h > 12.0f32 * elev_s {
+                    top_col = if rnd > 0.45f32 { CS_GRANITE_LT } else { CS_SNOW }
+                    sub_col = CS_GRANITE_DK
+                } else {
+                    top_col = if rnd > 0.5f32 { CS_GRANITE_DK } else { CS_FOREST_DK }
+                    sub_col = CS_GRANITE_DK
+                }
+                phys_m = MAT_CONCRETE
+                top_shape = if raw_h > 26.0f32 * elev_s && rnd > 0.72f32 { SHAPE_SLOPE_45 } else { masonry_shape(ix, iz) }
+            } else if biome == 4i32 {
+                if nx > -0.25f32 && nx < 0.25f32 && nz > -0.05f32 && nz < 0.14f32 {
+                    top_col = if ((ix / 4i32 + iz / 4i32) % 2i32) == 0i32 { CS_FARM_GOLD } else { CS_MEADOW }
+                } else {
+                    top_col = if rnd > 0.66f32 { CS_FOREST_LT } else if rnd > 0.30f32 { CS_FOREST_MD } else { CS_FOREST_DK }
+                }
+                sub_col = CS_EARTH_BROWN
+            } else if biome == 5i32 {
+                cb_push_box(mut b, fr, lx, 0.4f32 * elev_s, lz, hx, 0.8f32 * elev_s, hx, masonry_shape(ix, iz), CS_OCEAN_MID, false, 0.0f32, MAT_LEGO_ABS)
+                cb_push_box(mut b, fr, lx, 1.35f32 * elev_s, lz, hx, 0.28f32 * elev_s, hx, SHAPE_TILE_2X4, CS_WATER_SHALLOW, true, 2.2f32, MAT_GLASS)
+                continue
+            } else if biome == 6i32 {
+                top_col = if rnd > 0.62f32 { CS_DESERT_LT } else if rnd > 0.24f32 { CS_DESERT_MD } else { CS_DESERT_DK }
+                sub_col = CS_DESERT_DK
+                top_shape = if rnd > 0.55f32 { SHAPE_TILE_2X4 } else { masonry_shape(ix, iz) }
+            } else if biome == 7i32 {
+                top_col = if raw_h > 13.0f32 * elev_s { CS_CANYON_ORG } else if raw_h > 7.0f32 * elev_s { CS_CANYON_RED } else { CS_CANYON_DK }
+                sub_col = CS_CANYON_DK
+                phys_m = MAT_CONCRETE
+            } else if biome == 8i32 {
+                let vdx: f32 = nx - 0.58f32
+                let vdz: f32 = nz - 0.44f32
+                let vd: f32 = std.f32.sqrt(vdx * vdx + vdz * vdz)
+                if vd < 0.075f32 {
+                    top_col = if vd < 0.038f32 { CS_LAVA_CORE } else { CS_LAVA_ORG }
+                    shader_m = 5.2f32
+                    top_shape = SHAPE_STUD_1X1
+                } else if std.f32.abs(vdx * 2.2f32 + vdz) < 0.025f32 && vd < 0.22f32 {
+                    top_col = CS_LAVA_ORG
+                    shader_m = 4.6f32
+                    top_shape = SHAPE_TILE_2X4
+                } else {
+                    top_col = if rnd > 0.45f32 { CS_BASALT } else { CS_ASH_DK }
+                    sub_col = CS_BEDROCK
+                    phys_m = MAT_CHONDRITE
+                }
+            } else if biome == 9i32 {
+                top_col = if (ix % 5i32) == 0i32 || (iz % 5i32) == 0i32 { CS_BASALT } else { CS_GRANITE_LT }
+                sub_col = CS_GRANITE_DK
+                top_shape = SHAPE_TILE_2X4
+                phys_m = MAT_CONCRETE
+            } else if biome == 10i32 {
+                top_col = CS_CITY_CREAM
+                sub_col = CS_GRANITE_LT
+                top_shape = SHAPE_TILE_2X4
+            } else {
+                top_col = if ((ix + iz) % 3i32) == 0i32 { CS_GRANITE_DK } else { CS_GRANITE_LT }
+                sub_col = CS_BASALT
+                top_shape = SHAPE_TILE_2X4
+                phys_m = MAT_CONCRETE
+            }
+
+            let col_h: f32 = std.f32.max(h, 1.2f32 * elev_s)
+            let cap_h: f32 = 1.2f32 * elev_s
+            cb_push_box(mut b, fr, lx, col_h - cap_h * 0.5f32, lz, hx, cap_h * 0.5f32, hx, top_shape, top_col, false, shader_m, phys_m)
+
+            // Real stacked horizontal LEGO masonry courses on cliffs/mountains/mesas!
+            let rem: f32 = (col_h - cap_h) + 1.6f32 * elev_s
+            if rem > 0.4f32 * elev_s {
+                let n_layers: i32 = if hero_detail {
+                    std.num.min(std.f32.max(rem / course_h, 1.0f32).to_i32(), 4i32)
+                } else {
+                    std.num.min(std.f32.max(rem / (course_h * 1.6f32), 1.0f32).to_i32(), 2i32)
+                }
+                let lh: f32 = rem / n_layers.to_f32()
+                for li in 0i32..n_layers {
+                    let ly_c: f32 = (col_h - cap_h) - (li.to_f32() + 0.5f32) * lh
+                    let lcol: u32 = if li == 0i32 { sub_col } else if (li % 2i32) == 1i32 { CS_GRANITE_DK } else { sub_col }
+                    cb_push_box(mut b, fr, lx, ly_c, lz, hx, lh * 0.50f32, hx, masonry_shape(ix + li, iz), lcol, false, 0.0f32, MAT_CONCRETE)
+                }
+            }
+
+            // Dense Multi-Shade Forest LEGO Trees (trunk + cone canopy)
+            if biome == 4i32 && hero_detail && rnd > 0.64f32 && !(nx > -0.25f32 && nx < 0.25f32 && nz > -0.05f32 && nz < 0.14f32) {
+                let tree_col: u32 = if rnd > 0.86f32 { CS_FOREST_LT } else if rnd > 0.74f32 { CS_FOREST_MD } else { CS_FOREST_DK }
+                let th: f32 = (1.9f32 + (rnd - 0.64f32) * 4.5f32) * elev_s
+                cb_push_box(mut b, fr, lx, col_h + th * 0.30f32, lz, 0.32f32 * elev_s, th * 0.32f32, 0.32f32 * elev_s, SHAPE_CYLINDER, CS_EARTH_BROWN, false, 0.0f32, MAT_WOOD)
+                cb_push_box(mut b, fr, lx, col_h + th * 0.85f32, lz, 0.82f32 * elev_s, th * 0.55f32, 0.82f32 * elev_s, SHAPE_CONE_1X1, tree_col, false, 0.0f32, MAT_LEGO_ABS)
+            }
+        }
+    }
+
+    // 2. THICK STEPPED BEDROCK CLIFF SIDES + INVERTED TAPERED MANTLE UNDERSIDE + GLOWING LAVA CORE!
+    let strata_layers: i32 = if hero_detail { 16i32 } else { 10i32 }
+    for ly in 0i32..strata_layers {
+        let frac: f32 = ly.to_f32() / strata_layers.to_f32()
+        let y_mid: f32 = (-2.2f32 - frac * 35.0f32) * elev_s
+        let layer_hy: f32 = (1.5f32 + frac * 0.7f32) * elev_s
+        let shrink: f32 = if ly < 3i32 { 0.0f32 } else { (frac - 0.18f32) * (frac - 0.18f32) * half_w * 0.76f32 }
+        let ring_hw: f32 = std.f32.max(half_w - shrink, half_w * 0.22f32)
+        let seg_step: f32 = step * (if ly < 5i32 { 1.6f32 } else { 2.4f32 })
+        let seg_n: i32 = ((ring_hw * 2.0f32) / seg_step).to_i32()
+        let seg_hx: f32 = seg_step * 0.52f32
+
+        for si in 0i32..seg_n {
+            let coord: f32 = -ring_hw + (si.to_f32() + 0.5f32) * seg_step
+            let r_s: f32 = cs_hash2(si * 7i32 + ly * 13i32, ly * 29i32 + 3i32)
+            let is_lava_vein: bool = (ly >= 5i32 && ly <= 12i32 && r_s > 0.86f32) || (ly >= strata_layers - 2i32 && r_s > 0.62f32)
+            let st_col: u32 = if is_lava_vein {
+                if r_s > 0.93f32 { CS_LAVA_CORE } else { CS_LAVA_ORG }
+            } else if ly == 0i32 {
+                CS_EARTH_BROWN
+            } else if ly <= 3i32 {
+                if r_s > 0.5f32 { CS_GRANITE_DK } else { CS_SOIL_TAN }
+            } else if ly <= 8i32 {
+                if r_s > 0.5f32 { CS_BASALT } else { CS_GRANITE_DK }
+            } else {
+                CS_BEDROCK
+            }
+            let sh_m: f32 = if is_lava_vein { 4.9f32 } else { 0.0f32 }
+            let depth_thick: f32 = seg_hx * (if ly >= 4i32 { 1.55f32 } else { 1.15f32 })
+            let jut: f32 = (r_s - 0.5f32) * 2.4f32 * elev_s
+            let sh: u32 = masonry_shape(si, ly)
+
+            cb_push_box(mut b, fr, coord, y_mid, -ring_hw - jut, seg_hx, layer_hy, depth_thick, sh, st_col, false, sh_m, MAT_CONCRETE)
+            cb_push_box(mut b, fr, coord, y_mid,  ring_hw + jut, seg_hx, layer_hy, depth_thick, sh, st_col, false, sh_m, MAT_CONCRETE)
+            cb_push_box(mut b, fr, -ring_hw - jut, y_mid, coord, depth_thick, layer_hy, seg_hx, sh, st_col, false, sh_m, MAT_CONCRETE)
+            cb_push_box(mut b, fr,  ring_hw + jut, y_mid, coord, depth_thick, layer_hy, seg_hx, sh, st_col, false, sh_m, MAT_CONCRETE)
+        }
+    }
+    cb_push_box(mut b, fr, 0.0f32, -38.5f32 * elev_s, 0.0f32, half_w * 0.22f32, 3.2f32 * elev_s, half_w * 0.22f32, SHAPE_BRICK_2X2, CS_LAVA_ORG, false, 5.2f32, MAT_LEGO_ABS)
+    cb_push_box(mut b, fr, 0.0f32, -41.5f32 * elev_s, 0.0f32, half_w * 0.12f32, 2.2f32 * elev_s, half_w * 0.12f32, SHAPE_STUD_1X1, CS_LAVA_CORE, false, 5.8f32, MAT_LEGO_ABS)
+
+    // 3. CASCADING TRANSLUCENT-BLUE LEGO WATERFALLS POURING RIGHT OFF THE SQUARE EDGES INTO SPACE!!
+    let wf_count: i32 = if hero_detail { 74i32 } else { 42i32 }
+    for wi in 0i32..wf_count {
+        let frac: f32 = wi.to_f32() / wf_count.to_f32()
+        let wx: f32 = (-0.28f32 + frac * 1.24f32) * half_w
+        let stream_r: f32 = cs_hash2(wi * 11i32, 91i32)
+        let len_var: f32 = 0.72f32 + 0.42f32 * cs_hash2(wi * 19i32, 37i32)
+        let drops: i32 = if hero_detail { 30i32 } else { 18i32 }
+        for di in 0i32..drops {
+            let df: f32 = di.to_f32() / drops.to_f32()
+            let wy: f32 = (-0.35f32 - df * df * 42.0f32 * len_var - df * 5.0f32) * elev_s
+            let wz: f32 = -half_w - (0.65f32 + df * 9.5f32 + stream_r * 1.4f32) * elev_s
+            let wcol: u32 = if di > drops - 5i32 || (di < 2i32 && ((wi + di) % 3i32) == 0i32) {
+                CS_WATER_FOAM
+            } else if ((wi + di) % 3i32) == 0i32 {
+                CS_WATER_SHALLOW
+            } else {
+                CS_WATER_TRANS
+            }
+            let sz: f32 = (0.92f32 + 0.25f32 * (1.0f32 - df)) * elev_s
+            cb_push_box(mut b, fr, wx + (stream_r - 0.5f32) * 1.2f32 * elev_s, wy, wz, sz, sz * 1.15f32, sz, SHAPE_STUD_1X1, wcol, true, 2.2f32, MAT_GLASS)
+        }
+        if (wi % 2i32) == 0i32 {
+            let ez: f32 = (-0.94f32 + frac * 1.12f32) * half_w
+            for di in 0i32..drops {
+                let df: f32 = di.to_f32() / drops.to_f32()
+                let wy: f32 = (-0.35f32 - df * df * 38.0f32 * len_var - df * 4.5f32) * elev_s
+                let ex: f32 = half_w + (0.65f32 + df * 9.0f32) * elev_s
+                let wcol: u32 = if di > drops - 4i32 { CS_WATER_FOAM } else if ((wi + di) % 2i32) == 0i32 { CS_WATER_TRANS } else { CS_WATER_SHALLOW }
+                let sz: f32 = (0.88f32 + 0.24f32 * (1.0f32 - df)) * elev_s
+                cb_push_box(mut b, fr, ex, wy, ez, sz, sz * 1.12f32, sz, SHAPE_STUD_1X1, wcol, true, 2.2f32, MAT_GLASS)
+            }
+        }
+    }
+    // Dramatic West (-X) River-Mouth Waterfall plunging off the cliff edge into space!
+    for wi in 0i32..18i32 {
+        let wz: f32 = (-0.11f32 + wi.to_f32() * 0.013f32) * half_w
+        let lvar: f32 = 0.80f32 + 0.30f32 * cs_hash2(wi * 13i32, 77i32)
+        for di in 0i32..28i32 {
+            let df: f32 = di.to_f32() / 28.0f32
+            let wy: f32 = (0.9f32 - df * df * 42.0f32 * lvar - df * 4.0f32) * elev_s
+            let wx: f32 = -half_w - (0.65f32 + df * 9.5f32) * elev_s
+            let wcol: u32 = if di > 22i32 { CS_WATER_FOAM } else if (di % 2i32) == 0i32 { CS_WATER_SHALLOW } else { CS_WATER_TRANS }
+            cb_push_box(mut b, fr, wx, wy, wz, 0.90f32 * elev_s, 1.08f32 * elev_s, 0.90f32 * elev_s, SHAPE_STUD_1X1, wcol, true, 2.2f32, MAT_GLASS)
+        }
+    }
+
+    // 4. MODERN METROPOLIS DOWNTOWN SKYLINE (24+ Glowing Skyscrapers + Orbital Spire + Red Suspension Bridge!)
+    let city_y: f32 = 4.2f32 * elev_s
+    let bld_xs: Vec<f32> = [
+        -18.0f32, -10.0f32, -2.0f32, 6.0f32, 14.0f32, 22.0f32, 30.0f32,
+        -16.0f32, -7.0f32,  2.0f32, 11.0f32, 20.0f32, 28.0f32,
+        -12.0f32, -3.0f32,  5.0f32, 14.0f32, 23.0f32,
+        -20.0f32, -9.0f32,  0.0f32,  9.0f32, 18.0f32, 27.0f32
+    ]
+    let bld_zs: Vec<f32> = [
+        -46.0f32, -44.0f32, -45.0f32, -43.0f32, -46.0f32, -44.0f32, -42.0f32,
+        -35.0f32, -34.0f32, -33.0f32, -35.0f32, -34.0f32, -32.0f32,
+        -24.0f32, -22.0f32, -23.0f32, -24.0f32, -21.0f32,
+        -14.0f32, -13.0f32, -14.0f32, -12.0f32, -15.0f32, -13.0f32
+    ]
+    let bld_fls: Vec<i32> = [
+        8i32, 12i32, 16i32, 14i32, 11i32, 9i32, 7i32,
+        10i32, 18i32, 24i32, 19i32, 13i32, 8i32,
+        9i32, 15i32, 21i32, 15i32, 10i32,
+        7i32, 11i32, 14i32, 12i32, 8i32, 6i32
+    ]
+    for bi in 0u64..bld_xs.len() {
+        let bx: f32 = bld_xs[bi] * elev_s
+        let bz: f32 = bld_zs[bi] * elev_s
+        let fl: i32 = bld_fls[bi]
+        let wcol: u32 = if (bi % 4u64) == 0u64 { CS_CITY_GLASS } else if (bi % 4u64) == 1u64 { CS_CITY_WHITE } else if (bi % 4u64) == 2u64 { CS_CITY_CREAM } else { CS_CITY_STEEL }
+        let tcol: u32 = if (bi % 3u64) == 0u64 { CS_CITY_GOLD } else { CS_CITY_WHITE }
+        let gcol: u32 = if (bi % 3u64) == 0u64 { CS_WIN_CYAN } else if (bi % 2u64) == 0u64 { CS_WIN_WARM } else { CS_WIN_AMBER }
+        let sp: f32 = if fl >= 16i32 { 6.5f32 * elev_s } else if fl >= 12i32 { 3.5f32 * elev_s } else { 0.0f32 }
+        build_skyscraper_local(mut b, fr, bx, city_y, bz, 2.7f32 * elev_s, 2.7f32 * elev_s, fl, wcol, tcol, gcol, sp)
+    }
+
+    // Iconic Towering Orbital Spire rising from Downtown
+    let spire_x: f32 = 4.0f32 * elev_s
+    let spire_z: f32 = -28.0f32 * elev_s
+    for si in 0i32..32i32 {
+        let sf: f32 = si.to_f32() / 32.0f32
+        let sy: f32 = city_y + (si.to_f32() + 0.5f32) * 2.2f32 * elev_s
+        let rad: f32 = (2.6f32 - sf * 1.9f32) * elev_s
+        let scol: u32 = if (si % 5i32) == 0i32 { CS_WIN_CYAN } else if (si % 2i32) == 0i32 { CS_SHIP_WHITE } else { CS_CITY_STEEL }
+        let sm: f32 = if (si % 5i32) == 0i32 { 5.2f32 } else { 0.0f32 }
+        cb_push_box(mut b, fr, spire_x, sy, spire_z, rad, 1.05f32 * elev_s, rad, SHAPE_CYLINDER, scol, false, sm, MAT_CNT_ORBITAL)
+    }
+    cb_push_box(mut b, fr, spire_x, city_y + 72.0f32 * elev_s, spire_z, 1.2f32 * elev_s, 1.2f32 * elev_s, 1.2f32 * elev_s, SHAPE_STUD_1X1, CS_WIN_CYAN, false, 6.2f32, MAT_LEGO_ABS)
+
+    // Grand Red Suspension Bridge spanning the South Metropolis Harbor Channel
+    let br_z: f32 = -58.0f32 * elev_s
+    for bi in -20i32..28i32 {
+        let bx: f32 = bi.to_f32() * 1.8f32 * elev_s
+        cb_push_box(mut b, fr, bx, 6.2f32 * elev_s, br_z, 1.0f32 * elev_s, 0.45f32 * elev_s, 2.0f32 * elev_s, SHAPE_TILE_2X4, CS_BASALT, false, 0.0f32, MAT_STEEL)
+        cb_push_box(mut b, fr, bx, 6.9f32 * elev_s, br_z - 1.8f32 * elev_s, 0.95f32 * elev_s, 0.35f32 * elev_s, 0.28f32 * elev_s, SHAPE_BRICK_1X2, CS_CITY_RED, false, 0.0f32, MAT_STEEL)
+        cb_push_box(mut b, fr, bx, 6.9f32 * elev_s, br_z + 1.8f32 * elev_s, 0.95f32 * elev_s, 0.35f32 * elev_s, 0.28f32 * elev_s, SHAPE_BRICK_1X2, CS_CITY_RED, false, 0.0f32, MAT_STEEL)
+        let u1: f32 = (bx - (-14.0f32 * elev_s)) / (20.0f32 * elev_s)
+        let u2: f32 = (bx - (24.0f32 * elev_s)) / (20.0f32 * elev_s)
+        let cable_y: f32 = (9.5f32 + 12.5f32 * std.f32.min(1.0f32, std.f32.min(u1 * u1, u2 * u2))) * elev_s
+        cb_push_box(mut b, fr, bx, cable_y, br_z - 1.8f32 * elev_s, 0.40f32 * elev_s, 0.40f32 * elev_s, 0.40f32 * elev_s, SHAPE_STUD_1X1, CS_CITY_RED, false, 0.0f32, MAT_STEEL)
+        cb_push_box(mut b, fr, bx, cable_y, br_z + 1.8f32 * elev_s, 0.40f32 * elev_s, 0.40f32 * elev_s, 0.40f32 * elev_s, SHAPE_STUD_1X1, CS_CITY_RED, false, 0.0f32, MAT_STEEL)
+        if (bi % 4i32) == 0i32 {
+            cb_push_box(mut b, fr, bx, 7.6f32 * elev_s, br_z, 0.38f32 * elev_s, 0.38f32 * elev_s, 0.38f32 * elev_s, SHAPE_STUD_1X1, CS_WIN_WARM, false, 4.8f32, MAT_LEGO_ABS)
+        }
+    }
+    for ti in 0i32..2i32 {
+        let tx: f32 = if ti == 0i32 { -14.0f32 * elev_s } else { 24.0f32 * elev_s }
+        cb_push_box(mut b, fr, tx, 13.0f32 * elev_s, br_z - 2.0f32 * elev_s, 1.1f32 * elev_s, 12.0f32 * elev_s, 1.1f32 * elev_s, SHAPE_BRICK_2X2, CS_CITY_RED, false, 0.0f32, MAT_STEEL)
+        cb_push_box(mut b, fr, tx, 13.0f32 * elev_s, br_z + 2.0f32 * elev_s, 1.1f32 * elev_s, 12.0f32 * elev_s, 1.1f32 * elev_s, SHAPE_BRICK_2X2, CS_CITY_RED, false, 0.0f32, MAT_STEEL)
+        cb_push_box(mut b, fr, tx, 22.0f32 * elev_s, br_z, 1.0f32 * elev_s, 1.0f32 * elev_s, 2.5f32 * elev_s, SHAPE_BRICK_2X4, CS_CITY_RED, false, 0.0f32, MAT_STEEL)
+        cb_push_box(mut b, fr, tx, 25.5f32 * elev_s, br_z - 2.0f32 * elev_s, 0.55f32 * elev_s, 0.55f32 * elev_s, 0.55f32 * elev_s, SHAPE_STUD_1X1, CS_WIN_WARM, false, 5.2f32, MAT_LEGO_ABS)
+        cb_push_box(mut b, fr, tx, 25.5f32 * elev_s, br_z + 2.0f32 * elev_s, 0.55f32 * elev_s, 0.55f32 * elev_s, 0.55f32 * elev_s, SHAPE_STUD_1X1, CS_WIN_WARM, false, 5.2f32, MAT_LEGO_ABS)
+    }
+
+    // 5. VITRUVIAN CLASSICAL DOME CITADEL
+    let vcx: f32 = -7.2f32 * elev_s
+    let vcz: f32 = 21.6f32 * elev_s
+    let vcy: f32 = 12.0f32 * elev_s
+    cb_push_box(mut b, fr, vcx, vcy + 1.2f32 * elev_s, vcz, 11.5f32 * elev_s, 1.2f32 * elev_s, 11.5f32 * elev_s, SHAPE_BRICK_2X4, CS_CITY_WHITE, false, 0.0f32, MAT_CONCRETE)
+    cb_push_box(mut b, fr, vcx, vcy + 3.0f32 * elev_s, vcz, 9.2f32 * elev_s, 1.0f32 * elev_s, 9.2f32 * elev_s, SHAPE_BRICK_2X4, CS_CITY_CREAM, false, 0.0f32, MAT_CONCRETE)
+    for ci in 0i32..16i32 {
+        let ang: f32 = (ci.to_f32() / 16.0f32) * std.f32.TAU
+        let col_x: f32 = vcx + std.f32.cos(ang) * 7.8f32 * elev_s
+        let col_z: f32 = vcz + std.f32.sin(ang) * 7.8f32 * elev_s
+        cb_push_box(mut b, fr, col_x, vcy + 7.2f32 * elev_s, col_z, 0.72f32 * elev_s, 3.6f32 * elev_s, 0.72f32 * elev_s, SHAPE_CYLINDER, CS_CITY_WHITE, false, 0.0f32, MAT_CONCRETE)
+        if (ci % 4i32) == 0i32 {
+            cb_push_box(mut b, fr, col_x, vcy + 11.2f32 * elev_s, col_z, 0.65f32 * elev_s, 0.65f32 * elev_s, 0.65f32 * elev_s, SHAPE_STUD_1X1, CS_WIN_WARM, false, 4.8f32, MAT_LEGO_ABS)
+        }
+    }
+    for di in 0i32..8i32 {
+        let df: f32 = di.to_f32() / 8.0f32
+        let dr: f32 = std.f32.sqrt(std.f32.max(1.0f32 - df * df, 0.06f32)) * 7.2f32 * elev_s
+        let dcol: u32 = if (di % 2i32) == 0i32 { CS_CITY_GOLD } else { CS_CITY_CREAM }
+        cb_push_box(mut b, fr, vcx, vcy + (10.5f32 + di.to_f32() * 1.25f32) * elev_s, vcz, dr, 0.72f32 * elev_s, dr, SHAPE_CYLINDER, dcol, false, 0.0f32, MAT_STEEL)
+    }
+    cb_push_box(mut b, fr, vcx, vcy + 21.8f32 * elev_s, vcz, 0.9f32 * elev_s, 2.0f32 * elev_s, 0.9f32 * elev_s, SHAPE_CONE_1X1, CS_CITY_GOLD, false, 4.6f32, MAT_STEEL)
+
+    // 6. GOLDEN DESERT STEPPED PYRAMIDS
+    for pi in 0i32..2i32 {
+        let px: f32 = (if pi == 0i32 { -76.0f32 } else { -58.0f32 }) * elev_s
+        let pz: f32 = (if pi == 0i32 { -58.0f32 } else { -74.0f32 }) * elev_s
+        let steps_p: i32 = if pi == 0i32 { 9i32 } else { 6i32 }
+        for st in 0i32..steps_p {
+            let pr: f32 = (steps_p - st).to_f32() * 1.25f32 * elev_s
+            let pcol: u32 = if st == steps_p - 1i32 { CS_CITY_GOLD } else if (st % 2i32) == 0i32 { CS_DESERT_LT } else { CS_DESERT_MD }
+            cb_push_box(mut b, fr, px, (6.0f32 + st.to_f32() * 1.4f32) * elev_s, pz, pr, 0.75f32 * elev_s, pr, SHAPE_BRICK_2X2, pcol, false, 0.0f32, MAT_CONCRETE)
+        }
+    }
+
+    // 7. SPACEPORT LAUNCHPAD COMPLEX + LIFTOFF ROCKET
+    let spx: f32 = 58.0f32 * elev_s
+    let spz: f32 = -6.0f32 * elev_s
+    let spy: f32 = 6.2f32 * elev_s
+    cb_push_box(mut b, fr, spx, spy + 0.6f32 * elev_s, spz, 10.5f32 * elev_s, 0.6f32 * elev_s, 10.5f32 * elev_s, SHAPE_TILE_2X4, CS_GRANITE_DK, false, 0.0f32, MAT_CONCRETE)
+    for gi in 0i32..10i32 {
+        cb_push_box(mut b, fr, spx - 5.2f32 * elev_s, spy + (1.8f32 + gi.to_f32() * 2.1f32) * elev_s, spz, 1.4f32 * elev_s, 1.0f32 * elev_s, 1.4f32 * elev_s, SHAPE_BRICK_2X2, CS_CITY_RED, false, 0.0f32, MAT_STEEL)
+    }
+    let r_base: f32 = spy + 18.0f32 * elev_s
+    cb_push_box(mut b, fr, spx, r_base + 5.5f32 * elev_s, spz, 1.7f32 * elev_s, 5.5f32 * elev_s, 1.7f32 * elev_s, SHAPE_CYLINDER, CS_SHIP_WHITE, false, 0.0f32, MAT_LEGO_ABS)
+    cb_push_box(mut b, fr, spx, r_base + 11.8f32 * elev_s, spz, 1.55f32 * elev_s, 1.4f32 * elev_s, 1.55f32 * elev_s, SHAPE_CYLINDER, CS_SHIP_ORANGE, false, 0.0f32, MAT_LEGO_ABS)
+    cb_push_box(mut b, fr, spx, r_base + 15.2f32 * elev_s, spz, 1.45f32 * elev_s, 2.4f32 * elev_s, 1.45f32 * elev_s, SHAPE_CONE_1X1, CS_SHIP_WHITE, false, 0.0f32, MAT_LEGO_ABS)
+    for fi in 0i32..4i32 {
+        let ang: f32 = fi.to_f32() * 1.570796f32
+        cb_push_box(mut b, fr, spx + std.f32.cos(ang) * 2.2f32 * elev_s, r_base + 1.8f32 * elev_s, spz + std.f32.sin(ang) * 2.2f32 * elev_s, 0.85f32 * elev_s, 2.0f32 * elev_s, 0.85f32 * elev_s, SHAPE_SLOPE_45, CS_CITY_RED, false, 0.0f32, MAT_LEGO_ABS)
+    }
+    for ei in 0i32..28i32 {
+        let ef: f32 = ei.to_f32() / 28.0f32
+        let ey: f32 = r_base - ef * 16.5f32 * elev_s
+        let spread: f32 = (0.6f32 + ef * 2.8f32) * elev_s
+        let ex: f32 = spx + std.f32.sin(ei.to_f32() * 2.3f32) * spread * 0.45f32
+        let ez: f32 = spz + std.f32.cos(ei.to_f32() * 1.9f32) * spread * 0.45f32
+        let ecol: u32 = if ei < 8i32 { CS_EXHAUST_CORE } else if ei < 19i32 { CS_EXHAUST_ORG } else { CS_SNOW }
+        let em_s: f32 = if ei < 19i32 { 5.4f32 } else { 0.0f32 }
+        cb_push_box(mut b, fr, ex, ey, ez, (1.1f32 + ef * 1.4f32) * elev_s, 0.9f32 * elev_s, (1.1f32 + ef * 1.4f32) * elev_s, SHAPE_STUD_1X1, ecol, ei >= 8i32 && ei < 19i32, em_s, MAT_LEGO_ABS)
+    }
+
+    // 8. VOLCANIC CALDERA RISING 1x1 LEGO ASH & EMBER PLUME
+    let vx0: f32 = 0.58f32 * half_w
+    let vz0: f32 = 0.44f32 * half_w
+    let plume_n: i32 = if hero_detail { 130i32 } else { 54i32 }
+    for pi in 0i32..plume_n {
+        let pf: f32 = pi.to_f32() / plume_n.to_f32()
+        let ang: f32 = pi.to_f32() * 2.39996f32
+        let pr: f32 = (2.0f32 + pf * 12.0f32) * elev_s * (0.35f32 + 0.65f32 * cs_hash2(pi, 41i32))
+        let px: f32 = vx0 + std.f32.cos(ang) * pr + pf * 13.0f32 * elev_s
+        let pz: f32 = vz0 + std.f32.sin(ang) * pr - pf * 5.0f32 * elev_s
+        let py: f32 = (22.0f32 + pf * 34.0f32) * elev_s
+        let pcol: u32 = if pf < 0.24f32 { CS_LAVA_ORG } else if pf < 0.60f32 { CS_ASH_DK } else { CS_ASH_LT }
+        let pmat: f32 = if pf < 0.24f32 { 4.8f32 } else { 0.0f32 }
+        let ps: f32 = (1.1f32 + pf * 1.15f32) * elev_s
+        cb_push_box(mut b, fr, px, py, pz, ps, ps * 0.72f32, ps, SHAPE_STUD_1X1, pcol, false, pmat, MAT_LEGO_ABS)
+    }
+
+    // 9. CRISP WHITE 1x1 & 2x2 STUD CLOUD BANKS FLOATING AROUND THE PERIMETER (Leaving Metropolis, Bridge & Canyon 100% unobstructed!)
+    let cl_xs: Vec<f32> = [-92.0f32, -52.0f32, 86.0f32, 92.0f32, 38.0f32, 90.0f32]
+    let cl_zs: Vec<f32> = [ 52.0f32,  82.0f32, -74.0f32, 24.0f32, 84.0f32, -32.0f32]
+    let cl_ys: Vec<f32> = [ 46.0f32,  52.0f32, 38.0f32, 46.0f32, 52.0f32, 42.0f32]
+    for ci in 0u64..cl_xs.len() {
+        let ccx: f32 = cl_xs[ci] * elev_s
+        let ccz: f32 = cl_zs[ci] * elev_s
+        let ccy: f32 = cl_ys[ci] * elev_s
+        let puffs: i32 = if hero_detail { 60i32 } else { 26i32 }
+        for pk in 0i32..puffs {
+            let r1: f32 = cs_hash2(ci.to_i32() * 53i32 + pk, 17i32)
+            let r2: f32 = cs_hash2(ci.to_i32() * 71i32 + pk, 89i32)
+            let r3: f32 = cs_hash2(ci.to_i32() * 19i32 + pk, 131i32)
+            let ang: f32 = r1 * std.f32.TAU
+            let rad: f32 = std.f32.sqrt(r2) * 14.5f32 * elev_s
+            let px: f32 = ccx + std.f32.cos(ang) * rad * 1.45f32
+            let pz: f32 = ccz + std.f32.sin(ang) * rad * 0.85f32
+            let py: f32 = ccy + (1.0f32 - r2) * 3.8f32 * elev_s + (r3 - 0.5f32) * 1.6f32 * elev_s
+            let ps: f32 = (1.35f32 + r3 * 1.15f32) * elev_s
+            let sh: u32 = if (pk % 3i32) == 0i32 { SHAPE_BRICK_2X2 } else { SHAPE_STUD_1X1 }
+            cb_push_box(mut b, fr, px, py, pz, ps, ps * 0.55f32, ps, sh, CS_SNOW, false, 0.0f32, MAT_LEGO_ABS)
+        }
+    }
+}
+
+// =============================================================================
+// REUSABLE HERO BUILDER 2: REAL 3D SPHERICAL LEGO PLANETS & CRATERED MOON!
+// Every brick is radially oriented via q_from_up_to_dir(nx, ny, nz) so LEGO studs
+// wrap authentically around a TRUE 3D curved sphere with ZERO gaps!
+// =============================================================================
+priv fn build_lego_sphere_planet(mut b: CosmosBuilder,
+                                 cx: f32, cy: f32, cz: f32,
+                                 radius: f32, pitch: f32, planet_kind: i32) {
+    let cr_x: Vec<f32> = [ 0.34f32, -0.46f32,  0.14f32,  0.62f32, -0.18f32,  0.48f32, -0.64f32,  0.04f32,  0.26f32]
+    let cr_y: Vec<f32> = [ 0.68f32,  0.54f32,  0.84f32,  0.38f32,  0.42f32,  0.74f32,  0.28f32,  0.58f32,  0.22f32]
+    let cr_z: Vec<f32> = [-0.65f32, -0.70f32, -0.52f32, -0.68f32, -0.89f32, -0.47f32, -0.71f32, -0.81f32, -0.94f32]
+    let cr_r: Vec<f32> = [ 0.28f32,  0.23f32,  0.20f32,  0.19f32,  0.17f32,  0.15f32,  0.16f32,  0.13f32,  0.15f32]
+
+    let n_lat: i32 = std.f32.max((std.f32.PI * radius / pitch), 18.0f32).to_i32()
+    let d_theta: f32 = std.f32.PI / n_lat.to_f32()
+
+    for ilat in 0i32..n_lat {
+        let theta: f32 = (ilat.to_f32() + 0.5f32) * d_theta
+        let sin_t: f32 = std.f32.sin(theta)
+        let cos_t: f32 = std.f32.cos(theta)
+        let ring_circ: f32 = std.f32.TAU * radius * sin_t
+        let n_lon: i32 = std.f32.max(std.f32.floor(ring_circ / pitch + 0.5f32), 6.0f32).to_i32()
+        let d_phi: f32 = std.f32.TAU / n_lon.to_f32()
+        let stagger: f32 = if (ilat % 2i32) == 0i32 { 0.0f32 } else { 0.5f32 * d_phi }
+
+        let brick_hx: f32 = std.f32.max(pitch * 0.66f32, (ring_circ / n_lon.to_f32()) * 0.62f32)
+        let brick_hz: f32 = pitch * 0.66f32
+        let brick_hy: f32 = pitch * 0.68f32
+
+        for ilon in 0i32..n_lon {
+            let phi: f32 = ilon.to_f32() * d_phi + stagger
+            let nx: f32 = sin_t * std.f32.cos(phi)
+            let ny: f32 = cos_t
+            let nz: f32 = sin_t * std.f32.sin(phi)
+
+            let n_macro: f32 = cs_fbm3(nx * 2.8f32 + 3.1f32, ny * 2.8f32 - 1.7f32, nz * 2.8f32 + 5.4f32)
+            let n_fine: f32 = cs_fbm3(nx * 8.5f32 - 2.3f32, ny * 8.5f32 + 4.9f32, nz * 8.5f32 - 6.1f32)
+
+            let dr: f32 = 0.0f32
+            let col: u32 = CS_MOON_HIGH
+            let sh_mat: f32 = 0.0f32
+            let p_mat: u32 = MAT_CONCRETE
+            let shape: u32 = masonry_shape(ilat, ilon)
+
+            if planet_kind == 0i32 {
+                // REAL SPHERE MOON: Maria + Highlands + Multi-Ring Terraced Impact Craters + Central Peaks + Bright Ejecta Rays!
+                let is_maria: bool = n_macro < 0.46f32
+                dr = if is_maria { -radius * 0.015f32 } else { (n_macro - 0.46f32) * radius * 0.068f32 + (n_fine - 0.5f32) * pitch * 0.72f32 }
+                col = if is_maria {
+                    if n_fine > 0.54f32 { CS_MOON_MARIA } else { CS_MOON_MARIA_DK }
+                } else if n_fine > 0.62f32 {
+                    CS_MOON_HIGH
+                } else {
+                    CS_MOON_MID
+                }
+
+                for ci in 0u64..cr_x.len() {
+                    let dot_c: f32 = nx * cr_x[ci] + ny * cr_y[ci] + nz * cr_z[ci]
+                    let ang_d: f32 = std.f32.sqrt(std.f32.max(2.0f32 - 2.0f32 * std.f32.min(dot_c, 1.0f32), 0.0f32))
+                    let cr: f32 = cr_r[ci]
+                    if ang_d < cr * 1.42f32 {
+                        let u: f32 = ang_d / cr
+                        if u < 0.16f32 {
+                            let pk: f32 = (1.0f32 - u / 0.16f32)
+                            dr = -radius * 0.052f32 + pk * radius * 0.058f32
+                            col = CS_MOON_RAY
+                        } else if u < 0.88f32 {
+                            let bowl: f32 = (1.0f32 - (u / 0.88f32) * (u / 0.88f32))
+                            let terrace_step: f32 = std.f32.floor(bowl * 5.0f32) / 5.0f32
+                            dr = -terrace_step * radius * 0.075f32
+                            col = if u > 0.62f32 { CS_MOON_MID } else { CS_MOON_MARIA }
+                        } else if u < 1.18f32 {
+                            let rim_t: f32 = 1.0f32 - std.f32.abs(u - 1.00f32) / 0.18f32
+                            dr = rim_t * radius * 0.048f32 + (n_fine - 0.5f32) * pitch * 0.65f32
+                            col = CS_MOON_RAY
+                        } else {
+                            let ej: f32 = (1.42f32 - u) / 0.24f32
+                            dr += ej * radius * 0.015f32
+                            if n_fine > 0.42f32 { col = CS_MOON_HIGH }
+                        }
+                    } else if ci < 3u64 && ang_d < cr * 3.4f32 {
+                        let tx: f32 = nx - cr_x[ci] * dot_c
+                        let ty: f32 = ny - cr_y[ci] * dot_c
+                        let ray_sig: f32 = std.f32.sin((tx * 24.0f32 - ty * 19.0f32) * 3.1f32)
+                        if ray_sig > 0.72f32 && n_fine > 0.35f32 {
+                            col = CS_MOON_RAY
+                        }
+                    }
+                }
+                dr = std.f32.floor(dr / (pitch * 0.45f32)) * (pitch * 0.45f32)
+            } else if planet_kind == 1i32 {
+                // RED MARS: Multi-tone terracotta/ochre dust plains + Syrtis Major dark basalt highlands + Olympus Mons shield + organic white polar ice caps!
+                let abs_lat: f32 = std.f32.abs(ny)
+                if abs_lat > 0.86f32 + (n_macro - 0.5f32) * 0.14f32 + (n_fine - 0.5f32) * 0.05f32 {
+                    col = CS_SNOW
+                    dr = radius * 0.018f32
+                    p_mat = MAT_LEGO_ABS
+                } else {
+                    // Broad organic Valles Marineris canyon trough (graded rust-dark, never a sharp comic line!)
+                    let canyon_u: f32 = (ny - 0.24f32 * nx + 0.10f32) + (n_macro - 0.5f32) * 0.22f32
+                    let in_canyon: bool = nz < -0.25f32 && nx > -0.35f32 && nx < 0.65f32 && std.f32.abs(canyon_u) < 0.085f32
+                    // Olympus Mons towering volcanic shield dome on upper-left flank
+                    let odx: f32 = nx - 0.45f32
+                    let ody: f32 = ny - 0.34f32
+                    let odz: f32 = nz + 0.82f32
+                    let od: f32 = std.f32.sqrt(odx * odx + ody * ody + odz * odz)
+                    // Broad Syrtis Major dark basalt basin on lower-right limb
+                    let s_basalt: f32 = n_macro * 0.72f32 + n_fine * 0.28f32
+                    if od < 0.32f32 {
+                        let cone: f32 = 1.0f32 - od / 0.32f32
+                        dr = cone * cone * radius * 0.095f32
+                        col = if od < 0.06f32 { CS_MARS_DARK } else if od < 0.18f32 { CS_MARS_OCHRE } else { CS_MARS_RUST }
+                    } else if in_canyon {
+                        let depth_f: f32 = 1.0f32 - std.f32.abs(canyon_u) / 0.085f32
+                        dr = -depth_f * radius * 0.048f32
+                        col = if depth_f > 0.60f32 { CS_MARS_RIFT } else { CS_MARS_DARK }
+                    } else {
+                        dr = (n_macro - 0.5f32) * radius * 0.055f32 + (n_fine - 0.5f32) * pitch * 0.55f32
+                        col = if s_basalt > 0.60f32 { CS_DESERT_DK } else if s_basalt > 0.49f32 { CS_MARS_OCHRE } else if s_basalt > 0.38f32 { CS_MARS_RUST } else { CS_MARS_DARK }
+                    }
+                }
+                dr = std.f32.floor(dr / (pitch * 0.45f32)) * (pitch * 0.45f32)
+            } else if planet_kind == 2i32 {
+                let turb: f32 = (n_macro - 0.5f32) * 0.14f32 + (n_fine - 0.5f32) * 0.04f32
+                let band_v: f32 = std.f32.sin((ny + turb) * 20.0f32)
+                let band_v2: f32 = std.f32.cos((ny * 1.4f32 - turb) * 11.0f32)
+                let sdx: f32 = (nx + 0.18f32) / 0.24f32
+                let sdy: f32 = (ny + 0.22f32) / 0.14f32
+                let sdz: f32 = nz + 0.94f32
+                let spot_d: f32 = sdx * sdx + sdy * sdy + sdz * sdz * 2.5f32
+                if spot_d < 1.0f32 {
+                    col = if spot_d < 0.42f32 { CS_GAS_STORM } else { CS_GAS_OCHRE }
+                    dr = pitch * 0.45f32
+                } else if band_v > 0.45f32 {
+                    col = CS_GAS_CREAM
+                } else if band_v > -0.05f32 {
+                    col = CS_GAS_TAN
+                } else if band_v2 > 0.15f32 {
+                    col = CS_GAS_OCHRE
+                } else if band_v > -0.62f32 {
+                    col = CS_GAS_RUST
+                } else {
+                    col = CS_GAS_BAND_DK
+                }
+                p_mat = MAT_LEGO_ABS
+            } else if planet_kind == 3i32 {
+                let crack1: f32 = std.f32.abs(std.f32.sin(nx * 11.0f32 + ny * 9.0f32 + n_macro * 4.5f32))
+                let crack2: f32 = std.f32.abs(std.f32.sin(ny * 13.0f32 - nz * 10.0f32 + n_fine * 3.8f32))
+                if crack1 < 0.085f32 || crack2 < 0.075f32 {
+                    col = CS_CANYON_RED
+                    dr = -pitch * 0.35f32
+                } else {
+                    col = if n_macro > 0.52f32 { CS_SNOW } else if n_fine > 0.42f32 { CS_ICE_LIGHT } else { CS_ICE_BLUE }
+                }
+                p_mat = MAT_LEGO_ABS
+            } else if planet_kind == 4i32 {
+                let cald: f32 = n_fine * n_macro
+                if cald > 0.48f32 {
+                    col = if cald > 0.56f32 { CS_LAVA_CORE } else { CS_LAVA_ORG }
+                    sh_mat = 5.0f32
+                    dr = pitch * 0.55f32
+                    shape = SHAPE_STUD_1X1
+                } else if n_macro > 0.54f32 {
+                    col = CS_IO_SULFUR
+                } else if n_macro > 0.36f32 {
+                    col = CS_IO_OCHRE
+                } else {
+                    col = CS_IO_RUST
+                }
+                p_mat = MAT_LEGO_ABS
+            } else {
+                col = if n_fine > 0.60f32 { CS_LAVA_CORE } else if n_macro > 0.44f32 { CS_EXHAUST_CORE } else { CS_LAVA_ORG }
+                sh_mat = if n_fine > 0.55f32 { 6.2f32 } else { 5.6f32 }
+                dr = (n_fine - 0.5f32) * pitch * 1.1f32
+                p_mat = MAT_LEGO_ABS
+            }
+
+            let r_eff: f32 = radius + dr
+            let q_surf: Quat = q_from_up_to_dir(nx, ny, nz)
+            cb_push_world(mut b,
+                          cx + nx * r_eff, cy + ny * r_eff, cz + nz * r_eff,
+                          q_surf,
+                          brick_hx, brick_hy, brick_hz,
+                          shape, col, false, sh_mat, p_mat)
+
+            // Seal stepped crater rims & cliffs completely on large spheres (ZERO gaps!) + tactile 1x1 regolith studs!
+            if planet_kind == 0i32 && radius >= 55.0f32 {
+                if std.f32.abs(dr) > pitch * 0.55f32 {
+                    let r_sub: f32 = r_eff - brick_hy * 1.45f32
+                    cb_push_world(mut b,
+                                  cx + nx * r_sub, cy + ny * r_sub, cz + nz * r_sub,
+                                  q_surf,
+                                  brick_hx * 1.08f32, brick_hy * 1.15f32, brick_hz * 1.08f32,
+                                  SHAPE_BRICK_1X2, CS_MOON_MID, false, 0.0f32, MAT_CONCRETE)
+                }
+                if n_fine > 0.54f32 {
+                    let r_st: f32 = r_eff + brick_hy + pitch * 0.16f32
+                    cb_push_world(mut b,
+                                  cx + nx * r_st, cy + ny * r_st, cz + nz * r_st,
+                                  q_surf,
+                                  pitch * 0.30f32, pitch * 0.22f32, pitch * 0.30f32,
+                                  SHAPE_STUD_1X1, col, false, 0.0f32, MAT_CONCRETE)
+                }
+            } else if planet_kind == 5i32 && n_fine > 0.72f32 {
+                let r_fl: f32 = r_eff + pitch * (0.9f32 + (n_fine - 0.72f32) * 8.0f32)
+                cb_push_world(mut b,
+                              cx + nx * r_fl, cy + ny * r_fl, cz + nz * r_fl,
+                              q_surf,
+                              pitch * 0.45f32, pitch * 0.55f32, pitch * 0.45f32,
+                              SHAPE_STUD_1X1, CS_LAVA_ORG, false, 6.0f32, MAT_LEGO_ABS)
+            }
+        }
+    }
+}
+
+// =============================================================================
+// REUSABLE HERO BUILDER 3: PLANETARY RING SYSTEM (Tens of Thousands of 1x1 Studs!)
+// =============================================================================
+priv fn build_planetary_rings(mut b: CosmosBuilder,
+                              cx: f32, cy: f32, cz: f32,
+                              tilt_q: Quat, inner_r: f32, outer_r: f32, count: i32, stud_sz: f32) {
+    let fr: Frame3D = Frame3D { ox: cx, oy: cy, oz: cz, q: tilt_q, scale: 1.0f32 }
+    for i in 0i32..count {
+        let r1: f32 = cs_hash2(i * 17i32 + 3i32, 211i32)
+        let r2: f32 = cs_hash2(i * 31i32 + 19i32, 409i32)
+        let r3: f32 = cs_hash2(i * 47i32 + 7i32, 701i32)
+        let rad: f32 = inner_r + std.f32.sqrt(r1) * (outer_r - inner_r)
+        let rf: f32 = (rad - inner_r) / (outer_r - inner_r)
+        if rf > 0.58f32 && rf < 0.65f32 { continue }
+
+        let ang: f32 = r2 * std.f32.TAU
+        let lx: f32 = std.f32.cos(ang) * rad
+        let lz: f32 = std.f32.sin(ang) * rad
+        let ly: f32 = (r3 - 0.5f32) * stud_sz * 1.4f32
+
+        let col: u32 = if rf < 0.22f32 {
+            CS_GAS_TAN
+        } else if rf < 0.45f32 {
+            if r3 > 0.45f32 { CS_GAS_CREAM } else { CS_DESERT_LT }
+        } else if rf < 0.58f32 {
+            CS_GAS_OCHRE
+        } else if rf < 0.84f32 {
+            if r3 > 0.50f32 { CS_ICE_LIGHT } else { CS_GAS_CREAM }
+        } else {
+            CS_ICE_TRANS
+        }
+        let is_tr: bool = rf >= 0.84f32 || ((i % 5i32) == 0i32)
+        let sz: f32 = stud_sz * (0.72f32 + 0.56f32 * r3)
+        let sh: u32 = if (i % 3i32) == 0i32 { SHAPE_TILE_2X4 } else { SHAPE_STUD_1X1 }
+        cb_push_box(mut b, fr, lx, ly, lz, sz, sz * 0.36f32, sz, sh, col, is_tr, if is_tr { 1.8f32 } else { 0.0f32 }, if is_tr { MAT_GLASS } else { MAT_LEGO_ABS })
+    }
+}
+
+// =============================================================================
+// REUSABLE HERO BUILDER 4: LEGO LUNAR BASE + LANDER + ROVER ON CURVED HORIZON!
+// =============================================================================
+priv fn build_lunar_base_on_sphere(mut b: CosmosBuilder,
+                                   mx: f32, my: f32, mz: f32, moon_r: f32,
+                                   nx: f32, ny: f32, nz: f32, scale: f32) {
+    let l: f32 = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+    let ux: f32 = nx / l
+    let uy: f32 = ny / l
+    let uz: f32 = nz / l
+    let fr: Frame3D = Frame3D {
+        ox: mx + ux * moon_r,
+        oy: my + uy * moon_r,
+        oz: mz + uz * moon_r,
+        q: q_from_up_to_dir(ux, uy, uz),
+        scale: scale,
+    }
+    cb_push_box(mut b, fr, 0.0f32, 0.4f32, 0.0f32, 11.0f32, 0.6f32, 9.0f32, SHAPE_TILE_2X4, CS_MOON_MID, false, 0.0f32, MAT_STEEL)
+    cb_push_box(mut b, fr, -3.5f32, 2.4f32, 0.0f32, 3.6f32, 1.8f32, 3.6f32, SHAPE_CYLINDER, CS_SHIP_WHITE, false, 0.0f32, MAT_LEGO_ABS)
+    cb_push_box(mut b, fr, -3.5f32, 4.4f32, 0.0f32, 2.8f32, 1.1f32, 2.8f32, SHAPE_CYLINDER, CS_SHIP_SILVER, false, 0.0f32, MAT_STEEL)
+    cb_push_box(mut b, fr, -3.5f32, 2.6f32, -3.5f32, 1.8f32, 0.65f32, 0.45f32, SHAPE_TILE_2X4, CS_WIN_WARM, false, 5.0f32, MAT_LEGO_ABS)
+    cb_push_box(mut b, fr, -3.5f32, 2.6f32,  3.5f32, 1.8f32, 0.65f32, 0.45f32, SHAPE_TILE_2X4, CS_WIN_WARM, false, 5.0f32, MAT_LEGO_ABS)
+    cb_push_box(mut b, fr, 1.2f32, 1.8f32, 0.0f32, 2.6f32, 1.0f32, 1.2f32, SHAPE_BRICK_2X4, CS_SHIP_WHITE, false, 0.0f32, MAT_LEGO_ABS)
+    cb_push_box(mut b, fr, 5.0f32, 2.2f32, 0.0f32, 2.4f32, 1.4f32, 2.4f32, SHAPE_BRICK_2X2, CS_SHIP_WHITE, false, 0.0f32, MAT_LEGO_ABS)
+    cb_push_box(mut b, fr, 5.0f32, 2.4f32, -2.4f32, 1.4f32, 0.55f32, 0.35f32, SHAPE_TILE_2X4, CS_WIN_CYAN, false, 5.0f32, MAT_LEGO_ABS)
+    for si in 0i32..3i32 {
+        let sx: f32 = -7.5f32 + si.to_f32() * 3.8f32
+        cb_push_box(mut b, fr, sx, 1.6f32, 6.2f32, 1.6f32, 0.25f32, 2.4f32, SHAPE_TILE_2X4, CS_SHIP_SOLAR, false, 0.0f32, MAT_CNT_ORBITAL)
+        cb_push_box(mut b, fr, sx, 0.8f32, 6.2f32, 0.35f32, 0.8f32, 0.35f32, SHAPE_CYLINDER, CS_SHIP_GOLD, false, 0.0f32, MAT_STEEL)
+    }
+    cb_push_box(mut b, fr, 8.2f32, 2.2f32, -4.8f32, 1.8f32, 1.0f32, 1.8f32, SHAPE_BRICK_2X2, CS_SHIP_GOLD, false, 0.0f32, MAT_STEEL)
+    cb_push_box(mut b, fr, 8.2f32, 4.0f32, -4.8f32, 1.35f32, 1.1f32, 1.35f32, SHAPE_CYLINDER, CS_SHIP_WHITE, false, 0.0f32, MAT_LEGO_ABS)
+    cb_push_box(mut b, fr, 8.2f32, 5.8f32, -4.8f32, 0.55f32, 1.2f32, 0.55f32, SHAPE_CONE_1X1, CS_SHIP_ORANGE, false, 0.0f32, MAT_LEGO_ABS)
+    for li in 0i32..4i32 {
+        let ang: f32 = li.to_f32() * 1.570796f32 + 0.7854f32
+        cb_push_box(mut b, fr, 8.2f32 + std.f32.cos(ang) * 2.2f32, 1.0f32, -4.8f32 + std.f32.sin(ang) * 2.2f32, 0.4f32, 1.0f32, 0.4f32, SHAPE_CYLINDER, CS_SHIP_SILVER, false, 0.0f32, MAT_STEEL)
+        cb_push_box(mut b, fr, 8.2f32 + std.f32.cos(ang) * 3.4f32, 0.7f32, -4.8f32 + std.f32.sin(ang) * 3.4f32, 0.42f32, 0.42f32, 0.42f32, SHAPE_STUD_1X1, CS_WIN_CYAN, false, 5.4f32, MAT_LEGO_ABS)
+    }
+    cb_push_box(mut b, fr, -2.5f32, 1.25f32, -6.5f32, 1.6f32, 0.45f32, 1.0f32, SHAPE_BRICK_2X4, CS_SHIP_WHITE, false, 0.0f32, MAT_LEGO_ABS)
+    cb_push_box(mut b, fr, -2.8f32, 1.95f32, -6.5f32, 0.75f32, 0.45f32, 0.75f32, SHAPE_SLOPE_45, CS_SHIP_GOLD, false, 0.0f32, MAT_STEEL)
+    cb_push_box(mut b, fr, -0.8f32, 1.35f32, -6.5f32, 0.35f32, 0.35f32, 0.65f32, SHAPE_STUD_1X1, CS_WIN_WARM, false, 5.4f32, MAT_LEGO_ABS)
+    for wi in -1i32..2i32 {
+        cb_push_box(mut b, fr, -2.5f32 + wi.to_f32() * 1.1f32, 0.65f32, -7.6f32, 0.42f32, 0.42f32, 0.32f32, SHAPE_CYLINDER, CS_BASALT, false, 0.0f32, MAT_LEGO_ABS)
+        cb_push_box(mut b, fr, -2.5f32 + wi.to_f32() * 1.1f32, 0.65f32, -5.4f32, 0.42f32, 0.42f32, 0.32f32, SHAPE_CYLINDER, CS_BASALT, false, 0.0f32, MAT_LEGO_ABS)
+    }
+}
+
+// =============================================================================
+// REUSABLE HERO BUILDER 5: DETAILED LEGO STARSHIP / STARFIGHTER + EXHAUST TRAIL
+// =============================================================================
+priv fn build_lego_starship(mut b: CosmosBuilder,
+                            ox: f32, oy: f32, oz: f32,
+                            dir_x: f32, dir_y: f32, dir_z: f32,
+                            bank_rad: f32, scale: f32, exhaust_len: i32, cyan_engines: bool) {
+    let base_q: Quat = q_from_forward_up(dir_x, dir_y, dir_z, 0.0f32, 1.0f32, 0.0f32)
+    let q_ship: Quat = q_mul(base_q, q_from_axis_angle(0.0f32, 0.0f32, 1.0f32, bank_rad))
+    let fr: Frame3D = Frame3D { ox: ox, oy: oy, oz: oz, q: q_ship, scale: scale }
+
+    for zi in -5i32..8i32 {
+        let zf: f32 = zi.to_f32() * 1.5f32
+        let taper: f32 = if zi > 3i32 { 1.0f32 - (zi - 3i32).to_f32() * 0.16f32 } else { 1.0f32 }
+        let hull_col: u32 = if zi == 1i32 || zi == -2i32 { CS_SHIP_BLUE } else if zi == 4i32 { CS_SHIP_ORANGE } else { CS_SHIP_WHITE }
+        cb_push_box(mut b, fr, 0.0f32, 0.0f32, zf, 2.0f32 * taper, 1.15f32 * taper, 0.85f32, SHAPE_BRICK_2X4, hull_col, false, 0.0f32, MAT_LEGO_ABS)
+        if zi < 5i32 {
+            cb_push_box(mut b, fr, 0.0f32, 1.45f32 * taper, zf, 1.05f32 * taper, 0.55f32, 0.82f32, SHAPE_CURVED_WEDGE, CS_SHIP_SILVER, false, 0.0f32, MAT_STEEL)
+        }
+    }
+    cb_push_box(mut b, fr, 0.0f32, 1.55f32, 4.6f32, 1.15f32, 0.72f32, 2.2f32, SHAPE_CURVED_WEDGE, CS_CANOPY_TRANS, true, 1.5f32, MAT_GLASS)
+    cb_push_local(mut b, fr, 0.0f32, 0.0f32, 12.6f32, q_from_axis_angle(1.0f32, 0.0f32, 0.0f32, 1.570796f32), 1.05f32, 2.2f32, 1.05f32, SHAPE_CONE_1X1, CS_SHIP_ORANGE, false, 0.0f32, MAT_LEGO_ABS)
+
+    for side in 0i32..2i32 {
+        let sgn: f32 = if side == 0i32 { -1.0f32 } else { 1.0f32 }
+        for wi in 1i32..7i32 {
+            let wx: f32 = sgn * (1.8f32 + wi.to_f32() * 1.45f32)
+            let wz: f32 = -1.2f32 - wi.to_f32() * 0.95f32
+            let wcol: u32 = if wi == 5i32 { CS_SHIP_ORANGE } else if wi == 3i32 { CS_SHIP_BLUE } else { CS_SHIP_WHITE }
+            cb_push_box(mut b, fr, wx, -0.15f32, wz, 0.85f32, 0.36f32, 2.4f32 - wi.to_f32() * 0.22f32, SHAPE_TILE_2X4, wcol, false, 0.0f32, MAT_LEGO_ABS)
+        }
+        cb_push_box(mut b, fr, sgn * 10.6f32, 0.9f32, -7.0f32, 0.32f32, 1.45f32, 1.6f32, SHAPE_SLOPE_45, CS_SHIP_BLUE, false, 0.0f32, MAT_LEGO_ABS)
+        let bcol: u32 = if side == 0i32 { CS_LAVA_RED } else { CS_WIN_CYAN }
+        cb_push_box(mut b, fr, sgn * 10.8f32, 2.4f32, -7.2f32, 0.42f32, 0.42f32, 0.42f32, SHAPE_STUD_1X1, bcol, false, 5.4f32, MAT_LEGO_ABS)
+
+        let ex: f32 = sgn * 3.1f32
+        cb_push_local(mut b, fr, ex, -0.1f32, -5.8f32, q_from_axis_angle(1.0f32, 0.0f32, 0.0f32, 1.570796f32), 1.35f32, 3.6f32, 1.35f32, SHAPE_CYLINDER, CS_SHIP_SILVER, false, 0.0f32, MAT_STEEL)
+        cb_push_local(mut b, fr, ex, -0.1f32, -9.6f32, q_from_axis_angle(1.0f32, 0.0f32, 0.0f32, -1.570796f32), 1.2f32, 0.85f32, 1.2f32, SHAPE_CONE_1X1, CS_BASALT, false, 0.0f32, MAT_STEEL)
+
+        for ti in 0i32..exhaust_len {
+            let tf: f32 = ti.to_f32() / std.f32.max(exhaust_len.to_f32(), 1.0f32)
+            let tz: f32 = -10.8f32 - ti.to_f32() * 1.65f32
+            let jx: f32 = std.f32.sin(ti.to_f32() * 2.1f32 + sgn) * tf * 1.15f32
+            let jy: f32 = std.f32.cos(ti.to_f32() * 1.7f32) * tf * 1.15f32
+            let ecol: u32 = if ti < 3i32 {
+                if cyan_engines { CS_WIN_CYAN } else { CS_EXHAUST_CORE }
+            } else if cyan_engines {
+                CS_EXHAUST_CYAN
+            } else {
+                CS_EXHAUST_ORG
+            }
+            let esz: f32 = 1.05f32 * (1.0f32 - tf * 0.58f32)
+            let is_tr: bool = ti >= 3i32
+            cb_push_box(mut b, fr, ex + jx, -0.1f32 + jy, tz, esz, esz, esz, SHAPE_STUD_1X1, ecol, is_tr, if ti < 4i32 { 6.0f32 } else { 4.8f32 }, MAT_LEGO_ABS)
+        }
+    }
+}
+
+// =============================================================================
+// REUSABLE HERO BUILDER 6: LEGO ORBITAL SPACE STATION (Rotating Ring + Solar Wings!)
+// =============================================================================
+priv fn build_orbital_space_station(mut b: CosmosBuilder,
+                                     ox: f32, oy: f32, oz: f32,
+                                     tilt_q: Quat, scale: f32) {
+    let fr: Frame3D = Frame3D { ox: ox, oy: oy, oz: oz, q: tilt_q, scale: scale }
+
+    cb_push_box(mut b, fr, 0.0f32, 0.0f32, 0.0f32, 4.2f32, 3.2f32, 4.2f32, SHAPE_CYLINDER, CS_SHIP_WHITE, false, 0.0f32, MAT_LEGO_ABS)
+    cb_push_box(mut b, fr, 0.0f32, 4.4f32, 0.0f32, 3.0f32, 1.5f32, 3.0f32, SHAPE_CYLINDER, CS_SHIP_SILVER, false, 0.0f32, MAT_STEEL)
+    cb_push_box(mut b, fr, 0.0f32, 6.2f32, 0.0f32, 2.2f32, 0.9f32, 2.2f32, SHAPE_CYLINDER, CS_CANOPY_TRANS, true, 1.5f32, MAT_GLASS)
+    cb_push_box(mut b, fr, 0.0f32, -8.0f32, 0.0f32, 1.8f32, 8.2f32, 1.8f32, SHAPE_CYLINDER, CS_SHIP_SILVER, false, 0.0f32, MAT_STEEL)
+    cb_push_box(mut b, fr, 0.0f32, -16.8f32, 0.0f32, 2.8f32, 1.2f32, 2.8f32, SHAPE_CYLINDER, CS_SHIP_GOLD, false, 0.0f32, MAT_STEEL)
+    cb_push_box(mut b, fr, 0.0f32, 8.2f32, 0.0f32, 0.7f32, 0.7f32, 0.7f32, SHAPE_STUD_1X1, CS_WIN_CYAN, false, 5.8f32, MAT_LEGO_ABS)
+    cb_push_box(mut b, fr, 0.0f32, -18.5f32, 0.0f32, 0.7f32, 0.7f32, 0.7f32, SHAPE_STUD_1X1, CS_LAVA_RED, false, 5.8f32, MAT_LEGO_ABS)
+
+    for sp in 0i32..4i32 {
+        let ang: f32 = sp.to_f32() * 1.570796f32 + 0.35f32
+        let ca: f32 = std.f32.cos(ang)
+        let sa: f32 = std.f32.sin(ang)
+        let q_sp: Quat = q_from_axis_angle(0.0f32, 1.0f32, 0.0f32, -ang)
+        for seg in 1i32..7i32 {
+            let r: f32 = 3.2f32 + seg.to_f32() * 2.75f32
+            let scol: u32 = if (seg % 2i32) == 0i32 { CS_SHIP_WHITE } else { CS_SHIP_SILVER }
+            cb_push_local(mut b, fr, ca * r, 0.0f32, sa * r, q_sp, 1.5f32, 1.0f32, 1.05f32, SHAPE_BRICK_2X4, scol, false, 0.0f32, MAT_STEEL)
+        }
+    }
+
+    let ring_r: f32 = 21.5f32
+    for mi in 0i32..36i32 {
+        let ang: f32 = (mi.to_f32() / 36.0f32) * std.f32.TAU
+        let ca: f32 = std.f32.cos(ang)
+        let sa: f32 = std.f32.sin(ang)
+        let q_m: Quat = q_from_axis_angle(0.0f32, 1.0f32, 0.0f32, -ang)
+        let mcol: u32 = if (mi % 6i32) == 0i32 { CS_SHIP_GOLD } else if (mi % 2i32) == 0i32 { CS_SHIP_WHITE } else { CS_SHIP_SILVER }
+        cb_push_local(mut b, fr, ca * ring_r, 0.0f32, sa * ring_r, q_m, 2.2f32, 1.95f32, 2.35f32, SHAPE_BRICK_2X4, mcol, false, 0.0f32, MAT_LEGO_ABS)
+        if (mi % 2i32) == 0i32 {
+            cb_push_local(mut b, fr, ca * (ring_r + 2.25f32), 0.1f32, sa * (ring_r + 2.25f32), q_m, 0.25f32, 0.72f32, 1.35f32, SHAPE_TILE_2X4, CS_WIN_WARM, false, 4.9f32, MAT_LEGO_ABS)
+            cb_push_local(mut b, fr, ca * ring_r, 2.02f32, sa * ring_r, q_m, 1.15f32, 0.24f32, 1.35f32, SHAPE_TILE_2X4, CS_WIN_CYAN, false, 4.6f32, MAT_LEGO_ABS)
+        }
+    }
+
+    for wi in 0i32..4i32 {
+        let sgn_x: f32 = if (wi % 2i32) == 0i32 { -1.0f32 } else { 1.0f32 }
+        let y_off: f32 = if wi < 2i32 { -6.5f32 } else { -12.5f32 }
+        for seg in 1i32..11i32 {
+            let sx: f32 = sgn_x * (3.5f32 + seg.to_f32() * 2.55f32)
+            cb_push_box(mut b, fr, sx, y_off, 0.0f32, 1.35f32, 0.34f32, 0.42f32, SHAPE_BRICK_2X4, CS_SHIP_GOLD, false, 0.0f32, MAT_STEEL)
+            cb_push_box(mut b, fr, sx, y_off, -2.5f32, 1.18f32, 0.22f32, 2.0f32, SHAPE_TILE_2X4, CS_SHIP_SOLAR, false, 0.0f32, MAT_CNT_ORBITAL)
+            cb_push_box(mut b, fr, sx, y_off,  2.5f32, 1.18f32, 0.22f32, 2.0f32, SHAPE_TILE_2X4, CS_SHIP_SOLAR, false, 0.0f32, MAT_CNT_ORBITAL)
+        }
+    }
+}
+
+// =============================================================================
+// REUSABLE HERO BUILDER 7: LEGO ASTEROID BELT
+// =============================================================================
+priv fn build_asteroid_belt(mut b: CosmosBuilder, cx: f32, cy: f32, cz: f32,
+                            tilt_q: Quat, r_min: f32, r_max: f32, count: i32) {
+    let fr: Frame3D = Frame3D { ox: cx, oy: cy, oz: cz, q: tilt_q, scale: 1.0f32 }
+    for ai in 0i32..count {
+        let r1: f32 = cs_hash2(ai * 23i32 + 5i32, 503i32)
+        let r2: f32 = cs_hash2(ai * 41i32 + 13i32, 607i32)
+        let r3: f32 = cs_hash2(ai * 67i32 + 29i32, 811i32)
+        let ang: f32 = -1.15f32 + r1 * 2.10f32
+        let rad: f32 = r_min + r2 * (r_max - r_min)
+        let lx: f32 = std.f32.sin(ang) * rad
+        let lz: f32 = -std.f32.cos(ang) * rad
+        let ly: f32 = (r3 - 0.5f32) * 24.0f32
+        let sz: f32 = 0.85f32 + r3 * 1.75f32
+        let qa: Quat = q_from_euler(r1 * 6.28f32, r2 * 6.28f32, r3 * 6.28f32)
+        let col: u32 = if r3 > 0.65f32 { CS_GRANITE_LT } else if r3 > 0.30f32 { CS_GRANITE_DK } else { CS_EARTH_BROWN }
+        cb_push_local(mut b, fr, lx, ly, lz, qa, sz, sz * 0.72f32, sz * 0.85f32, SHAPE_BRICK_2X2, col, false, 0.0f32, MAT_CHONDRITE)
+        cb_push_local(mut b, fr, lx + sz * 0.65f32, ly + sz * 0.35f32, lz, qa, sz * 0.55f32, sz * 0.55f32, sz * 0.55f32, SHAPE_SLOPE_45, CS_BASALT, false, 0.0f32, MAT_CHONDRITE)
+        cb_push_local(mut b, fr, lx - sz * 0.55f32, ly - sz * 0.30f32, lz + sz * 0.45f32, qa, sz * 0.48f32, sz * 0.48f32, sz * 0.48f32, SHAPE_STUD_1X1, col, false, 0.0f32, MAT_CHONDRITE)
+    }
+}
+
+// =============================================================================
+// THE 4 BREATHTAKING SPACE & PLANETS SCENES (165,000 - 230,000 BRICKS EACH!)
+// =============================================================================
+@derive(Copy)
+priv struct CosmosCam {
+    pub id: u32
+    pub eye_x: f32
+    pub eye_y: f32
+    pub eye_z: f32
+    pub tgt_x: f32
+    pub tgt_y: f32
+    pub tgt_z: f32
+    pub fov_deg: f32
+    pub sun_x: f32
+    pub sun_y: f32
+    pub sun_z: f32
+    pub shadow_ext: f32
+}
+
+priv fn cosmos_shot_title(id: u32) -> str {
+    if id == 1u32 { "Flat Earth From Orbit (12 Biomes + Cities + Edge Waterfalls)" }
+    else if id == 2u32 { "Real 3D Sphere Moon (Craters + Lunar Base) + Flat-Earthrise + Starship" }
+    else if id == 3u32 { "Full Cosmic Solar System Panorama (Sun + Flat Earth + Moon + Mars + Ringed Giant + Europa + Io)" }
+    else { "Low-Orbit Space Station & Starfighter Above Flat Earth Cities & Rising Moon/Ringed Planet" }
+}
+
+priv fn cosmos_shot_path(id: u32) -> str {
+    if id == 1u32 { "/home/asdfghj/ce-files/Agent-Results/everbrick-space-screenshots/space_01_flat_earth_from_orbit.png" }
+    else if id == 2u32 { "/home/asdfghj/ce-files/Agent-Results/everbrick-space-screenshots/space_02_real_sphere_moon_and_flat_earth.png" }
+    else if id == 3u32 { "/home/asdfghj/ce-files/Agent-Results/everbrick-space-screenshots/space_03_full_solar_system_planets.png" }
+    else { "/home/asdfghj/ce-files/Agent-Results/everbrick-space-screenshots/space_04_orbital_station_and_cities.png" }
+}
+
+priv fn build_shot_01_flat_earth_orbit() -> CosmosBuilder {
+    let b: CosmosBuilder = new_cosmos_builder()
+    // Hero 240x240 Square Flat Earth at step=1.08 -> ~190k real LEGO bricks!
+    build_square_flat_earth(mut b, frame_ident(0.0f32, 0.0f32, 0.0f32, 1.0f32), 120.0f32, 1.08f32, true)
+    // Distant Real Sphere Moon gleaming in upper-right space!
+    build_lego_sphere_planet(mut b, 245.0f32, 110.0f32, 260.0f32, 34.0f32, 1.75f32, 0i32)
+    // Patrolling LEGO Starship cleanly framed in open starry space off the front-west edge!
+    build_lego_starship(mut b, -148.0f32, 34.0f32, -84.0f32, 0.72f32, -0.04f32, 0.69f32, -0.32f32, 1.22f32, 20i32, false)
+    b
+}
+
+priv fn build_shot_02_moon_and_flat_earth() -> CosmosBuilder {
+    let b: CosmosBuilder = new_cosmos_builder()
+    // MASSIVE REAL 3D SPHERICAL LEGO MOON in foreground (R=88, pitch=1.32 -> ~102k radially-oriented bricks + terraced craters!)
+    build_lego_sphere_planet(mut b, -46.0f32, -74.0f32, -14.0f32, 88.0f32, 1.32f32, 0i32)
+    // LEGO Lunar Base + Lander + Rover perched radially right on the sunlit curved lunar horizon!
+    build_lunar_base_on_sphere(mut b, -46.0f32, -74.0f32, -14.0f32, 88.4f32, 0.22f32, 0.89f32, -0.40f32, 1.15f32)
+    // Glowing Square Flat-Earth Continent rising in starry upper-left sky (~105k bricks!)
+    let fe_q: Quat = q_from_euler(-0.56f32, -0.42f32, 0.14f32)
+    let fe_fr: Frame3D = Frame3D { ox: 126.0f32, oy: 66.0f32, oz: 185.0f32, q: fe_q, scale: 1.0f32 }
+    build_square_flat_earth(mut b, fe_fr, 78.0f32, 1.08f32, true)
+    // Hero LEGO Starship cruising cleanly in the starry dark gap between Flat Earth and the Sphere Moon!
+    build_lego_starship(mut b, 10.0f32, 14.0f32, 6.0f32, -0.82f32, -0.34f32, -0.46f32, 0.34f32, 1.25f32, 24i32, false)
+    b
+}
+
+priv fn build_shot_03_solar_system() -> CosmosBuilder {
+    let b: CosmosBuilder = new_cosmos_builder()
+    // 1. Blazing Golden-White LEGO Sun cleanly inside upper-right frame (~16k bricks!)
+    build_lego_sphere_planet(mut b, -255.0f32, 102.0f32, 128.0f32, 54.0f32, 2.0f32, 5i32)
+    // 2. Square Flat Earth in lower-right foreground (~76k bricks, all 12 biomes + glowing cities + edge waterfalls!)
+    let fe_q: Quat = q_from_euler(-0.48f32, 0.36f32, -0.10f32)
+    let fe_fr: Frame3D = Frame3D { ox: -132.0f32, oy: -12.0f32, oz: -84.0f32, q: fe_q, scale: 1.0f32 }
+    build_square_flat_earth(mut b, fe_fr, 54.0f32, 0.90f32, false)
+    // 3. Real Sphere Moon orbiting beside Square Flat Earth (~13k bricks!)
+    build_lego_sphere_planet(mut b, -42.0f32, -48.0f32, -112.0f32, 24.0f32, 0.98f32, 0i32)
+    // 4. Red Mars (upper-center: diagonal jagged Valles Marineris canyon, Olympus Mons, crisp white polar ice caps! ~24k bricks!)
+    build_lego_sphere_planet(mut b, 16.0f32, 74.0f32, 14.0f32, 41.0f32, 1.22f32, 1i32)
+    // 5. Colossal Ringed Gas Giant (~40k sphere bricks + ~52k orbiting 1x1 ring studs!)
+    build_lego_sphere_planet(mut b, 205.0f32, 6.0f32, 58.0f32, 72.0f32, 1.48f32, 2i32)
+    let ring_q: Quat = q_from_euler(0.38f32, 0.18f32, -0.26f32)
+    build_planetary_rings(mut b, 205.0f32, 6.0f32, 58.0f32, ring_q, 90.0f32, 158.0f32, 54000i32, 1.22f32)
+    // 6. Ice Europa (~8k bricks)
+    build_lego_sphere_planet(mut b, 98.0f32, -74.0f32, -58.0f32, 19.5f32, 0.92f32, 3i32)
+    // 7. Volcanic Io (~7k bricks)
+    build_lego_sphere_planet(mut b, 286.0f32, 92.0f32, 20.0f32, 18.0f32, 0.92f32, 4i32)
+    // 8. Graceful distant LEGO Asteroid Belt arcing cleanly behind Mars & the outer system (never crossing in front of the Sun!)
+    let belt_q: Quat = q_from_euler(0.26f32, 0.25f32, -0.18f32)
+    build_asteroid_belt(mut b, -180.0f32, -16.0f32, 340.0f32, belt_q, 235.0f32, 295.0f32, 360i32)
+    // 9. 3 Player LEGO Starships cruising cleanly in open starry space between worlds!
+    build_lego_starship(mut b, -54.0f32, 28.0f32, -96.0f32, 0.72f32, 0.42f32, 0.55f32, -0.25f32, 1.30f32, 20i32, false)
+    build_lego_starship(mut b,  78.0f32, 18.0f32, -74.0f32, 0.84f32, -0.18f32, 0.51f32, 0.30f32, 1.40f32, 22i32, true)
+    build_lego_starship(mut b,  28.0f32, -58.0f32, -98.0f32, 0.88f32, -0.12f32, 0.46f32, 0.22f32, 1.10f32, 16i32, false)
+    b
+}
+
+priv fn build_shot_04_orbital_station_cities() -> CosmosBuilder {
+    let b: CosmosBuilder = new_cosmos_builder()
+    // 1. Hero Square Flat Earth directly below (~150k bricks)
+    let fe_fr: Frame3D = Frame3D { ox: 0.0f32, oy: -64.0f32, oz: 58.0f32, q: q_ident(), scale: 1.0f32 }
+    build_square_flat_earth(mut b, fe_fr, 124.0f32, 1.32f32, true)
+    // 2. Hero LEGO Orbital Space Station pulled slightly inward so 100% of its ring & solar wings stay inside frame!
+    let st_q: Quat = q_from_euler(0.30f32, 0.40f32, -0.20f32)
+    build_orbital_space_station(mut b, -28.0f32, 10.0f32, -44.0f32, st_q, 0.86f32)
+    // 3. Sleek LEGO Starfighter banking cleanly inside left-foreground!
+    build_lego_starship(mut b, 22.0f32, 6.0f32, -52.0f32, -0.58f32, 0.12f32, 0.80f32, -0.48f32, 1.10f32, 18i32, true)
+    // 4. Giant Real Sphere Moon rising cleanly in upper-right cosmic sky (ZERO top clipping, ZERO crater gaps! ~32k bricks!)
+    build_lego_sphere_planet(mut b, -135.0f32, 66.0f32, 355.0f32, 62.0f32, 1.55f32, 0i32)
+    // 5. Ringed Gas Giant gleaming cleanly in upper-left cosmic sky (ZERO top clipping! ~36k bricks!)
+    build_lego_sphere_planet(mut b, 192.0f32, 74.0f32, 480.0f32, 64.0f32, 2.05f32, 2i32)
+    let r_q: Quat = q_from_euler(0.42f32, -0.25f32, 0.24f32)
+    build_planetary_rings(mut b, 192.0f32, 74.0f32, 480.0f32, r_q, 80.0f32, 134.0f32, 20000i32, 1.45f32)
+    b
+}
+
+// =============================================================================
+// COSMOS UBO, RENDER PIPELINE DISPATCH & LOSSLESS PNG SAVER
+// =============================================================================
+priv fn write_cosmos_ubo(eng: GpuEngine, shot: CosmosCam, dyn_cnt: u32, stat_cnt: u32) needs { CMem } {
+    let eye: Vec<f32> = [shot.eye_x, shot.eye_y, shot.eye_z]
+    let tgt: Vec<f32> = [shot.tgt_x, shot.tgt_y, shot.tgt_z]
+    let up: Vec<f32> = [0.0f32, 1.0f32, 0.0f32]
+    let fov_rad: f32 = shot.fov_deg * (std.f32.PI / 180.0f32)
+    let aspect: f32 = RENDER_W.to_f32() / RENDER_H.to_f32()
+
+    let view: Vec<f32> = cs_m4_look_at(eye, tgt, up)
+    let proj: Vec<f32> = cs_m4_persp_vk(fov_rad, aspect, 0.8f32, 8000.0f32)
+    let vp: Vec<f32> = cs_m4_mul(proj, view)
+    let inv_vp: Vec<f32> = cs_m4_inv(vp)
+
+    let sun_dir: Vec<f32> = cs_v3_norm([shot.sun_x, shot.sun_y, shot.sun_z])
+    let ext: f32 = shot.shadow_ext
+    let sun_dist: f32 = ext * 2.5f32
+    let sun_eye: Vec<f32> = [
+        shot.tgt_x + sun_dir[0u64] * sun_dist,
+        shot.tgt_y + sun_dir[1u64] * sun_dist,
+        shot.tgt_z + sun_dir[2u64] * sun_dist
+    ]
+    let l_view: Vec<f32> = cs_m4_look_at(sun_eye, tgt, up)
+    let l_proj: Vec<f32> = cs_m4_ortho_vk(-ext, ext, -ext, ext, 10.0f32, ext * 6.0f32)
+    let l_vp: Vec<f32> = cs_m4_mul(l_proj, l_view)
+
+    let ubo_data: Vec<f32> = Vec.with_capacity(80u64)
+    for i in 0u64..16u64 { ubo_data.push(vp[i]) }
+    for i in 0u64..16u64 { ubo_data.push(inv_vp[i]) }
+    for i in 0u64..16u64 { ubo_data.push(l_vp[i]) }
+    ubo_data.push(eye[0u64])
+    ubo_data.push(eye[1u64])
+    ubo_data.push(eye[2u64])
+    ubo_data.push(0.0f32)
+    ubo_data.push(sun_dir[0u64])
+    ubo_data.push(sun_dir[1u64])
+    ubo_data.push(sun_dir[2u64])
+    ubo_data.push(1.28f32)
+    ubo_data.push(1.0f32 / 30.0f32)
+    ubo_data.push(200.0f32)
+    ubo_data.push(0.0f32)
+    ubo_data.push(stat_cnt.to_f32())
+    ubo_data.push(0.0f32)
+    ubo_data.push(0.0f32)
+    ubo_data.push(1.0f32)
+    ubo_data.push(0.0f32)
+    ubo_data.push(std.f32.from_bits(dyn_cnt))
+    ubo_data.push(std.f32.from_bits(0u32))
+    ubo_data.push(std.f32.from_bits(2u32))
+    ubo_data.push(std.f32.from_bits(SHADOW_RES))
+    ubo_data.push(0.0f32)
+    ubo_data.push(0.0f32)
+    ubo_data.push(0.0f32)
+    ubo_data.push(0.0f32)
+    ubo_data.push(0.0f32)
+    ubo_data.push(0.0f32)
+    ubo_data.push(0.0f32)
+    ubo_data.push(0.0f32)
+    ubo_data.push(RENDER_W.to_f32())
+    ubo_data.push(RENDER_H.to_f32())
+    ubo_data.push(0.42f32)
+    ubo_data.push(0.44f32)
+
+    let _ = CMem.copy_f32_to_raw(eng.ubo_buf.mapped, ubo_data, 80u64 * 4u64)
+}
+
+priv fn render_cosmos_shot(eng: GpuEngine, mesh_pc: [u32], shot: CosmosCam,
+                           dyn_cnt: u32, stat_cnt: u32) -> f64 needs { Vk, CMem, std.sys.Stdio } {
+    write_cosmos_ubo(eng, shot, dyn_cnt, stat_cnt)
+    let _ = CMem.memset_raw(eng.stats_buf.mapped, 0i32, 256u64)
+
+    let _ = Vk.reset_command_buffer(eng.cmd_buf, 0u32)
+    let bi: VkCommandBufferBeginInfo = VkCommandBufferBeginInfo {
+        s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, pad0: 0u32, p_next: 0u64,
+        flags: 1u32, pad1: 0u32, p_inheritance_info: 0u64,
+    }
+    let _ = Vk.begin_command_buffer(eng.cmd_buf, bi)
+    Vk.cmd_reset_query_pool(eng.cmd_buf, eng.query_pool, 0u32, 4u32)
+    Vk.cmd_write_timestamp(eng.cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, eng.query_pool, 0u32)
+
+    let sets0: Vec<u64> = [eng.set0]
+    let sets1: Vec<u64> = [eng.set1]
+    let sets_post: Vec<u64> = [eng.set0, eng.set2]
+
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.compute_pipe_layout, 0u32, 1u32, sets0, 0u32, 0u64)
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_draw_reset)
+    Vk.cmd_push_constants_u32(eng.cmd_buf, eng.compute_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, 96u32, mesh_pc)
+    Vk.cmd_dispatch(eng.cmd_buf, 1u32, 1u32, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+
+    let total_pack: u32 = dyn_cnt + stat_cnt
+    let pack_groups: u32 = (total_pack + 255u32) / 256u32
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_draw_pack)
+    Vk.cmd_dispatch(eng.cmd_buf, pack_groups, 1u32, 1u32)
+    cmd_barrier_compute_to_draw(eng.cmd_buf)
+
+    let s_clr: Vec<VkClearValue> = [VkClearValue { c0: 1.0f32, c1: 0.0f32, c2: 0.0f32, c3: 0.0f32 }]
+    let srpbi: VkRenderPassBeginInfo = VkRenderPassBeginInfo {
+        s_type: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, pad0: 0u32, p_next: 0u64,
+        render_pass: eng.shadow_rp, framebuffer: eng.shadow_fb,
+        ox: 0i32, oy: 0i32, w: SHADOW_RES, h: SHADOW_RES,
+        clear_value_count: 1u32, pad1: 0u32, p_clear_values: CMem.ptr_clear(s_clr, s_clr, 0u64),
+    }
+    Vk.cmd_begin_render_pass(eng.cmd_buf, srpbi, 0u32)
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.pipe_shadow)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.graphics_pipe_layout, 0u32, 1u32, sets0, 0u32, 0u64)
+    let vbufs: Vec<u64> = [eng.vert_buf.handle]
+    let voffs: Vec<u64> = [0u64]
+    Vk.cmd_bind_vertex_buffers(eng.cmd_buf, 0u32, 1u32, vbufs, voffs)
+    Vk.cmd_bind_index_buffer(eng.cmd_buf, eng.idx_buf.handle, 0u64, VK_INDEX_TYPE_UINT32)
+    Vk.cmd_draw_indexed_indirect(eng.cmd_buf, eng.indirect_buf.handle, 0u64, 12u32, 20u32)
+    Vk.cmd_draw_indexed_indirect(eng.cmd_buf, eng.indirect_buf.handle, 480u64, 9u32, 20u32)
+    Vk.cmd_end_render_pass(eng.cmd_buf)
+    keep(s_clr)
+
+    let m_clr: Vec<VkClearValue> = [
+        VkClearValue { c0: 0.0022f32, c1: 0.0044f32, c2: 0.0135f32, c3: 1.0f32 },
+        VkClearValue { c0: 1.0f32, c1: 0.0f32, c2: 0.0f32, c3: 0.0f32 }
+    ]
+    let mrpbi: VkRenderPassBeginInfo = VkRenderPassBeginInfo {
+        s_type: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, pad0: 0u32, p_next: 0u64,
+        render_pass: eng.main_rp, framebuffer: eng.main_fb,
+        ox: 0i32, oy: 0i32, w: RENDER_W, h: RENDER_H,
+        clear_value_count: 2u32, pad1: 0u32, p_clear_values: CMem.ptr_clear(m_clr, m_clr, 0u64),
+    }
+    Vk.cmd_begin_render_pass(eng.cmd_buf, mrpbi, 0u32)
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.pipe_opaque)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.graphics_pipe_layout, 0u32, 1u32, sets0, 0u32, 0u64)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.graphics_pipe_layout, 1u32, 1u32, sets1, 0u32, 0u64)
+    Vk.cmd_bind_vertex_buffers(eng.cmd_buf, 0u32, 1u32, vbufs, voffs)
+    Vk.cmd_bind_index_buffer(eng.cmd_buf, eng.idx_buf.handle, 0u64, VK_INDEX_TYPE_UINT32)
+    Vk.cmd_draw_indexed_indirect(eng.cmd_buf, eng.indirect_buf.handle, 0u64, 12u32, 20u32)
+    Vk.cmd_draw_indexed_indirect(eng.cmd_buf, eng.indirect_buf.handle, 480u64, 9u32, 20u32)
+
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.pipe_sky)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.graphics_pipe_layout, 0u32, 1u32, sets0, 0u32, 0u64)
+    Vk.cmd_draw(eng.cmd_buf, 3u32, 1u32, 0u32, 0u32)
+    Vk.cmd_end_render_pass(eng.cmd_buf)
+    keep(m_clr)
+
+    cmd_transition_image_aspect(eng.cmd_buf, ImgBarrier {
+        image: eng.scene_copy_img.handle, old_layout: VK_IMAGE_LAYOUT_UNDEFINED, new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        src_stage: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst_stage: VK_PIPELINE_STAGE_TRANSFER_BIT,
+        src_access: 0u32, dst_access: VK_ACCESS_TRANSFER_WRITE_BIT,
+    }, VK_IMAGE_ASPECT_COLOR_BIT)
+    cmd_transition_image_aspect(eng.cmd_buf, ImgBarrier {
+        image: eng.depth_copy_img.handle, old_layout: VK_IMAGE_LAYOUT_UNDEFINED, new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        src_stage: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst_stage: VK_PIPELINE_STAGE_TRANSFER_BIT,
+        src_access: 0u32, dst_access: VK_ACCESS_TRANSFER_WRITE_BIT,
+    }, VK_IMAGE_ASPECT_DEPTH_BIT)
+
+    let copy_col: VkImageCopy = VkImageCopy {
+        src_aspect: VK_IMAGE_ASPECT_COLOR_BIT, src_mip: 0u32, src_base_layer: 0u32, src_layer_cnt: 1u32,
+        src_ox: 0i32, src_oy: 0i32, src_oz: 0i32,
+        dst_aspect: VK_IMAGE_ASPECT_COLOR_BIT, dst_mip: 0u32, dst_base_layer: 0u32, dst_layer_cnt: 1u32,
+        dst_ox: 0i32, dst_oy: 0i32, dst_oz: 0i32,
+        ext_w: RENDER_W, ext_h: RENDER_H, ext_d: 1u32,
+    }
+    let copy_dep: VkImageCopy = VkImageCopy {
+        src_aspect: VK_IMAGE_ASPECT_DEPTH_BIT, src_mip: 0u32, src_base_layer: 0u32, src_layer_cnt: 1u32,
+        src_ox: 0i32, src_oy: 0i32, src_oz: 0i32,
+        dst_aspect: VK_IMAGE_ASPECT_DEPTH_BIT, dst_mip: 0u32, dst_base_layer: 0u32, dst_layer_cnt: 1u32,
+        dst_ox: 0i32, dst_oy: 0i32, dst_oz: 0i32,
+        ext_w: RENDER_W, ext_h: RENDER_H, ext_d: 1u32,
+    }
+    Vk.cmd_copy_image(eng.cmd_buf, eng.hdr_img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                      eng.scene_copy_img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u32, copy_col)
+    Vk.cmd_copy_image(eng.cmd_buf, eng.depth_img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                      eng.depth_copy_img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u32, copy_dep)
+
+    cmd_transition_image_aspect(eng.cmd_buf, ImgBarrier {
+        image: eng.scene_copy_img.handle, old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        src_stage: VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage: VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        src_access: VK_ACCESS_TRANSFER_WRITE_BIT, dst_access: VK_ACCESS_SHADER_READ_BIT,
+    }, VK_IMAGE_ASPECT_COLOR_BIT)
+    cmd_transition_image_aspect(eng.cmd_buf, ImgBarrier {
+        image: eng.depth_copy_img.handle, old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        src_stage: VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage: VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        src_access: VK_ACCESS_TRANSFER_WRITE_BIT, dst_access: VK_ACCESS_SHADER_READ_BIT,
+    }, VK_IMAGE_ASPECT_DEPTH_BIT)
+    cmd_transition_image_aspect(eng.cmd_buf, ImgBarrier {
+        image: eng.hdr_img.handle, old_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, new_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        src_stage: VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        src_access: VK_ACCESS_TRANSFER_READ_BIT, dst_access: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+    }, VK_IMAGE_ASPECT_COLOR_BIT)
+    cmd_transition_image_aspect(eng.cmd_buf, ImgBarrier {
+        image: eng.depth_img.handle, old_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, new_layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        src_stage: VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage: VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+        src_access: VK_ACCESS_TRANSFER_READ_BIT, dst_access: VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+    }, VK_IMAGE_ASPECT_DEPTH_BIT)
+
+    let trpbi: VkRenderPassBeginInfo = VkRenderPassBeginInfo {
+        s_type: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, pad0: 0u32, p_next: 0u64,
+        render_pass: eng.trans_rp, framebuffer: eng.trans_fb,
+        ox: 0i32, oy: 0i32, w: RENDER_W, h: RENDER_H,
+        clear_value_count: 0u32, pad1: 0u32, p_clear_values: 0u64,
+    }
+    Vk.cmd_begin_render_pass(eng.cmd_buf, trpbi, 0u32)
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.pipe_translucent)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.graphics_pipe_layout, 0u32, 1u32, sets0, 0u32, 0u64)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.graphics_pipe_layout, 1u32, 1u32, sets1, 0u32, 0u64)
+    Vk.cmd_bind_vertex_buffers(eng.cmd_buf, 0u32, 1u32, vbufs, voffs)
+    Vk.cmd_bind_index_buffer(eng.cmd_buf, eng.idx_buf.handle, 0u64, VK_INDEX_TYPE_UINT32)
+    Vk.cmd_draw_indexed_indirect(eng.cmd_buf, eng.indirect_buf.handle, 240u64, 12u32, 20u32)
+    Vk.cmd_end_render_pass(eng.cmd_buf)
+    keep(vbufs)
+    keep(voffs)
+
+    cmd_transition_image(eng.cmd_buf, ImgBarrier {
+        image: eng.bloom_a_img.handle, old_layout: VK_IMAGE_LAYOUT_UNDEFINED, new_layout: VK_IMAGE_LAYOUT_GENERAL,
+        src_stage: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst_stage: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        src_access: 0u32, dst_access: VK_ACCESS_SHADER_WRITE_BIT,
+    })
+    cmd_transition_image(eng.cmd_buf, ImgBarrier {
+        image: eng.bloom_b_img.handle, old_layout: VK_IMAGE_LAYOUT_UNDEFINED, new_layout: VK_IMAGE_LAYOUT_GENERAL,
+        src_stage: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst_stage: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        src_access: 0u32, dst_access: VK_ACCESS_SHADER_WRITE_BIT,
+    })
+    cmd_transition_image(eng.cmd_buf, ImgBarrier {
+        image: eng.final_img.handle, old_layout: VK_IMAGE_LAYOUT_UNDEFINED, new_layout: VK_IMAGE_LAYOUT_GENERAL,
+        src_stage: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst_stage: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        src_access: 0u32, dst_access: VK_ACCESS_SHADER_WRITE_BIT,
+    })
+
+    let bgx: u32 = (BLOOM_W + 15u32) / 16u32
+    let bgy: u32 = (BLOOM_H + 15u32) / 16u32
+    let fgx: u32 = (RENDER_W + 15u32) / 16u32
+    let fgy: u32 = (RENDER_H + 15u32) / 16u32
+
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_post_bloom_extract)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.post_pipe_layout, 0u32, 2u32, sets_post, 0u32, 0u64)
+    Vk.cmd_dispatch(eng.cmd_buf, bgx, bgy, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_post_bloom_blur)
+    let pc_h1: Vec<u32> = [1u32, 0u32, 1u32, 1u32]
+    let pc_v1: Vec<u32> = [0u32, 1u32, 1u32, 0u32]
+    let pc_h2: Vec<u32> = [1u32, 0u32, 2u32, 1u32]
+    let pc_v2: Vec<u32> = [0u32, 1u32, 2u32, 0u32]
+    Vk.cmd_push_constants_u32(eng.cmd_buf, eng.post_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, 16u32, pc_h1)
+    Vk.cmd_dispatch(eng.cmd_buf, bgx, bgy, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+    Vk.cmd_push_constants_u32(eng.cmd_buf, eng.post_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, 16u32, pc_v1)
+    Vk.cmd_dispatch(eng.cmd_buf, bgx, bgy, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+    Vk.cmd_push_constants_u32(eng.cmd_buf, eng.post_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, 16u32, pc_h2)
+    Vk.cmd_dispatch(eng.cmd_buf, bgx, bgy, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+    Vk.cmd_push_constants_u32(eng.cmd_buf, eng.post_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, 16u32, pc_v2)
+    Vk.cmd_dispatch(eng.cmd_buf, bgx, bgy, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_post_ssao_tonemap)
+    Vk.cmd_dispatch(eng.cmd_buf, fgx, fgy, 1u32)
+
+    cmd_transition_image(eng.cmd_buf, ImgBarrier {
+        image: eng.final_img.handle, old_layout: VK_IMAGE_LAYOUT_GENERAL, new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        src_stage: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst_stage: VK_PIPELINE_STAGE_TRANSFER_BIT,
+        src_access: VK_ACCESS_SHADER_WRITE_BIT, dst_access: VK_ACCESS_TRANSFER_READ_BIT,
+    })
+
+    Vk.cmd_write_timestamp(eng.cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, eng.query_pool, 1u32)
+
+    let bic: VkBufferImageCopy = VkBufferImageCopy {
+        buffer_offset: 0u64,
+        buffer_row_length: 0u32,
+        buffer_image_height: 0u32,
+        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+        mip_level: 0u32,
+        base_array_layer: 0u32,
+        layer_count: 1u32,
+        img_ox: 0i32,
+        img_oy: 0i32,
+        img_oz: 0i32,
+        img_w: RENDER_W,
+        img_h: RENDER_H,
+        img_d: 1u32,
+    }
+    Vk.cmd_copy_image_to_buffer(eng.cmd_buf, eng.final_img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                eng.readback_buf.handle, 1u32, bic)
+
+    let _ = Vk.end_command_buffer(eng.cmd_buf)
+    gpu_submit_wait(eng)
+
+    let ts: Vec<u64> = Vec.filled(4u64, 0u64)
+    let _ = Vk.get_query_pool_results(eng.device, eng.query_pool, 0u32, 2u32, 16u64, mut ts, 8u64,
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT)
+    let dt_ticks: u64 = if ts[1u64] > ts[0u64] { ts[1u64] - ts[0u64] } else { 0u64 }
+    (dt_ticks.to_f64() * eng.timestamp_period.to_f64()) / 1000000.0
+}
+
+priv fn save_cosmos_png(shot_id: u32, pixels: u64, size: u64) -> bool needs { CMem } {
+    let cmd: std.ffi.CStr = if shot_id == 1u32 {
+        c"/usr/bin/ffmpeg -nostdin -y -v error -f rawvideo -pixel_format rgba -video_size 1280x720 -framerate 30 -i - -frames:v 1 -c:v png -threads 1 -update 1 /home/asdfghj/ce-files/Agent-Results/everbrick-space-screenshots/space_01_flat_earth_from_orbit.png"
+    } else if shot_id == 2u32 {
+        c"/usr/bin/ffmpeg -nostdin -y -v error -f rawvideo -pixel_format rgba -video_size 1280x720 -framerate 30 -i - -frames:v 1 -c:v png -threads 1 -update 1 /home/asdfghj/ce-files/Agent-Results/everbrick-space-screenshots/space_02_real_sphere_moon_and_flat_earth.png"
+    } else if shot_id == 3u32 {
+        c"/usr/bin/ffmpeg -nostdin -y -v error -f rawvideo -pixel_format rgba -video_size 1280x720 -framerate 30 -i - -frames:v 1 -c:v png -threads 1 -update 1 /home/asdfghj/ce-files/Agent-Results/everbrick-space-screenshots/space_03_full_solar_system_planets.png"
+    } else if shot_id == 4u32 {
+        c"/usr/bin/ffmpeg -nostdin -y -v error -f rawvideo -pixel_format rgba -video_size 1280x720 -framerate 30 -i - -frames:v 1 -c:v png -threads 1 -update 1 /home/asdfghj/ce-files/Agent-Results/everbrick-space-screenshots/space_04_orbital_station_and_cities.png"
+    } else {
+        return false
+    }
+    let file: u64 = CMem.popen(cmd, c"w")
+    if file == 0u64 { return false }
+    let wrote: u64 = CMem.fwrite_raw(pixels, 1u64, size, file)
+    let status: i32 = CMem.pclose(file)
+    wrote == size && status == 0i32
+}
+
+pub fn run_cosmos_mode() -> u8 needs { std.sys.Host, Vk, CMem } {
+    log_line("======================================================================")
+    log_line("EVERBRICK PURE BLOOD (0.0.26) --cosmos VULKAN SPACE & PLANETS RENDERER")
+    log_line("4 ULTRA-HIGH-DETAIL 1280x720 SPACE SCREENSHOTS ON NVIDIA GTX 1060 6GB")
+    log_line("======================================================================")
+
+    try {
+        std.sys.Fs.make_dir_all("/home/asdfghj/ce-files/Agent-Results/everbrick-space-screenshots")?
+    } catch {
+        std.sys.IoError { .. } => {
+            log_line("FATAL: could not create everbrick-space-screenshots directory")
+            return 2u8
+        }
+    }
+
+    if !vk_assert_abi_sizes() {
+        log_line("FATAL: Vulkan C ABI struct size mismatch!")
+        return 1u8
+    }
+
+    let shaders: CompiledShaders = try {
+        let base: CompiledShaders = build_all_shaders("/tmp/everbrick_gpu_v6_spv")?
+        std.sys.Fs.make_dir_all("/tmp/everbrick_gpu_cosmos_spv")?
+        let c_pack: Vec<u8> = compile_cosmos_spv("/tmp/everbrick_gpu_cosmos_spv", "cosmos_draw_pack", "comp", glsl_cosmos_draw_pack())?
+        let c_sky: Vec<u8> = compile_cosmos_spv("/tmp/everbrick_gpu_cosmos_spv", "cosmos_sky", "frag", glsl_cosmos_sky_frag())?
+        let c_opq: Vec<u8> = compile_cosmos_spv("/tmp/everbrick_gpu_cosmos_spv", "cosmos_opaque", "frag", glsl_cosmos_opaque_frag())?
+        let c_trn: Vec<u8> = compile_cosmos_spv("/tmp/everbrick_gpu_cosmos_spv", "cosmos_trans", "frag", glsl_cosmos_trans_frag())?
+        CompiledShaders {
+            sync_clear: base.sync_clear,
+            hash_insert: base.hash_insert,
+            material_stress: base.material_stress,
+            phys_solve: base.phys_solve,
+            chunk_integrate: base.chunk_integrate,
+            loose_integrate: base.loose_integrate,
+            water_swe_a: base.water_swe_a,
+            water_swe_b: base.water_swe_b,
+            splash_step: base.splash_step,
+            draw_reset: base.draw_reset,
+            draw_pack: c_pack,
+            post_bloom_extract: base.post_bloom_extract,
+            post_bloom_blur: base.post_bloom_blur,
+            post_ssao_tonemap: base.post_ssao_tonemap,
+            shadow_vert: base.shadow_vert,
+            sky_vert: base.sky_vert,
+            sky_frag: c_sky,
+            opaque_vert: base.opaque_vert,
+            opaque_frag: c_opq,
+            trans_vert: base.trans_vert,
+            trans_frag: c_trn,
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            log_line("FATAL: Cosmos shader IO error")
+            return 2u8
+        }
+        std.sys.Nonzero { .. } => {
+            log_line("FATAL: Cosmos glslc or spirv-val failed!")
+            return 3u8
+        }
+    }
+
+    let meshes: BrickMeshPack = build_all_lego_meshes()
+    let v_bytes: u64 = meshes.verts.len() * 4u64
+    let i_bytes: u64 = meshes.indices.len() * 4u64
+    log_line("[OK] Loaded 21 Micro-Bevel LEGO Meshes (${meshes.verts.len() / 8u64} verts, ${meshes.indices.len() / 3u64} tris)")
+
+    let eng: GpuEngine = init_gpu_engine(v_bytes, i_bytes, shaders)
+    gpu_upload_f32(eng, eng.vert_buf, meshes.verts)
+    gpu_upload_u32(eng, eng.idx_buf, meshes.indices)
+
+    let mesh_pc: Vec<u32> = cs_make_draw_reset_pc(meshes.slices)
+    let frame_bytes: u64 = RENDER_W.to_u64() * RENDER_H.to_u64() * 4u64
+
+    let shots: Vec<CosmosCam> = [
+        CosmosCam {
+            id: 1u32,
+            eye_x: -206.0f32, eye_y: 192.0f32, eye_z: -232.0f32,
+            tgt_x: 0.0f32,    tgt_y: -14.0f32, tgt_z: 2.0f32,
+            fov_deg: 46.0f32,
+            sun_x: 0.68f32,   sun_y: 0.52f32,  sun_z: -0.52f32,
+            shadow_ext: 245.0f32,
+        },
+        CosmosCam {
+            id: 2u32,
+            eye_x: -14.0f32,  eye_y: 36.0f32,  eye_z: -152.0f32,
+            tgt_x: 14.0f32,   tgt_y: 12.0f32,  tgt_z: 26.0f32,
+            fov_deg: 46.0f32,
+            sun_x: 0.78f32,   sun_y: 0.42f32,  sun_z: -0.46f32,
+            shadow_ext: 220.0f32,
+        },
+        CosmosCam {
+            id: 3u32,
+            eye_x: 4.0f32,    eye_y: 118.0f32, eye_z: -435.0f32,
+            tgt_x: 12.0f32,   tgt_y: 8.0f32,   tgt_z: 50.0f32,
+            fov_deg: 50.0f32,
+            sun_x: -0.72f32,  sun_y: 0.42f32,  sun_z: -0.55f32,
+            shadow_ext: 540.0f32,
+        },
+        CosmosCam {
+            id: 4u32,
+            eye_x: -4.0f32,   eye_y: 26.0f32,  eye_z: -142.0f32,
+            tgt_x: 4.0f32,    tgt_y: -4.0f32,  tgt_z: 42.0f32,
+            fov_deg: 48.0f32,
+            sun_x: 0.68f32,   sun_y: 0.46f32,  sun_z: -0.56f32,
+            shadow_ext: 220.0f32,
+        }
+    ]
+
+    let saved_ok: u32 = 0u32
+    let total_errors: u32 = 0u32
+
+    for si in 0u64..shots.len() {
+        let shot: CosmosCam = shots[si]
+        let title: str = cosmos_shot_title(shot.id)
+        let out_path: str = cosmos_shot_path(shot.id)
+        let t_build0: u64 = std.perf.now_ns()
+        let builder: CosmosBuilder = if shot.id == 1u32 {
+            build_shot_01_flat_earth_orbit()
+        } else if shot.id == 2u32 {
+            build_shot_02_moon_and_flat_earth()
+        } else if shot.id == 3u32 {
+            build_shot_03_solar_system()
+        } else {
+            build_shot_04_orbital_station_cities()
+        }
+        let t_build1: u64 = std.perf.now_ns()
+        let build_ms: f64 = (t_build1 - t_build0).to_f64() / 1000000.0
+        let total_bricks: u32 = cb_total(builder)
+
+        if builder.stat_cnt > 0u32 {
+            gpu_upload_f32(eng, eng.static_buf, builder.stat_buf)
+        }
+        if builder.dyn_cnt > 0u32 {
+            gpu_upload_f32(eng, eng.bricks_in_buf, builder.dyn_buf)
+        }
+
+        let gpu_ms: f64 = render_cosmos_shot(eng, mesh_pc, shot, builder.dyn_cnt, builder.stat_cnt)
+        let stats_raw: Vec<u32> = Vec.filled(64u64, 0u32)
+        let _ = CMem.copy_raw_to_u32(mut stats_raw, eng.stats_buf.mapped, 256u64)
+        let opq_drawn: u32 = stats_raw[16u64]
+        let trn_drawn: u32 = stats_raw[17u64]
+        let nans: u32 = stats_raw[3u64]
+        let dropped: u32 = stats_raw[59u64]
+
+        let ok: bool = save_cosmos_png(shot.id, eng.readback_buf.mapped, frame_bytes)
+        if ok { saved_ok += 1u32 } else { total_errors += 1u32 }
+        if nans > 0u32 || dropped > 0u32 { total_errors += 1u32 }
+
+        log_line("[SHOT ${shot.id}/4] $title")
+        log_line("   bricks=$total_bricks (stat=${builder.stat_cnt} dyn=${builder.dyn_cnt}) | drawn: opq=$opq_drawn trn=$trn_drawn | dropped=$dropped nans=$nans")
+        log_line("   CPU build=${build_ms}ms | GTX 1060 GPU render=${gpu_ms}ms | PNG saved=$ok -> $out_path")
+    }
+
+    destroy_gpu_engine(eng)
+    log_line("======================================================================")
+    log_line("COSMOS COMPLETE: $saved_ok/4 PNGs written (errors=$total_errors)")
+    log_line("======================================================================")
+    if saved_ok != 4u32 || total_errors > 0u32 { 5u8 } else { 0u8 }
+}

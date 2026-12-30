@@ -1,0 +1,1053 @@
+namespace everbrick
+
+// Local rigid island, studs, kg, seconds, +Y up. The caller owns all state.
+// Uses exact_contacts' vector, quaternion, tensor and manifold types. The
+// separation oracle here is signed and unbiased, including for separated OBBs.
+pub const ZC_STATE_WORDS: u32 = 2440u32
+pub const ZC_ONE_G: f64 = 1226.25
+priv const ZC_SKIN: f64 = 1.0e-7
+priv const ZC_SLOP: f64 = 0.00002
+
+priv fn zc_limit(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn zc_madd(a: EcVec3, b: EcVec3, k: f64) -> EcVec3 {
+    ec_v3_add(a, ec_v3_scale(b, k))
+}
+
+priv fn zc_half(boxed: EcObb, i: u64) -> f64 {
+    if i == 0u64 { boxed.hx } else if i == 1u64 { boxed.hy } else { boxed.hz }
+}
+
+priv fn zc_radius(b: EcObb, n: EcVec3) -> f64 {
+    b.hx * std.f64.abs(ec_v3_dot(b.rot.c0, n))
+        + b.hy * std.f64.abs(ec_v3_dot(b.rot.c1, n))
+        + b.hz * std.f64.abs(ec_v3_dot(b.rot.c2, n))
+}
+
+@derive(Copy)
+pub struct ZcAxis {
+    pub gap: f64
+    pub n: EcVec3
+    pub id: u64
+}
+
+// The largest signed gap is a lower bound on travel to impact. During
+// overlap its negative is the minimum translation depth, even for containment.
+@budget(max_heap_allocs: 0)
+pub fn zc_separation(a: EcObb, b: EcObb) -> ZcAxis {
+    let d: EcVec3 = ec_v3_sub(b.center, a.center)
+    let best: ZcAxis = ZcAxis { gap: -1.0e100, n: a.rot.c0, id: 0u64 }
+    for i in 0u64..15u64 {
+        let n: EcVec3 = if i < 3u64 {
+            ec_mat3_col(a.rot, i)
+        } else if i < 6u64 {
+            ec_mat3_col(b.rot, i - 3u64)
+        } else {
+            ec_v3_cross(ec_mat3_col(a.rot, (i - 6u64) / 3u64), ec_mat3_col(b.rot, i % 3u64))
+        }
+        if i >= 6u64 {
+            let square: f64 = ec_v3_len_sq(n)
+            if square <= 1.0e-26 { continue }
+            n = ec_v3_scale(n, 1.0 / std.f64.sqrt(square))
+        }
+        let offset: f64 = ec_v3_dot(d, n)
+        let gap: f64 = std.f64.abs(offset) - (zc_radius(a, n) + zc_radius(b, n))
+        if gap > best.gap {
+            best.gap = gap
+            best.n = if offset < 0.0 { ec_v3_neg(n) } else { n }
+            best.id = i
+        }
+    }
+    best
+}
+
+priv fn zc_edge(b: EcObb, axis: u64, n: EcVec3) -> EcVec3 {
+    let p: EcVec3 = b.center
+    for i in 0u64..3u64 {
+        if i == axis { continue }
+        let u: EcVec3 = ec_mat3_col(b.rot, i)
+        let side: f64 = if ec_v3_dot(u, n) < 0.0 { -1.0 } else { 1.0 }
+        p = zc_madd(p, u, side * zc_half(b, i))
+    }
+    p
+}
+
+// Sutherland-Hodgman in reference-face coordinates. Strict sign changes
+// avoid emitting a vertex twice when a side plane goes through a corner.
+priv fn zc_clip(src: [EcVec3; 8], count: u64, n: EcVec3, h: f64, mut dst: [EcVec3; 8]) -> u64 {
+    if count == 0u64 { return 0u64 }
+    let prev: EcVec3 = src[count - 1u64]
+    let dp: f64 = ec_v3_dot(prev, n) - h
+    let used: u64 = 0u64
+    for i in 0u64..count {
+        let curr: EcVec3 = src[i]
+        let dc: f64 = ec_v3_dot(curr, n) - h
+        if ((dp < 0.0 && dc > 0.0) || (dp > 0.0 && dc < 0.0)) && used < 8u64 {
+            dst[used] = zc_madd(prev, ec_v3_sub(curr, prev), dp / (dp - dc))
+            used += 1u64
+        }
+        if dc <= 0.0 && used < 8u64 {
+            dst[used] = curr
+            used += 1u64
+        }
+        prev = curr
+        dp = dc
+    }
+    used
+}
+
+priv fn zc_patch(reference: EcObb, other: EcObb, ax: ZcAxis, mut m: EcManifold) {
+    let first: bool = ax.id < 3u64
+    let n: EcVec3 = if first { ax.n } else { ec_v3_neg(ax.n) }
+    let k: u64 = ax.id % 3u64
+    let origin: EcVec3 = zc_madd(reference.center, n, zc_half(reference, k))
+    let face: u64 = 0u64
+    let align: f64 = 0.0
+    for i in 0u64..3u64 {
+        let dot: f64 = ec_v3_dot(n, ec_mat3_col(other.rot, i))
+        if std.f64.abs(dot) > std.f64.abs(align) {
+            align = dot
+            face = i
+        }
+    }
+    let sign: f64 = if align > 0.0 { -1.0 } else { 1.0 }
+    let c: EcVec3 = zc_madd(ec_v3_sub(other.center, origin), ec_mat3_col(other.rot, face), sign * zc_half(other, face))
+    let u: u64 = (face + 1u64) % 3u64
+    let v: u64 = (face + 2u64) % 3u64
+    let du: EcVec3 = ec_v3_scale(ec_mat3_col(other.rot, u), zc_half(other, u))
+    let dv: EcVec3 = ec_v3_scale(ec_mat3_col(other.rot, v), zc_half(other, v))
+    let p: [EcVec3; 8] = [ec_v3_zero(); 8]
+    let q: [EcVec3; 8] = [ec_v3_zero(); 8]
+    p[0] = ec_v3_add(ec_v3_add(c, du), dv)
+    p[1] = ec_v3_add(ec_v3_sub(c, du), dv)
+    p[2] = ec_v3_sub(ec_v3_sub(c, du), dv)
+    p[3] = ec_v3_sub(ec_v3_add(c, du), dv)
+    let count: u64 = 4u64
+    for j in 1u64..3u64 {
+        let side: u64 = (k + j) % 3u64
+        let tangent: EcVec3 = ec_mat3_col(reference.rot, side)
+        let extent: f64 = zc_half(reference, side)
+        count = zc_clip(p, count, tangent, extent, mut q)
+        count = zc_clip(q, count, ec_v3_neg(tangent), extent, mut p)
+    }
+    // Keep the deepest point, then maximize distance to the retained set.
+    let taken: [bool; 8] = [false; 8]
+    for slot in 0u64..4u64 {
+        let pick: u64 = 8u64
+        let best: f64 = -1.0e100
+        for i in 0u64..count {
+            let depth: f64 = -ec_v3_dot(n, p[i])
+            if taken[i] || depth < -2.0 * ZC_SKIN { continue }
+            let score: f64 = if slot == 0u64 { depth } else { 1.0e100 }
+            for j in 0u64..count {
+                if taken[j] {
+                    let dist: f64 = ec_v3_len_sq(ec_v3_sub(p[i], p[j]))
+                    if dist < score { score = dist }
+                }
+            }
+            if score > best {
+                best = score
+                pick = i
+            }
+        }
+        if pick == 8u64 || (slot > 0u64 && best < 1.0e-24) { break }
+        taken[pick] = true
+        let depth: f64 = -ec_v3_dot(n, p[pick])
+        let w: EcVec3 = ec_v3_add(origin, p[pick])
+        let on_ref: EcVec3 = zc_madd(w, n, depth)
+        m.pts[slot] = EcManifoldPoint {
+            point: zc_madd(w, n, 0.5 * depth),
+            point_a: if first { on_ref } else { w },
+            point_b: if first { w } else { on_ref },
+            penetration: if depth > 0.0 { depth } else { 0.0 },
+            feat_id: (ax.id * 8u64 + pick).to_u32(),
+        }
+        m.count += 1u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn zc_manifold(a: EcObb, b: EcObb) -> EcManifold {
+    let m: EcManifold = ec_manifold_empty()
+    let ax: ZcAxis = zc_separation(a, b)
+    if ax.gap > ZC_SKIN { return m }
+    m.normal = ax.n
+    m.axis_idx = ax.id.to_i32()
+    m.max_pen = if ax.gap < 0.0 { -ax.gap } else { 0.0 }
+    if ax.id < 3u64 {
+        m.kind = EC_CONTACT_FACE_A
+        zc_patch(a, b, ax, mut m)
+    } else if ax.id < 6u64 {
+        m.kind = EC_CONTACT_FACE_B
+        zc_patch(b, a, ax, mut m)
+    } else {
+        let ia: u64 = (ax.id - 6u64) / 3u64
+        let ib: u64 = ax.id % 3u64
+        let (pa, pb) = ec_closest_pts_segments(
+            zc_edge(a, ia, ax.n), ec_mat3_col(a.rot, ia), zc_half(a, ia),
+            zc_edge(b, ib, ec_v3_neg(ax.n)), ec_mat3_col(b.rot, ib), zc_half(b, ib),
+        )
+        m.kind = EC_CONTACT_EDGE_EDGE
+        m.count = 1u32
+        m.pts[0] = EcManifoldPoint {
+            point: ec_v3_scale(ec_v3_add(pa, pb), 0.5), point_a: pa, point_b: pb,
+            penetration: m.max_pen, feat_id: ax.id.to_u32(),
+        }
+    }
+    m
+}
+
+priv struct ZcBody {
+    pub p: EcVec3
+    pub q: EcQuat
+    pub v: EcVec3
+    pub spin: EcVec3
+    pub reaction: EcVec3
+    pub mass: f64
+    pub inv: f64
+    pub inertia: EcSymMat3
+    pub local_inv: EcSymMat3
+    pub tensor: EcSymMat3
+}
+
+@derive(Copy)
+priv struct ZcLeaf {
+    pub owner: u64
+    pub local: EcVec3
+    pub half: EcVec3
+    pub reach: f64
+}
+
+@derive(Copy)
+priv struct ZcSeed {
+    pub a: u64
+    pub b: u64
+    pub normal: EcVec3
+    pub anchor: EcVec3
+}
+
+@derive(Copy)
+priv struct ZcRow {
+    pub ra: EcVec3
+    pub rb: EcVec3
+    pub target: f64
+    pub normal_mass: f64
+}
+
+priv struct ZcWorld {
+    pub bodies: [ZcBody; 32]
+    pub leaves: [ZcLeaf; 64]
+    pub cache: [ZcSeed; 128]
+    pub cached_j: [EcVec3; 128]
+    pub keys: [ZcSeed; 128]
+    pub impulses: [EcVec3; 128]
+    pub rows: [ZcRow; 128]
+    pub count: u64
+    pub parts: u64
+    pub cached: u64
+    pub used: u64
+    pub hits: u32
+}
+
+priv fn zc_empty_body() -> ZcBody {
+    let z: EcVec3 = ec_v3_zero()
+    ZcBody {
+        p: z, q: ec_quat_id(), v: z, spin: z, reaction: z, mass: 0.0, inv: 0.0,
+        inertia: ec_sym3_zero(), local_inv: ec_sym3_zero(), tensor: ec_sym3_zero(),
+    }
+}
+
+priv fn zc_world() -> ZcWorld {
+    let z: EcVec3 = ec_v3_zero()
+    let leaf: ZcLeaf = ZcLeaf { owner: 0u64, local: z, half: z, reach: 0.0 }
+    let seed: ZcSeed = ZcSeed { a: 0u64, b: 0u64, normal: z, anchor: z }
+    let row: ZcRow = ZcRow { ra: z, rb: z, target: 0.0, normal_mass: 0.0 }
+    ZcWorld {
+        bodies: [
+            zc_empty_body(), zc_empty_body(), zc_empty_body(), zc_empty_body(),
+            zc_empty_body(), zc_empty_body(), zc_empty_body(), zc_empty_body(),
+            zc_empty_body(), zc_empty_body(), zc_empty_body(), zc_empty_body(),
+            zc_empty_body(), zc_empty_body(), zc_empty_body(), zc_empty_body(),
+            zc_empty_body(), zc_empty_body(), zc_empty_body(), zc_empty_body(),
+            zc_empty_body(), zc_empty_body(), zc_empty_body(), zc_empty_body(),
+            zc_empty_body(), zc_empty_body(), zc_empty_body(), zc_empty_body(),
+            zc_empty_body(), zc_empty_body(), zc_empty_body(), zc_empty_body(),
+        ],
+        leaves: [leaf; 64], cache: [seed; 128], cached_j: [z; 128],
+        keys: [seed; 128], impulses: [z; 128], rows: [row; 128],
+        count: 0u64, parts: 0u64, cached: 0u64, used: 0u64, hits: 0u32,
+    }
+}
+
+priv fn zc_refresh(mut b: ZcBody) {
+    b.tensor = ec_sym3_congruence(ec_mat3_from_quat(b.q), b.local_inv)
+}
+
+priv fn zc_pose(b: ZcBody, leaf: ZcLeaf, t: f64) -> EcObb {
+    let q: EcQuat = if t > 0.0 { ec_quat_integrate(b.q, b.spin, t) } else { b.q }
+    let center: EcVec3 = ec_v3_add(zc_madd(b.p, b.v, t), ec_quat_rotate(q, leaf.local))
+    ec_obb_from_pose(center, q, leaf.half.x, leaf.half.y, leaf.half.z)
+}
+
+priv fn zc_pair(w: ZcWorld, i: u64, j: u64) -> bool {
+    let a: u64 = w.leaves[i].owner
+    let b: u64 = w.leaves[j].owner
+    a != b && (w.bodies[a].inv > 0.0 || w.bodies[b].inv > 0.0)
+}
+
+// Reject pairs outside their swept bounding spheres, including rotating
+// offset bricks. The bound is used only for culling, never for contact depth.
+priv fn zc_near(w: ZcWorld, i: u64, j: u64, t: f64) -> bool {
+    let a: u64 = w.leaves[i].owner
+    let b: u64 = w.leaves[j].owner
+    let r: f64 = w.leaves[i].reach + w.leaves[j].reach + ZC_SKIN
+    if t > 0.0 { r += ec_v3_len(ec_v3_sub(w.bodies[a].v, w.bodies[b].v)) * t }
+    ec_v3_len_sq(ec_v3_sub(w.bodies[a].p, w.bodies[b].p)) <= r * r
+}
+
+priv fn zc_gap_at(a: ZcBody, x: ZcLeaf, b: ZcBody, y: ZcLeaf, time: f64) -> ZcAxis {
+    zc_separation(zc_pose(a, x, time), zc_pose(b, y, time))
+}
+
+priv fn zc_thin(h: EcVec3) -> f64 {
+    if h.x <= h.y && h.x <= h.z { h.x } else if h.y < h.z { h.y } else { h.z }
+}
+
+// A fixed separating plane cannot close faster than relative translation
+// along its normal plus both angular tip speeds. Re-evaluate the plane at
+// each safe advance. Refine the first skin crossing, never just the end pose.
+priv fn zc_toi(a: ZcBody, x: ZcLeaf, b: ZcBody, y: ZcLeaf, horizon: f64) -> f64 {
+    let rel: EcVec3 = ec_v3_sub(a.v, b.v)
+    let angular: f64 = x.reach * ec_v3_len(a.spin) + y.reach * ec_v3_len(b.spin)
+    let t: f64 = 0.0
+    let ax: ZcAxis = zc_gap_at(a, x, b, y, t)
+    if ax.gap <= ZC_SKIN {
+        // Already solved this pair. Limit further travel so a residual
+        // closing speed or a rotating edge cannot cross an entire slab.
+        let rate: f64 = angular + ec_v3_dot(rel, ax.n)
+        let thin: f64 = zc_thin(x.half)
+        if zc_thin(y.half) < thin { thin = zc_thin(y.half) }
+        if rate * horizon > 0.25 * thin { return 0.25 * thin / rate }
+        return horizon
+    }
+    for _advance in 0i32..40i32 {
+        let closing: f64 = ec_v3_dot(rel, ax.n) + angular
+        if closing <= 0.0 { return horizon }
+        // Stop just inside the skin. A zero gap exactly at the frame
+        // boundary still gets a response during this frame.
+        let next: f64 = t + (ax.gap - 0.25 * ZC_SKIN) / closing
+        if next > horizon { return horizon }
+        let candidate: ZcAxis = zc_gap_at(a, x, b, y, next)
+        if candidate.gap <= ZC_SKIN {
+            let lo: f64 = t
+            let hi: f64 = next
+            for _refine in 0i32..24i32 {
+                let mid: f64 = 0.5 * (lo + hi)
+                let sample: ZcAxis = zc_gap_at(a, x, b, y, mid)
+                if sample.gap > ZC_SKIN { lo = mid } else { hi = mid }
+            }
+            return hi
+        }
+        t = next
+        ax = candidate
+    }
+    // A grazing rotating pair may converge slowly. Return only proven travel.
+    t
+}
+
+priv fn zc_first_time(w: ZcWorld, horizon: f64) -> f64 {
+    let first: f64 = horizon
+    for i in 0u64..w.parts {
+        let start: u64 = i + 1u64
+        for j in start..w.parts {
+            if !zc_pair(w, i, j) || !zc_near(w, i, j, first) { continue }
+            let t: f64 = zc_toi(w.bodies[w.leaves[i].owner], w.leaves[i], w.bodies[w.leaves[j].owner], w.leaves[j], first)
+            if t < first { first = t }
+        }
+    }
+    first
+}
+
+priv fn zc_velocity(b: ZcBody, r: EcVec3) -> EcVec3 {
+    ec_v3_add(b.v, ec_v3_cross(b.spin, r))
+}
+
+priv fn zc_effective(b: ZcBody, r: EcVec3, n: EcVec3) -> f64 {
+    let arm: EcVec3 = ec_v3_cross(r, n)
+    b.inv + ec_v3_dot(arm, ec_sym3_mul_v3(b.tensor, arm))
+}
+
+priv fn zc_push(mut b: ZcBody, r: EcVec3, impulse: EcVec3) {
+    if b.inv == 0.0 {
+        b.reaction = ec_v3_add(b.reaction, impulse)
+        return
+    }
+    b.v = zc_madd(b.v, impulse, b.inv)
+    b.spin = ec_v3_add(b.spin, ec_sym3_mul_v3(b.tensor, ec_v3_cross(r, impulse)))
+}
+
+priv fn zc_apply(mut w: ZcWorld, k: u64, impulse: EcVec3) {
+    let ia: u64 = w.leaves[w.keys[k].a].owner
+    let ib: u64 = w.leaves[w.keys[k].b].owner
+    let ra: EcVec3 = w.rows[k].ra
+    let rb: EcVec3 = w.rows[k].rb
+    zc_push(mut w.bodies[ia], ra, ec_v3_neg(impulse))
+    zc_push(mut w.bodies[ib], rb, impulse)
+}
+
+priv fn zc_contacts(mut w: ZcWorld, kick: f64, bounce: f64) -> bool {
+    w.used = 0u64
+    let matched: [bool; 128] = [false; 128]
+    for i in 0u64..w.parts {
+        let start: u64 = i + 1u64
+        for j in start..w.parts {
+            if !zc_pair(w, i, j) || !zc_near(w, i, j, 0.0) { continue }
+            let ia: u64 = w.leaves[i].owner
+            let ib: u64 = w.leaves[j].owner
+            let m: EcManifold = zc_manifold(zc_pose(w.bodies[ia], w.leaves[i], 0.0), zc_pose(w.bodies[ib], w.leaves[j], 0.0))
+            let n: EcVec3 = m.normal
+            // Seed a square-on impact with uniform pressure. Avoid the
+            // spurious spin of applying the whole impact at one corner.
+            let uniform: bool = false
+            if m.count == 4u32 && ec_v3_len_sq(w.bodies[ia].spin) + ec_v3_len_sq(w.bodies[ib].spin) < 1.0e-20 {
+                let center: EcVec3 = ec_v3_zero()
+                for k in 0u64..4u64 { center = zc_madd(center, m.pts[k].point, 0.25) }
+                let ta: EcVec3 = ec_v3_cross(ec_v3_sub(center, w.bodies[ia].p), n)
+                let tb: EcVec3 = ec_v3_cross(ec_v3_sub(center, w.bodies[ib].p), n)
+                uniform = (w.bodies[ia].inv == 0.0 || ec_v3_len_sq(ta) < 1.0e-20)
+                    && (w.bodies[ib].inv == 0.0 || ec_v3_len_sq(tb) < 1.0e-20)
+            }
+            for k in 0u64..m.count.to_u64() {
+                if w.used >= 128u64 { return false }
+                let ra: EcVec3 = ec_v3_sub(m.pts[k].point, w.bodies[ia].p)
+                let rb: EcVec3 = ec_v3_sub(m.pts[k].point, w.bodies[ib].p)
+                let anchor: EcVec3 = ec_quat_rotate_inv(w.bodies[ia].q, ra)
+                let vn: f64 = ec_v3_dot(ec_v3_sub(zc_velocity(w.bodies[ib], rb), zc_velocity(w.bodies[ia], ra)), n)
+                // Resting support must cancel gravity, never bounce off its kick.
+                let incoming: f64 = vn
+                if w.bodies[ib].inv > 0.0 { incoming += kick * n.y }
+                if w.bodies[ia].inv > 0.0 { incoming -= kick * n.y }
+                let aim: f64 = if incoming < -1.0 { -bounce * incoming } else { 0.0 }
+                let impulse: EcVec3 = ec_v3_zero()
+                let best: f64 = 0.0004
+                let pick: u64 = w.cached
+                for s in 0u64..w.cached {
+                    if matched[s] || w.cache[s].a != i || w.cache[s].b != j { continue }
+                    if ec_v3_dot(w.cache[s].normal, n) < 0.995 { continue }
+                    let d: f64 = ec_v3_len_sq(ec_v3_sub(anchor, w.cache[s].anchor))
+                    if d < best {
+                        best = d
+                        pick = s
+                    }
+                }
+                if pick < w.cached && vn <= 0.1 {
+                    matched[pick] = true
+                    impulse = w.cached_j[pick]
+                } else if uniform && incoming < -1.0 && vn < 0.0 {
+                    let total_inv: f64 = w.bodies[ia].inv + w.bodies[ib].inv
+                    impulse = ec_v3_scale(n, 0.25 * (aim - vn) / total_inv)
+                }
+                let seed: ZcSeed = ZcSeed { a: i, b: j, normal: n, anchor }
+                let mass: f64 = 1.0 / (zc_effective(w.bodies[ia], ra, n) + zc_effective(w.bodies[ib], rb, n))
+                w.keys[w.used] = seed
+                w.impulses[w.used] = impulse
+                w.rows[w.used] = ZcRow { ra, rb, target: aim, normal_mass: mass }
+                w.used += 1u64
+            }
+        }
+    }
+    true
+}
+
+// Cold start for a gravity-loaded island. Propagate its weight down the
+// directed support graph, sharing each reaction over the upward contacts.
+// These are only initial multipliers. PGS may reduce any one back to zero.
+priv fn zc_preload(mut w: ZcWorld, kick: f64) {
+    if kick <= 0.0 || w.cached > 0u64 || w.used == 0u64 { return }
+    let pending: [f64; 32] = [0.0; 32]
+    let done: [bool; 32] = [false; 32]
+    for i in 0u64..w.count {
+        pending[i] = w.bodies[i].mass * kick
+    }
+    for _pass in 0u64..w.count {
+        let top: u64 = w.count
+        let height: f64 = -1.0e100
+        for i in 0u64..w.count {
+            if !done[i] && w.bodies[i].p.y > height && w.bodies[i].inv > 0.0 {
+                top = i
+                height = w.bodies[i].p.y
+            }
+        }
+        if top == w.count { break }
+        done[top] = true
+        if std.f64.abs(w.bodies[top].v.y + kick) > 0.01 { continue }
+        let support: f64 = 0.0
+        for k in 0u64..w.used {
+            let s: ZcSeed = w.keys[k]
+            if (s.normal.y > 0.99999 && w.leaves[s.b].owner == top)
+                || (s.normal.y < -0.99999 && w.leaves[s.a].owner == top) {
+                support += 1.0
+            }
+        }
+        if support < 1.0 { continue }
+        let share: f64 = pending[top] / support
+        for k in 0u64..w.used {
+            let s: ZcSeed = w.keys[k]
+            let a: u64 = w.leaves[s.a].owner
+            let b: u64 = w.leaves[s.b].owner
+            if s.normal.y > 0.99999 && b == top {
+                pending[a] += share
+            } else if s.normal.y < -0.99999 && a == top {
+                pending[b] += share
+            } else {
+                continue
+            }
+            w.impulses[k] = ec_v3_scale(s.normal, share)
+        }
+    }
+}
+
+priv fn zc_pgs(mut w: ZcWorld, k: u64, mu_s: f64, mu_d: f64) {
+    let row: ZcRow = w.rows[k]
+    let a: u64 = w.leaves[w.keys[k].a].owner
+    let b: u64 = w.leaves[w.keys[k].b].owner
+    let n: EcVec3 = w.keys[k].normal
+    let prior: f64 = ec_v3_dot(w.impulses[k], n)
+    let dv: EcVec3 = ec_v3_sub(zc_velocity(w.bodies[b], row.rb), zc_velocity(w.bodies[a], row.ra))
+    let lambda: f64 = prior + (row.target - ec_v3_dot(dv, n)) * row.normal_mass
+    if lambda < 0.0 { lambda = 0.0 }
+    if lambda != prior { zc_apply(mut w, k, ec_v3_scale(n, lambda - prior)) }
+
+    let after: EcVec3 = ec_v3_sub(zc_velocity(w.bodies[b], row.rb), zc_velocity(w.bodies[a], row.ra))
+    let slip: EcVec3 = zc_madd(after, n, -ec_v3_dot(after, n))
+    let speed: f64 = ec_v3_len(slip)
+    let old: EcVec3 = zc_madd(w.impulses[k], n, -prior)
+    let tangent: EcVec3 = old
+    if speed > 1.0e-12 {
+        let dir: EcVec3 = ec_v3_scale(slip, 1.0 / speed)
+        let denom: f64 = zc_effective(w.bodies[a], row.ra, dir) + zc_effective(w.bodies[b], row.rb, dir)
+        tangent = zc_madd(old, dir, -speed / denom)
+    }
+    let length: f64 = ec_v3_len(tangent)
+    if length > mu_s * lambda {
+        tangent = ec_v3_scale(tangent, mu_d * lambda / length)
+    }
+    let change: EcVec3 = ec_v3_sub(tangent, old)
+    if ec_v3_len_sq(change) > 0.0 { zc_apply(mut w, k, change) }
+    w.impulses[k] = zc_madd(tangent, n, lambda)
+}
+
+priv fn zc_solve(mut w: ZcWorld, kick: f64, bounce: f64, mu_s: f64, mu_d: f64) -> bool {
+    if !zc_contacts(mut w, kick, bounce) { return false }
+    zc_preload(mut w, kick)
+    for k in 0u64..w.used {
+        let impulse: EcVec3 = w.impulses[k]
+        zc_apply(mut w, k, impulse)
+    }
+    for pass in 0u64..8u64 {
+        for j in 0u64..w.used {
+            let k: u64 = if pass % 2u64 == 0u64 { j } else { w.used - 1u64 - j }
+            zc_pgs(mut w, k, mu_s, mu_d)
+        }
+    }
+    w.cached = w.used
+    for k in 0u64..w.used {
+        w.cache[k] = w.keys[k]
+        w.cached_j[k] = w.impulses[k]
+    }
+    true
+}
+
+// Split positional impulses change poses only. Recompute the world tensor
+// after each angular correction and query fresh geometry on each pass.
+priv fn zc_shift(mut b: ZcBody, r: EcVec3, impulse: EcVec3) {
+    if b.inv == 0.0 { return }
+    b.p = zc_madd(b.p, impulse, b.inv)
+    let turn: EcVec3 = ec_sym3_mul_v3(b.tensor, ec_v3_cross(r, impulse))
+    b.q = ec_quat_integrate(b.q, turn, 1.0)
+    zc_refresh(mut b)
+}
+
+priv fn zc_project(mut w: ZcWorld) {
+    for _pass in 0i32..96i32 {
+        let corrected: bool = false
+        for i in 0u64..w.parts {
+            let start: u64 = i + 1u64
+            for j in start..w.parts {
+                if !zc_pair(w, i, j) || !zc_near(w, i, j, 0.0) { continue }
+                let a: u64 = w.leaves[i].owner
+                let b: u64 = w.leaves[j].owner
+                let x: EcObb = zc_pose(w.bodies[a], w.leaves[i], 0.0)
+                let y: EcObb = zc_pose(w.bodies[b], w.leaves[j], 0.0)
+                let ax: ZcAxis = zc_separation(x, y)
+                if ax.gap >= -ZC_SLOP { continue }
+                let m: EcManifold = zc_manifold(x, y)
+                if m.count == 0u32 { continue }
+                let p: EcVec3 = ec_v3_zero()
+                let weight: f64 = 0.0
+                for k in 0u64..m.count.to_u64() {
+                    let depth: f64 = m.pts[k].penetration
+                    if depth > 0.0 {
+                        p = zc_madd(p, m.pts[k].point, depth)
+                        weight += depth
+                    }
+                }
+                if weight <= 0.0 { continue }
+                p = ec_v3_scale(p, 1.0 / weight)
+                let ra: EcVec3 = ec_v3_sub(p, w.bodies[a].p)
+                let rb: EcVec3 = ec_v3_sub(p, w.bodies[b].p)
+                let denom: f64 = zc_effective(w.bodies[a], ra, ax.n) + zc_effective(w.bodies[b], rb, ax.n)
+                let distance: f64 = zc_limit(-ax.gap - 0.5 * ZC_SLOP, 0.0, 0.1)
+                let impulse: EcVec3 = ec_v3_scale(ax.n, distance / denom)
+                zc_shift(mut w.bodies[a], ra, ec_v3_neg(impulse))
+                zc_shift(mut w.bodies[b], rb, impulse)
+                corrected = true
+            }
+        }
+        if !corrected { break }
+    }
+}
+
+priv fn zc_depth(w: ZcWorld) -> f64 {
+    let deepest: f64 = 0.0
+    for i in 0u64..w.parts {
+        let start: u64 = i + 1u64
+        for j in start..w.parts {
+            if !zc_pair(w, i, j) || !zc_near(w, i, j, 0.0) { continue }
+            let ax: ZcAxis = zc_gap_at(w.bodies[w.leaves[i].owner], w.leaves[i], w.bodies[w.leaves[j].owner], w.leaves[j], 0.0)
+            if -ax.gap > deepest { deepest = -ax.gap }
+        }
+    }
+    deepest
+}
+
+priv fn zc_drift(mut b: ZcBody, dt: f64) {
+    if b.inv == 0.0 { return }
+    b.p = zc_madd(b.p, b.v, dt)
+    if ec_v3_len_sq(b.spin) > 0.0 {
+        let local_spin: EcVec3 = ec_quat_rotate_inv(b.q, b.spin)
+        let angular: EcVec3 = ec_quat_rotate(b.q, ec_sym3_mul_v3(b.inertia, local_spin))
+        b.q = ec_quat_integrate(b.q, b.spin, dt)
+        zc_refresh(mut b)
+        b.spin = ec_sym3_mul_v3(b.tensor, angular)
+    }
+}
+
+priv fn zc_advance(mut w: ZcWorld, dt: f64, gravity: f64, bounce: f64, mu_s: f64, mu_d: f64) -> bool {
+    let kick: f64 = gravity * dt
+    for i in 0u64..w.count {
+        if w.bodies[i].inv > 0.0 { w.bodies[i].v.y -= kick }
+    }
+    if !zc_solve(mut w, kick, bounce, mu_s, mu_d) { return false }
+    let left: f64 = dt
+    for _event in 0i32..128i32 {
+        let t: f64 = zc_first_time(w, left)
+        if t <= 0.0 || !std.f64.is_finite(t) { return false }
+        for i in 0u64..w.count { zc_drift(mut w.bodies[i], t) }
+        left -= t
+        if left <= 0.0 { break }
+        w.hits += 1u32
+        // Previous impulses already acted during this time step.
+        w.cached = 0u64
+        if !zc_solve(mut w, 0.0, bounce, mu_s, mu_d) { return false }
+    }
+    if left > 0.0 { return false }
+    zc_project(mut w)
+    for i in 0u64..w.count {
+        if !ec_v3_is_finite(w.bodies[i].p) || !ec_quat_is_finite(w.bodies[i].q) || !ec_v3_is_finite(w.bodies[i].v)
+            || !ec_v3_is_finite(w.bodies[i].spin) || !ec_v3_is_finite(w.bodies[i].reaction) { return false }
+    }
+    zc_depth(w) < 0.002
+}
+
+// ABI layout in doubles: 8 header, 32 * 16 body, 64 * 8 brick, 128 * 11 warm.
+// Body = p.xyz, q.xyzw, v.xyz, spin.xyz, accumulated static impulse.xyz.
+// Brick = body, local center.xyz, half extents.xyz, kg. Parallel local axes.
+priv fn zc_read(s: [f64], i: u64) -> EcVec3 {
+    ec_vec3(s[i], s[i + 1u64], s[i + 2u64])
+}
+
+priv fn zc_write(mut s: [f64], i: u64, v: EcVec3) {
+    s[i] = v.x
+    s[i + 1u64] = v.y
+    s[i + 2u64] = v.z
+}
+
+priv fn zc_index(x: f64, bound: f64) -> bool {
+    x >= 0.0 && x < bound && std.f64.floor(x) == x
+}
+
+priv fn zc_header(s: [f64]) -> bool {
+    s.len() >= ZC_STATE_WORDS.to_u64() && s[0] == 26.0 && zc_index(s[1], 33.0)
+        && zc_index(s[2], 65.0) && zc_index(s[3], 129.0)
+}
+
+priv fn zc_valid_part(h: EcVec3, kg: f64) -> bool {
+    zc_thin(h) >= 0.0001 && ec_v3_len_sq(h) < 1.0e12 && kg >= 0.0 && kg <= 1.0e12
+}
+
+priv fn zc_load(s: [f64], mut w: ZcWorld) -> bool {
+    if !zc_header(s) { return false }
+    w.count = s[1].to_u64()
+    w.parts = s[2].to_u64()
+    w.cached = s[3].to_u64()
+    let found: [bool; 32] = [false; 32]
+    for i in 0u64..w.count {
+        let p: u64 = 8u64 + i * 16u64
+        let q: EcQuat = EcQuat { x: s[p + 3u64], y: s[p + 4u64], z: s[p + 5u64], w: s[p + 6u64] }
+        if !ec_quat_is_finite(q) { return false }
+        w.bodies[i].q = ec_quat_norm(q)
+        w.bodies[i].p = zc_read(s, p)
+        w.bodies[i].v = zc_read(s, p + 7u64)
+        w.bodies[i].spin = zc_read(s, p + 10u64)
+        w.bodies[i].reaction = zc_read(s, p + 13u64)
+        if !ec_v3_is_finite(w.bodies[i].p) || !ec_v3_is_finite(w.bodies[i].v)
+            || !ec_v3_is_finite(w.bodies[i].spin) || !ec_v3_is_finite(w.bodies[i].reaction) { return false }
+    }
+    for i in 0u64..w.parts {
+        let p: u64 = 520u64 + i * 8u64
+        if !zc_index(s[p], s[1]) { return false }
+        let id: u64 = s[p].to_u64()
+        let r: EcVec3 = zc_read(s, p + 1u64)
+        let h: EcVec3 = zc_read(s, p + 4u64)
+        let kg: f64 = s[p + 7u64]
+        if !zc_valid_part(h, kg) || !ec_v3_is_finite(r) { return false }
+        found[id] = true
+        w.leaves[i] = ZcLeaf { owner: id, local: r, half: h, reach: ec_v3_len(r) + ec_v3_len(h) }
+        w.bodies[id].mass += kg
+        let shift: EcSymMat3 = EcSymMat3 {
+            xx: kg * (r.y * r.y + r.z * r.z), yy: kg * (r.x * r.x + r.z * r.z),
+            zz: kg * (r.x * r.x + r.y * r.y), xy: -kg * r.x * r.y,
+            xz: -kg * r.x * r.z, yz: -kg * r.y * r.z,
+        }
+        let part: EcSymMat3 = ec_sym3_add(ec_box_inertia(kg, h.x, h.y, h.z), shift)
+        w.bodies[id].tensor = ec_sym3_add(w.bodies[id].tensor, part)
+    }
+    for i in 0u64..w.count {
+        if !found[i] { return false }
+        let kg: f64 = w.bodies[i].mass
+        if kg > 0.0 {
+            w.bodies[i].inv = 1.0 / kg
+            // Scale before inversion so tiny bricks do not hit an absolute
+            // determinant cutoff in the common cofactor inverse.
+            let t: EcSymMat3 = w.bodies[i].tensor
+            w.bodies[i].inertia = t
+            let scale: f64 = 1.0 / (t.xx + t.yy + t.zz)
+            let unit: EcSymMat3 = EcSymMat3 {
+                xx: t.xx * scale, yy: t.yy * scale, zz: t.zz * scale,
+                xy: t.xy * scale, xz: t.xz * scale, yz: t.yz * scale,
+            }
+            let inv: EcSymMat3 = ec_sym3_invert(unit)
+            if inv.xx <= 0.0 { return false }
+            w.bodies[i].local_inv = EcSymMat3 {
+                xx: inv.xx * scale, yy: inv.yy * scale, zz: inv.zz * scale,
+                xy: inv.xy * scale, xz: inv.xz * scale, yz: inv.yz * scale,
+            }
+            zc_refresh(mut w.bodies[i])
+        } else {
+            w.bodies[i].v = ec_v3_zero()
+            w.bodies[i].spin = ec_v3_zero()
+        }
+    }
+    for i in 0u64..w.cached {
+        let p: u64 = 1032u64 + i * 11u64
+        if !zc_index(s[p], s[2]) || !zc_index(s[p + 1u64], s[2]) { return false }
+        let seed: ZcSeed = ZcSeed {
+            a: s[p].to_u64(), b: s[p + 1u64].to_u64(), normal: zc_read(s, p + 2u64),
+            anchor: zc_read(s, p + 5u64),
+        }
+        w.cached_j[i] = zc_read(s, p + 8u64)
+        if !ec_v3_is_finite(seed.normal) || !ec_v3_is_finite(seed.anchor) || !ec_v3_is_finite(w.cached_j[i]) { return false }
+        w.cache[i] = seed
+    }
+    true
+}
+
+priv fn zc_store(w: ZcWorld, mut s: [f64]) {
+    s[3] = w.cached.to_f64()
+    s[4] = w.hits.to_f64()
+    for i in 0u64..w.count {
+        let p: u64 = 8u64 + i * 16u64
+        zc_write(mut s, p, w.bodies[i].p)
+        s[p + 3u64] = w.bodies[i].q.x
+        s[p + 4u64] = w.bodies[i].q.y
+        s[p + 5u64] = w.bodies[i].q.z
+        s[p + 6u64] = w.bodies[i].q.w
+        zc_write(mut s, p + 7u64, w.bodies[i].v)
+        zc_write(mut s, p + 10u64, w.bodies[i].spin)
+        zc_write(mut s, p + 13u64, w.bodies[i].reaction)
+    }
+    for i in 0u64..w.cached {
+        let p: u64 = 1032u64 + i * 11u64
+        let seed: ZcSeed = w.cache[i]
+        s[p] = seed.a.to_f64()
+        s[p + 1u64] = seed.b.to_f64()
+        zc_write(mut s, p + 2u64, seed.normal)
+        zc_write(mut s, p + 5u64, seed.anchor)
+        zc_write(mut s, p + 8u64, w.cached_j[i])
+    }
+}
+
+@export("eb_zc_state_words")
+pub fn eb_zc_state_words() -> u32 {
+    ZC_STATE_WORDS
+}
+
+pub fn zc_reset_impl(mut s: [f64]) -> u32 {
+    if s.len() < ZC_STATE_WORDS.to_u64() { return 0u32 }
+    for i in 0u64..8u64 { s[i] = 0.0 }
+    s[0] = 26.0
+    s[5] = 0.18
+    s[6] = 0.58
+    s[7] = 0.45
+    1u32
+}
+
+@export("eb_zc_reset")
+pub fn eb_zc_reset(mut s: [f64]) -> u32 {
+    zc_reset_impl(mut s)
+}
+
+pub fn zc_add_box_impl(mut s: [f64], x: f64, y: f64, z: f64, hx: f64, hy: f64, hz: f64,
+    kg: f64, vx: f64, vy: f64, vz: f64) -> i32 {
+    let h: EcVec3 = ec_vec3(hx, hy, hz)
+    let center: EcVec3 = ec_vec3(x, y, z)
+    let velocity: EcVec3 = ec_vec3(vx, vy, vz)
+    if !zc_header(s) || s[1] >= 32.0 || s[2] >= 64.0 || !zc_valid_part(h, kg)
+        || !ec_v3_is_finite(center) || !ec_v3_is_finite(velocity) { return -1 }
+    let id: u64 = s[1].to_u64()
+    let p: u64 = 8u64 + id * 16u64
+    let j: u64 = 520u64 + s[2].to_u64() * 8u64
+    zc_write(mut s, p, center)
+    zc_write(mut s, p + 3u64, ec_v3_zero())
+    s[p + 6u64] = 1.0
+    zc_write(mut s, p + 7u64, velocity)
+    zc_write(mut s, p + 10u64, ec_v3_zero())
+    zc_write(mut s, p + 13u64, ec_v3_zero())
+    s[j] = id.to_f64()
+    zc_write(mut s, j + 1u64, ec_v3_zero())
+    zc_write(mut s, j + 4u64, h)
+    s[j + 7u64] = kg
+    s[1] += 1.0
+    s[2] += 1.0
+    s[3] = 0.0
+    id.to_i32()
+}
+
+@export("eb_zc_add_box")
+pub fn eb_zc_add_box(mut s: [f64], x: f64, y: f64, z: f64, hx: f64, hy: f64, hz: f64,
+    kg: f64, vx: f64, vy: f64, vz: f64) -> i32 {
+    zc_add_box_impl(mut s, x, y, z, hx, hy, hz, kg, vx, vy, vz)
+}
+
+// Append a parallel brick relative to the CURRENT local COM. Recenter
+// existing leaves without moving any world vertex or changing its velocity.
+@export("eb_zc_attach")
+pub fn eb_zc_attach(mut s: [f64], id: u32, x: f64, y: f64, z: f64,
+    hx: f64, hy: f64, hz: f64, kg: f64) -> u32 {
+    let h: EcVec3 = ec_vec3(hx, hy, hz)
+    let r: EcVec3 = ec_vec3(x, y, z)
+    if !zc_header(s) || id.to_f64() >= s[1] || s[2] >= 64.0 || !zc_valid_part(h, kg)
+        || !ec_v3_is_finite(r) { return 0u32 }
+    let count: u64 = s[2].to_u64()
+    let old: f64 = 0.0
+    for i in 0u64..count {
+        let j: u64 = 520u64 + i * 8u64
+        if s[j] == id.to_f64() { old += s[j + 7u64] }
+    }
+    if (old == 0.0) != (kg == 0.0) { return 0u32 }
+    let shift: EcVec3 = if kg > 0.0 { ec_v3_scale(r, kg / (old + kg)) } else { ec_v3_zero() }
+    let p: u64 = 8u64 + id.to_u64() * 16u64
+    let q: EcQuat = EcQuat { x: s[p + 3u64], y: s[p + 4u64], z: s[p + 5u64], w: s[p + 6u64] }
+    let delta: EcVec3 = ec_quat_rotate(ec_quat_norm(q), shift)
+    let center: EcVec3 = ec_v3_add(zc_read(s, p), delta)
+    let velocity: EcVec3 = ec_v3_add(zc_read(s, p + 7u64), ec_v3_cross(zc_read(s, p + 10u64), delta))
+    zc_write(mut s, p, center)
+    zc_write(mut s, p + 7u64, velocity)
+    for i in 0u64..count {
+        let j: u64 = 520u64 + i * 8u64
+        if s[j] == id.to_f64() {
+            let local: EcVec3 = ec_v3_sub(zc_read(s, j + 1u64), shift)
+            zc_write(mut s, j + 1u64, local)
+        }
+    }
+    let next: u64 = 520u64 + count * 8u64
+    s[next] = id.to_f64()
+    zc_write(mut s, next + 1u64, ec_v3_sub(r, shift))
+    zc_write(mut s, next + 4u64, h)
+    s[next + 7u64] = kg
+    s[2] += 1.0
+    s[3] = 0.0
+    1u32
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn zc_step_impl(mut s: [f64], dt: f64, gravity: f64) -> u32 {
+    if !(dt > 0.0 && dt <= 1.0) || !std.f64.is_finite(gravity) || !zc_header(s) { return 0u32 }
+    if !(s[5] >= 0.0 && s[5] <= 1.0 && s[6] >= s[7] && s[7] >= 0.0 && std.f64.is_finite(s[6])) { return 0u32 }
+    let w: ZcWorld = zc_world()
+    if !zc_load(s, mut w) { return 0u32 }
+    if !zc_advance(mut w, dt, gravity, s[5], s[6], s[7]) { return 0u32 }
+    zc_store(w, mut s)
+    1u32
+}
+
+@export("eb_zc_step")
+pub fn eb_zc_step(mut s: [f64], dt: f64, gravity: f64) -> u32 {
+    zc_step_impl(mut s, dt, gravity)
+}
+
+pub fn zc_max_penetration_impl(s: [f64]) -> f64 {
+    let w: ZcWorld = zc_world()
+    if !zc_load(s, mut w) { return -1.0 }
+    zc_depth(w)
+}
+
+@export("eb_zc_max_penetration")
+pub fn eb_zc_max_penetration(s: [f64]) -> f64 {
+    zc_max_penetration_impl(s)
+}
+
+priv fn zc_projectile_proof() -> bool {
+    let s: [f64; 2440] = [0.0; 2440]
+    if zc_reset_impl(mut s) != 1u32 { return false }
+    if zc_add_box_impl(mut s, 0.0, 0.0, 0.0, 0.25, 4.0, 4.0, 0.0, 0.0, 0.0, 0.0) != 0 { return false }
+    if zc_add_box_impl(mut s, -2.0, 0.0, 0.0, 0.1, 0.1, 0.1, 1.0, 120.0, 0.0, 0.0) != 1 { return false }
+    // Both endpoints of the unconstrained 4-stud flight are clear.
+    if zc_step_impl(mut s, 1.0 / 30.0, 0.0) != 1u32 { return false }
+    let depth: f64 = zc_max_penetration_impl(s)
+    s[4] >= 1.0 && s[24] <= -0.349 && s[24] > -2.0 && s[31] < -1.0
+        && std.f64.abs(s[21] + s[31] - 120.0) < 1.0e-7 && depth >= 0.0 && depth < 0.002
+}
+
+@export("eb_zc_verify_no_tunneling")
+pub fn eb_zc_verify_no_tunneling() -> u32 {
+    if zc_projectile_proof() { 1u32 } else { 0u32 }
+}
+
+test "zc stack of twelve at one Earth gravity, 300 steps and all poses finite" {
+    let s: [f64; 2440] = [0.0; 2440]
+    assert eb_zc_reset(mut s) == 1u32
+    assert eb_zc_add_box(mut s, 0.0, -0.25, 0.0, 3.0, 0.25, 3.0, 0.0, 0.0, 0.0, 0.0) == 0
+    for i in 0i32..12i32 {
+        assert eb_zc_add_box(mut s, 0.0, i.to_f64() + 0.5, 0.0, 0.5, 0.5, 0.5, 1.0, 0.0, 0.0, 0.0) == i + 1
+    }
+    let worst: f64 = 0.0
+    for _step in 0i32..300i32 {
+        assert eb_zc_step(mut s, 1.0 / 120.0, ZC_ONE_G) == 1u32
+        let peak: f64 = eb_zc_max_penetration(s)
+        assert peak >= 0.0
+        if peak > worst { worst = peak }
+        for i in 0u64..12u64 {
+            let p: u64 = 24u64 + 16u64 * i
+            for j in 0u64..13u64 { assert std.f64.is_finite(s[p + j]) }
+            assert std.f64.abs(s[p + 1u64] - (i.to_f64() + 0.5)) < 0.025
+            assert std.f64.abs(s[p]) + std.f64.abs(s[p + 2u64]) < 0.01
+        }
+    }
+    assert worst < 0.002
+    assert s[3] == 48.0
+    assert std.f64.abs(s[22] + 12.0 * ZC_ONE_G * 2.5) < 0.01
+}
+
+test "zc 120 studs per second through-and-out sweep against a half-stud wall" {
+    assert eb_zc_verify_no_tunneling() == 1u32
+}
+
+test "zc two multi-brick chunks at plus and minus 25 exchange momentum then hit a static facade" {
+    let s: [f64; 2440] = [0.0; 2440]
+    assert eb_zc_reset(mut s) == 1u32
+    assert eb_zc_add_box(mut s, -2.5, 0.0, 0.0, 0.5, 1.0, 1.0, 30.0, 25.0, 0.0, 0.0) == 0
+    assert eb_zc_attach(mut s, 0u32, 1.0, 0.0, 0.0, 0.5, 1.0, 1.0, 30.0) == 1u32
+    assert eb_zc_add_box(mut s, 1.5, 0.0, 0.0, 0.5, 1.0, 1.0, 10.0, -25.0, 0.0, 0.0) == 1
+    assert eb_zc_attach(mut s, 1u32, 1.0, 0.0, 0.0, 0.5, 1.0, 1.0, 10.0) == 1u32
+    assert eb_zc_add_box(mut s, 4.5, 0.0, 0.0, 0.5, 8.0, 8.0, 0.0, 0.0, 0.0, 0.0) == 2
+    let exchanged: bool = false
+    for _step in 0i32..20i32 {
+        assert eb_zc_step(mut s, 1.0 / 120.0, 0.0) == 1u32
+        let depth: f64 = eb_zc_max_penetration(s)
+        assert depth >= 0.0 && depth < 0.005
+        assert s[8] < s[24] && s[24] < 4.0 && s[40] == 4.5
+        let px: f64 = 60.0 * s[15] + 20.0 * s[31]
+        if s[31] > 1.0 && s[53] == 0.0 {
+            assert std.f64.abs(px - 1000.0) < 1.0e-7
+            exchanged = true
+        }
+        // The fixed support takes up the missing momentum after impact.
+        assert std.f64.abs(px + s[53] - 1000.0) < 1.0e-6
+        assert std.f64.abs(60.0 * s[16] + 20.0 * s[32] + s[54]) < 1.0e-6
+        assert std.f64.abs(60.0 * s[17] + 20.0 * s[33] + s[55]) < 1.0e-6
+    }
+    assert exchanged && s[53] > 10.0 && s[31] < 0.0
+}
+
+test "zc clipped rotated octagon, skew edge witnesses and edge-only separation" {
+    let a: EcObb = ec_obb_from_pose(ec_v3_zero(), ec_quat_id(), 1.0, 1.0, 1.0)
+    let yaw: EcQuat = ec_quat_from_axis_angle(ec_vec3(0.0, 1.0, 0.0), std.f64.PI / 4.0)
+    let b: EcObb = ec_obb_from_pose(ec_vec3(0.0, 1.9, 0.0), yaw, 1.0, 1.0, 1.0)
+    let patch: EcManifold = zc_manifold(a, b)
+    assert patch.count == 4u32 && patch.normal.y > 0.99999
+    for i in 0u64..4u64 {
+        assert std.f64.abs(patch.pts[i].penetration - 0.1) < 1.0e-10
+        assert std.f64.abs(patch.pts[i].point.y - 0.95) < 1.0e-10
+        assert std.f64.abs(patch.pts[i].point.x) <= 1.000001 && std.f64.abs(patch.pts[i].point.z) <= 1.000001
+    }
+    let q: EcQuat = ec_quat_from_axis_angle(ec_vec3(1.0, 1.0, 1.0), std.f64.PI / 3.0)
+    let rod: EcObb = ec_obb_from_pose(ec_v3_zero(), ec_quat_id(), 2.0, 0.1, 0.1)
+    let skew: EcObb = ec_obb_from_pose(ec_vec3(0.0, 0.11, 0.22), q, 2.0, 0.1, 0.1)
+    let edge: EcManifold = zc_manifold(rod, skew)
+    assert edge.count == 1u32 && edge.axis_idx == 6
+    assert std.f64.abs(edge.max_pen - 0.05 / std.f64.sqrt(5.0)) < 1.0e-10
+    let witness: EcVec3 = ec_v3_sub(edge.pts[0].point_a, edge.pts[0].point_b)
+    assert ec_v3_len(zc_madd(witness, edge.normal, -edge.max_pen)) < 1.0e-9
+    let clear: EcObb = ec_obb_from_pose(ec_vec3(0.0, 0.13, 0.26), q, 2.0, 0.1, 0.1)
+    let miss: EcManifold = zc_manifold(rod, clear)
+    assert miss.count == 0u32
+}
+
+test "zc split projection removes initial overlap without kinetic energy and rejects short buffers" {
+    let short: [f64; 1] = [42.0; 1]
+    assert eb_zc_reset(mut short) == 0u32 && short[0] == 42.0
+    let s: [f64; 2440] = [0.0; 2440]
+    assert eb_zc_reset(mut s) == 1u32
+    assert eb_zc_add_box(mut s, 0.0, -0.25, 0.0, 3.0, 0.25, 3.0, 0.0, 0.0, 0.0, 0.0) == 0
+    assert eb_zc_add_box(mut s, 0.0, 0.4, 0.0, 0.5, 0.5, 0.5, 2.0, 0.0, 0.0, 0.0) == 1
+    assert eb_zc_max_penetration(s) > 0.09
+    assert eb_zc_step(mut s, 0.01, 0.0) == 1u32
+    assert s[25] > 0.499 && s[32] == 0.0 && s[34] == 0.0 && s[36] == 0.0
+}
+
+test "zc rotational CCD sees a tumbling slab even when both endpoint poses clear the floor" {
+    let a: ZcBody = zc_empty_body()
+    let b: ZcBody = zc_empty_body()
+    a.p.y = -0.25
+    b.p.y = 1.0
+    b.spin.z = std.f64.PI
+    let floor: ZcLeaf = ZcLeaf { owner: 0u64, local: ec_v3_zero(), half: ec_vec3(5.0, 0.25, 5.0), reach: 7.1 }
+    let slab: ZcLeaf = ZcLeaf { owner: 1u64, local: ec_v3_zero(), half: ec_vec3(2.0, 0.1, 0.2), reach: 2.02 }
+    let p: ZcAxis = zc_gap_at(a, floor, b, slab, 0.0)
+    let q: ZcAxis = zc_gap_at(a, floor, b, slab, 1.0)
+    assert p.gap > 0.89 && q.gap > 0.89
+    let toi: f64 = zc_toi(a, floor, b, slab, 1.0)
+    let hit: ZcAxis = zc_gap_at(a, floor, b, slab, toi)
+    assert toi > 0.1 && toi < 0.2 && std.f64.abs(hit.gap) <= ZC_SKIN
+}
+
+test "zc end-of-frame impact, Coulomb bound, and rejected steps leave caller pose intact" {
+    let s: [f64; 2440] = [0.0; 2440]
+    assert eb_zc_reset(mut s) == 1u32
+    assert eb_zc_add_box(mut s, 0.0, -0.25, 0.0, 4.0, 0.25, 4.0, 0.0, 0.0, 0.0, 0.0) == 0
+    assert eb_zc_add_box(mut s, 0.0, 1.5, 0.0, 0.5, 0.5, 0.5, 1.0, 0.0, -10.0, 0.0) == 1
+    assert eb_zc_step(mut s, 0.1, 0.0) == 1u32
+    assert s[32] > 1.79 && s[25] >= 0.5
+    assert eb_zc_reset(mut s) == 1u32
+    assert eb_zc_add_box(mut s, 0.0, -0.25, 0.0, 4.0, 0.25, 4.0, 0.0, 0.0, 0.0, 0.0) == 0
+    assert eb_zc_add_box(mut s, 0.0, 0.5, 0.0, 0.5, 0.5, 0.5, 1.0, 10.0, 0.0, 0.0) == 1
+    assert eb_zc_step(mut s, 0.001, 100.0) == 1u32
+    assert s[31] < 10.0 && s[31] > 9.9 && s[21] > 0.0
+    assert ec_v3_len(ec_vec3(s[21], 0.0, s[23])) <= -s[6] * s[22] + 1.0e-9
+    let before: f64 = s[24]
+    assert eb_zc_step(mut s, -0.1, 0.0) == 0u32 && s[24] == before
+}

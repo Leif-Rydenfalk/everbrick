@@ -1,0 +1,289 @@
+namespace everbrick
+
+test "packed identities preserve high bits" {
+    assert eb_engine_version() == 300u32
+    assert part(65535, 63, 3, 255) == 4294967295
+    assert part(65536, 0, 0, 0) == 0
+    assert part(1, 64, 0, 0) == 0
+}
+
+test "orientation and collision" {
+    assert profile(1, 0.25, 0.0) == profile(2, 0.75, 0.0)
+    assert profile(3, 0.0, 1.0) == 1.2
+    assert impulse(-4.0, 2.0, 0.5, 10.0) == 3.0
+    assert impulse(-1.0, 1.0, 0.5, 0.2) == 0.2
+    assert impulse(1.0, 1.0, 0.5, 1.0) == 0.0
+}
+
+test "replay and protected floor" {
+    assert edit(0, 1, 256, 0, 44) == 1
+    assert edit(1, 1, 256, 0, 44) == 2
+    assert edit(1, 3, 256, 0, 44) == 3
+    assert edit(1, 2, 255, 0, 44) == 0
+    assert edit(1, 2, 256, 44, 44) == 0
+    assert edit(4294967295, 1, 256, 0, 44) == 2
+}
+
+test "running bond and visibility" {
+    assert bond(6, 1) == 3
+    assert bond(1, 1) == 1
+    assert batch(37, 6) == 0
+    assert batch(4, 6) == 3
+}
+
+test "concurrent edits converge" {
+    assert newer(2, 1, 2, 3) == 0
+    assert newer(2, 3, 2, 1) == 1
+    assert newer(2, 3, 2, 3) == 0
+    assert newer(3, 1, 2, 3) == 1
+    assert extent(-1.0, 0.0, 0.0, 1.5, 0.6, 0.5) == 1.5
+}
+
+test "oriented collision uses width and thin side, never just radius" {
+    let pair: [f64; 32] = [1.75, 0.0, 0.0, 1.5, 0.6, 0.5, 1.5, 0.6, 0.5,
+        1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+        0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0]
+    assert contact(mut pair) == 1
+    assert pair[30] == 0.25
+    assert pair[27] == 1.0
+    pair[0] = 2.1
+    assert contact(mut pair) == 0
+}
+
+test "deterministic math, regions and terrain height" {
+    let h1: u32 = eb_hashi(12, 34, 56, 3939)
+    let h2: u32 = eb_hashi(12, 34, 56, 3939)
+    assert h1 == h2
+    assert h1 != eb_hashi(12, 34, 57, 3939)
+    let n: f64 = eb_noise2(1.25, -3.5, 7, 3939)
+    assert n >= -1.0 && n <= 1.0
+    let y0: i32 = eb_height_at(16.0, 16.0, 3939)
+    assert y0 == 34
+    let reg_out: [f64; 12] = [0.0; 12]
+    assert eb_region_at(0.0, 0.0, 3939, mut reg_out) == 1u32
+    assert reg_out[2] == 0.0
+    assert eb_mat_ramp(44u32) == 1u32
+    assert eb_mat_ramp(47u32) == 4u32
+    assert eb_mat_ramp(1u32) == 0u32
+}
+
+test "chunk generation, running bond courses, raycast and brick mesher" {
+    let d: Vec<u8> = Vec.filled(25600u64, 0u8)
+    let hm: Vec<u8> = Vec.filled(256u64, 0u8)
+    let th: Vec<u8> = Vec.filled(256u64, 0u8)
+    let top: Vec<u8> = Vec.filled(256u64, 0u8)
+    let bond_out: Vec<u8> = Vec.filled(256u64, 0u8)
+
+    assert eb_gen_chunk(0, 1, 3939, mut d.items.slice_mut(0u64, 25600u64), mut hm.items.slice_mut(0u64, 256u64), mut th.items.slice_mut(0u64, 256u64), mut top.items.slice_mut(0u64, 256u64)) == 1u32
+    assert d[0] == ID_BEDROCK
+    assert top[0] >= 30u8
+
+    assert eb_courses(0, 1, d.view_of(), top.view_of(), mut bond_out.items.slice_mut(0u64, 256u64)) == 1u32
+
+    // Ray straight down hits the top surface
+    let ray_out: [f64; 8] = [0.0; 8]
+    assert eb_ray_chunk(8.5, 90.0, 24.5, 0.0, -1.0, 0.0, 100.0, 0, 1, d.view_of(), mut ray_out) == 1u32
+    assert ray_out[3] > 0.0
+
+    // Mesh the generated chunk with a 1-cell solid border
+    let max_t: i32 = 0
+    for i in 0u64..256u64 {
+        if top[i].to_i32() > max_t { max_t = top[i].to_i32() }
+    }
+    let pad_len: u64 = 324u64 * (max_t + 4).to_u64()
+    let pad: Vec<u8> = Vec.filled(pad_len, 0u8)
+    let pt: Vec<u8> = Vec.filled(324u64, max_t.to_u8())
+    for i in 0u64..324u64 { pad[i] = ID_BEDROCK }
+    for z in 0i32..16i32 {
+        for x in 0i32..16i32 {
+            let k: u64 = (z * 16 + x).to_u64()
+            let o: u64 = ((z + 1) * 18 + (x + 1)).to_u64()
+            pt[o] = top[k]
+            for y in 0i32..=max_t {
+                pad[((y + 1) * 324).to_u64() + o] = d[(y * 256).to_u64() + k]
+            }
+        }
+    }
+
+    let max_v: u64 = 16384u64
+    let pos: Vec<f32> = Vec.filled(max_v * 3u64, 0.0f32)
+    let nrm: Vec<i8> = Vec.filled(max_v * 3u64, 0i8)
+    let col: Vec<f32> = Vec.filled(max_v * 3u64, 0.0f32)
+    let aux: Vec<f32> = Vec.filled(max_v * 2u64, 0.0f32)
+    let bnd: Vec<u8> = Vec.filled(max_v, 0u8)
+    let idx: Vec<u32> = Vec.filled(max_v * 2u64, 0u32)
+    let studs: Vec<f32> = Vec.filled(4096u64 * 5u64, 0.0f32)
+    let counts: [u32; 4] = [0u32; 4]
+
+    assert eb_mesh_chunk(
+        0, 1, 3939, max_t,
+        pad.view_of(), pt.view_of(), top.view_of(), bond_out.view_of(),
+        mut pos.items.slice_mut(0u64, max_v * 3u64),
+        mut nrm.items.slice_mut(0u64, max_v * 3u64),
+        mut col.items.slice_mut(0u64, max_v * 3u64),
+        mut aux.items.slice_mut(0u64, max_v * 2u64),
+        mut bnd.items.slice_mut(0u64, max_v),
+        mut idx.items.slice_mut(0u64, max_v * 2u64),
+        mut studs.items.slice_mut(0u64, 4096u64 * 5u64),
+        mut counts,
+    ) == 1u32
+    assert counts[0] > 0u32
+    assert counts[1] > 0u32
+    assert counts[3] == 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_physics_check(mut bodies: [f64], mut impacts: [f64], mut stats: [u32]) -> u32 {
+    let ok1: u32 = integrate_body_impl(mut bodies, 0u32, 0.016, 24.0)
+    let ok2: u32 = solve_loose_batch_impl(mut bodies, 2u32, mut impacts, mut stats)
+    ok1 & ok2
+}
+
+test "zero-alloc rigid-body broadphase, SAT collision, and impulse separation" {
+    let bodies: [f64; 48] = [0.0; 48]
+    // Body 0 at (0, 5, 0) moving +X toward Body 1
+    bodies[0] = 0.0; bodies[1] = 5.0; bodies[2] = 0.0
+    bodies[6] = 1.0
+    bodies[7] = 4.0
+    bodies[13] = 0.5; bodies[14] = 0.6; bodies[15] = 0.5
+    bodies[16] = 1.0; bodies[17] = 0.95; bodies[18] = 0.3; bodies[19] = 0.6
+    // Body 1 at (0.8, 5, 0) stationary
+    bodies[24] = 0.8; bodies[25] = 5.0; bodies[26] = 0.0
+    bodies[30] = 1.0
+    bodies[37] = 0.5; bodies[38] = 0.6; bodies[39] = 0.5
+    bodies[40] = 1.0; bodies[41] = 0.95; bodies[42] = 0.3; bodies[43] = 0.6
+
+    let impacts: [f64; 20] = [0.0; 20]
+    let stats: [u32; 3] = [0u32; 3]
+    assert zero_alloc_physics_check(mut bodies, mut impacts, mut stats) == 1u32
+    assert stats[0] >= 1u32
+    assert stats[1] == 1u32
+    assert stats[2] == 1u32
+    // Body 1 gained positive X velocity from the collision impulse
+    assert bodies[31] > 1.0
+    // Body 0 slowed down
+    assert bodies[7] < 3.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_rules_check(parts: [i32], mut mask: [u8], mut out: [f64]) -> u32 {
+    let kept: u32 = connected_mask_impl(parts, 3u32, 0u32, mut mask)
+    let ok: u32 = rig_stats_impl(parts, 3u32, mut out)
+    if ok == 1u32 { kept } else { 0u32 }
+}
+
+test "zero-alloc brick assembly connectivity and rig stats" {
+    // Part 0: seat at (0, 1, 0) size 2x4x2, fn=2 (seat), den=30
+    // Part 1: plate at (0, 0, 0) size 2x1x4, fn=0 (hull), den=50 (touching seat from below)
+    // Part 2: disconnected brick at (10, 0, 10) size 2x3x2, fn=0 (hull), den=50
+    let parts: [i32; 36] = [
+        0, 1, 0, 2, 4, 2, 2, 4, 2, 0, 2, 30 << 8,
+        0, 0, 0, 2, 1, 4, 2, 1, 4, 0, 0, 50 << 8,
+        10, 0, 10, 2, 3, 2, 2, 3, 2, 0, 0, 50 << 8,
+    ]
+    let mask: [u8; 3] = [0u8; 3]
+    let out: [f64; 24] = [0.0; 24]
+    let kept: u32 = zero_alloc_rules_check(parts, mut mask, mut out)
+    assert kept == 2u32
+    assert mask[0] == 1u8
+    assert mask[1] == 1u8
+    assert mask[2] == 0u8
+    assert out[16] == 1.0
+    assert out[0] > 1.0
+    assert eb_parts_overlap(0, 0, 0, 2, 3, 2, 1, 0, 1, 2, 3, 2) == 1u32
+    assert eb_parts_overlap(0, 0, 0, 2, 3, 2, 2, 0, 0, 2, 3, 2) == 0u32
+    assert eb_parts_touching(0, 0, 0, 2, 3, 2, 2, 0, 0, 2, 3, 2) == 1u32
+}
+
+test "ray box slab intersection" {
+    let out: [f64; 4] = [0.0; 4]
+    assert eb_ray_box(-5.0, 0.5, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0, mut out) == 1u32
+    assert out[0] == 5.0
+    assert out[1] == -1.0
+    assert eb_ray_box(-5.0, 5.0, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0, mut out) == 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_catalog_sdf_check(mut spec: [i32], mut aabb: [f64], mut boxes: [f64], mut ports: [f64]) -> u32 {
+    let ok: u32 = catalog_resolve_impl(3307u32, 0u32, mut spec)
+    let box_cnt: u32 = part_bounds_hull_impl(spec[0].to_u32(), spec[1], spec[2], spec[3], spec[4], spec[5], mut aabb, mut boxes)
+    let port_cnt: u32 = part_ports_impl(spec[0].to_u32(), spec[1], spec[2], spec[3], spec[4], spec[5], mut ports)
+    let sd: f64 = part_sdf_impl(spec[0].to_u32(), spec[1], spec[2], spec[3], spec[4], spec[5], 0.0, -0.5, 0.0)
+    if ok == 1u32 && box_cnt >= 3u32 && port_cnt > 0u32 && sd > 0.0 { 1u32 } else { 0u32 }
+}
+
+test "zero-alloc 25k catalog SDF, concave arch hull, and ports" {
+    let spec: [i32; 8] = [0; 8]
+    let aabb: [f64; 6] = [0.0; 6]
+    let boxes: [f64; 56] = [0.0; 56]
+    let ports: [f64; 512] = [0.0; 512]
+    assert zero_alloc_catalog_sdf_check(mut spec, mut aabb, mut boxes, mut ports) == 1u32
+    assert spec[0] == 7
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_joints_check(mut bodies: [f64], mut joints: [f64], mut broken: [u32], mut stats: [u32]) -> u32 {
+    solve_joints_batch_impl(mut bodies, 2u32, mut joints, 1u32, 0.016, 6u32, mut broken, mut stats)
+}
+
+test "zero-alloc Technic gear ratio torque transfer in Blood" {
+    let bodies: [f64; 48] = [0.0; 48]
+    // Body 0: 8T pinion spinning at +6 rad/s around Z
+    bodies[6] = 1.0
+    bodies[12] = 6.0
+    bodies[13] = 0.5; bodies[14] = 0.5; bodies[15] = 0.2; bodies[16] = 1.0; bodies[17] = 0.7
+    // Body 1: 24T gear initially at rest
+    bodies[24] = 2.0
+    bodies[30] = 1.0
+    bodies[37] = 1.5; bodies[38] = 1.5; bodies[39] = 0.2; bodies[40] = 3.0; bodies[41] = 2.1
+
+    let joints: [f64; 20] = [0.0; 20]
+    joints[0] = 0.0
+    joints[1] = 1.0
+    joints[10] = 1.0
+    joints[13] = 1.0
+    joints[14] = 5.0
+    joints[15] = 8.0
+    joints[16] = 24.0
+    joints[17] = 1.0
+
+    let broken: [u32; 4] = [0u32; 4]
+    let stats: [u32; 3] = [0u32; 3]
+    assert zero_alloc_joints_check(mut bodies, mut joints, mut broken, mut stats) == 1u32
+    // Verify opposite spin & gear mesh coupling
+    assert bodies[36] < -0.1
+    assert broken[0] == 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_vitruvian_plan_check(mut plan: [i32]) -> u32 {
+    vitruvian_district_plan_impl(-1, 1, 3939, mut plan)
+}
+
+test "zero-alloc Vitruvian city district planner preserves plaza and places all 4 styles" {
+    let plan: [i32; 6] = [0; 6]
+    // Plaza (0, 0) and showcase (1, 1) must remain untouched
+    assert eb_vitruvian_district_plan(0, 0, 3939, mut plan) == 0u32
+    assert eb_vitruvian_district_plan(1, 1, 3939, mut plan) == 0u32
+    // Outer ring city lots expose all 4 Vitruvian styles
+    assert zero_alloc_vitruvian_plan_check(mut plan) == 1u32
+    assert plan[1] == 2
+    assert eb_vitruvian_district_plan(1, -1, 3939, mut plan) == 1u32
+    assert plan[1] == 3
+    assert eb_vitruvian_district_plan(-2, 0, 3939, mut plan) == 1u32
+    assert plan[1] == 4
+    assert eb_vitruvian_district_plan(0, 2, 3939, mut plan) == 1u32
+    assert plan[1] == 1
+    // Combined generator populates LEGO masonry for landmark lot
+    let vox: Vec<u8> = Vec.filled(VB_CELLS, 0u8)
+    let st: [u32; 4] = [0u32; 4]
+    let sty: u32 = eb_gen_vitruvian_district(
+        -1, 1, 3939, 0u32,
+        mut vox.items.slice_mut(0u64, VB_CELLS),
+        mut st,
+        mut plan,
+    )
+    assert sty == 2u32
+    assert st[0] > 1000u32
+}

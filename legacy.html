@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Everbrick v4.6</title>
+<!-- Everbrick v4.6 (1:1 Brick LOD-0 upgrade on Everbrick v4.5 Mega-World) -->
+<meta name="claude:search" content="Everbrick is an open-world brick building game in 3D. Players smash and place bricks, snap parts into vehicles at a workbench, and fight, fly, mine and take jobs across an endless generated world. What each part does is worked out from its shape, place and colour. Bright glossy plastic look; a sandbox, vehicle builder and action adventure.">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#14242a">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lilita+One&family=Rubik:wght@400;500;700&display=swap"><link rel="stylesheet" href="style.css">
+<style>
+html,body{height:100dvh;overscroll-behavior:none;touch-action:none}
+#c{touch-action:none;-webkit-user-select:none;user-select:none}
+/* Pro Workbench: 7 tabs, 16-Material Dock, Live Mode & Structural Stress Badges */
+#btabs{overflow-x:auto;scrollbar-width:thin;padding-bottom:2px}
+#btabs button{flex:0 0 auto;padding:7px 9px;font-size:12px;white-space:nowrap}
+.eb-pro-badges{display:flex;flex-direction:column;gap:5px;margin-bottom:8px}
+.eb-mode-pill{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:7px 10px;border-radius:9px;color:#fff;font:700 12.5px/1.15 Rubik,sans-serif;box-shadow:inset 0 -2px 0 #0004}
+.eb-mode-pill small{font-weight:500;font-size:11px;opacity:.92;text-transform:capitalize}
+.eb-stress-pill{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 9px;border-radius:8px;font:700 11.5px/1.2 Rubik,sans-serif;border:1.5px solid transparent}
+.eb-stress-pill.safe{background:#e4f7e7;color:#145a28;border-color:#7bc52e88}
+.eb-stress-pill.warn{background:#fff4d4;color:#7a4d00;border-color:#f0801f88}
+.eb-stress-pill.crush{background:#ffe0dc;color:#a8160c;border-color:#d8402b;animation:eb-pulse 1.1s infinite alternate}
+.eb-stress-pill small{font-weight:600;opacity:.85;white-space:nowrap}
+@keyframes eb-pulse{from{box-shadow:0 0 0 0 #d8402b55}to{box-shadow:0 0 0 5px #d8402b00}}
+.eb-mini-telem{display:flex;flex-wrap:wrap;gap:4px;font-size:11px;font-weight:600;color:#274049}
+.eb-mini-telem span{background:#e9e1cf;padding:2px 6px;border-radius:5px;font-variant-numeric:tabular-nums}
+.eb-xray-card{background:#12242c;color:#e7f4f7;border-radius:9px;padding:7px 8px;border:1.5px solid #285666;display:flex;flex-direction:column;gap:5px}
+.eb-xray-hdr{display:flex;justify-content:space-between;align-items:center;font:700 11.5px/1.1 Rubik,sans-serif;color:#ffe08a}
+.eb-xray-hdr span{font-size:10px;font-weight:600;color:#8ad7e8;text-transform:uppercase;letter-spacing:.04em}
+.eb-xray-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:4px;font:600 10.5px/1.2 Rubik,sans-serif}
+.eb-xray-grid span{background:#1c3540;padding:3px 6px;border-radius:6px;color:#b8d2da;font-variant-numeric:tabular-nums}
+.eb-xray-grid span.on{background:#184a3d;color:#aef7d0}
+.eb-xray-grid span.warn{background:#4a3918;color:#ffe08a}
+.eb-xray-grid span.bad{background:#5c1d18;color:#ffb4a8}
+.eb-xray-hints{font:500 10.8px/1.3 Rubik,sans-serif;color:#d6edf2;border-top:1px solid #ffffff1c;padding-top:4px;display:flex;flex-direction:column;gap:2px}
+.eb-starter-bar{background:#f3ecdc;border:1.5px solid #14242a22;border-radius:9px;padding:7px 8px;margin-bottom:8px;display:flex;flex-direction:column;gap:5px}
+.eb-starter-bar b{font:700 11px/1.1 Rubik,sans-serif;text-transform:uppercase;letter-spacing:.04em;color:#3d5057}
+.eb-starter-btns{display:grid;grid-template-columns:repeat(3,1fr);gap:5px}
+.eb-starter-btns button{min-height:36px;padding:5px 6px;font-size:11px;font-weight:700;line-height:1.15;background:#14242a;color:#ffe08a;border-radius:7px;box-shadow:none}
+.eb-starter-btns button:hover{background:#0f7f84;color:#fff}
+.eb-part-sec{font:700 11px/1.1 Rubik,sans-serif;text-transform:uppercase;letter-spacing:.05em;color:#51636a;margin:8px 0 5px}
+#vflight .vf-emg{background:#ffffff16;color:#d9f3f8;padding:2px 6px;border-radius:6px;font-size:11px;font-variant-numeric:tabular-nums}
+#vflight .vf-emg.warn{background:#f0801f44;color:#ffe08a}
+#vflight .vf-planet{background:#342168;color:#d9ccff;padding:2px 8px;border-radius:6px;font-weight:700;font-variant-numeric:tabular-nums}
+#bmat{grid-column:1/-1;display:flex;align-items:center;gap:6px;overflow-x:auto;padding:2px 0}
+.eb-mat-lbl{display:flex;align-items:center;gap:6px;font:700 12px/1 Rubik,sans-serif;color:var(--ink);flex:0 0 auto}
+#bmat-sel{min-height:36px;padding:5px 9px;border-radius:8px;border:1.5px solid #14242a33;background:#fff;color:var(--ink);font:600 12.5px/1.1 Rubik,sans-serif;max-width:250px}
+#bmat button{min-height:36px;padding:6px 10px;font-size:12px;flex:none;white-space:nowrap}
+
+/* Live Vehicle Flight / Physics Telemetry HUD */
+#vflight{position:absolute;top:52px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:center;padding:6px 12px;border-radius:11px;background:#14242ad9;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border:1.5px solid #ffffff28;color:#fff;font:600 12px/1.2 Rubik,sans-serif;max-width:min(680px,90vw);pointer-events:none}
+#vflight .vf-mode{padding:3px 8px;border-radius:6px;font-weight:700;color:#fff;text-shadow:none}
+#vflight .vf-stat{font-variant-numeric:tabular-nums;color:#e7f4f7}
+#vflight .vf-stall{background:#d8402b;color:#fff;padding:2px 7px;border-radius:6px;font-weight:700;animation:eb-pulse .7s infinite alternate}
+#vflight .vf-warp{background:#0f7f84;color:#ffe08a;padding:2px 7px;border-radius:6px;font-weight:700}
+#vflight .vf-ctl{width:100%;text-align:center;font-size:11px;font-weight:500;color:#c7dfe5;opacity:.92}
+
+/* World & Experiments Lab Drawer + Adult Minifig Wardrobe + Explore Zones Quick-Bar */
+#expbtn{position:absolute;top:56px;right:14px;min-height:40px;padding:8px 13px;border-radius:10px;background:#14242ae6;color:#ffe08a;border:1.5px solid #ffc83d88;font:700 13px/1 Rubik,sans-serif;box-shadow:var(--sh);pointer-events:auto;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+#expbtn:hover{background:#1f3942;color:#fff}
+#wardbtn{position:absolute;top:56px;right:154px;min-height:40px;padding:8px 13px;border-radius:10px;background:#0f7f84e8;color:#fff;border:1.5px solid #7fe8ff88;font:700 13px/1 Rubik,sans-serif;box-shadow:var(--sh);pointer-events:auto;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+#wardbtn:hover{background:#ef5a2f}
+#wardrobe{position:fixed;top:max(102px,calc(env(safe-area-inset-top) + 60px));right:max(14px,env(safe-area-inset-right));width:min(390px,calc(100vw - 24px));max-height:calc(100dvh - 130px);overflow-y:auto;background:var(--paper);color:var(--ink);border-radius:14px;padding:13px 14px;box-shadow:var(--sh);z-index:32;pointer-events:auto;touch-action:pan-y;-webkit-overflow-scrolling:touch}
+#wardrobe .exp-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+#wardrobe h3{font-size:20px}
+#wardrobe .exp-close{min-height:36px;padding:6px 11px;background:var(--ink);color:#fff;font-size:12px}
+#wardrobe .exp-sec{font:700 11px/1.1 Rubik,sans-serif;text-transform:uppercase;letter-spacing:.05em;color:#51636a;margin:10px 0 6px}
+.mf-presets{display:grid;grid-template-columns:repeat(2,1fr);gap:5px}
+.mf-presets button{min-height:40px;padding:6px 8px;font-size:12px;font-weight:600;text-align:left;display:flex;align-items:center;gap:6px;line-height:1.15}
+.mf-mix{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.mf-mix label{display:flex;flex-direction:column;gap:3px;font:700 11px/1 Rubik,sans-serif;color:#3d5057}
+.mf-mix select{min-height:38px;padding:5px 7px;border-radius:8px;border:1.5px solid #14242a33;background:#fff;color:var(--ink);font:600 12px/1.1 Rubik,sans-serif}
+.mf-swatches{display:flex;flex-wrap:wrap;gap:5px;margin-top:4px}
+.mf-swatches button{width:28px;height:28px;min-height:28px;padding:0;border-radius:7px;box-shadow:inset 0 -2px 0 #0004}
+.mf-swatches button[aria-pressed="true"]{outline:3px solid var(--ink);outline-offset:1px}
+.mf-badge{font:700 11px/1.2 Rubik,sans-serif;color:#0f7f84;background:#0f7f8416;padding:5px 8px;border-radius:8px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center}
+#expdrawer{position:fixed;top:max(102px,calc(env(safe-area-inset-top) + 60px));right:max(14px,env(safe-area-inset-right));width:min(360px,calc(100vw - 24px));max-height:calc(100dvh - 130px);overflow-y:auto;background:var(--paper);color:var(--ink);border-radius:14px;padding:13px 14px;box-shadow:var(--sh);z-index:30;pointer-events:auto;touch-action:pan-y;-webkit-overflow-scrolling:touch}
+#expdrawer .exp-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+#expdrawer h3{font-size:20px}
+#expdrawer .exp-close{min-height:36px;padding:6px 11px;background:var(--ink);color:#fff;font-size:12px}
+#expdrawer .exp-sec{font:700 11px/1.1 Rubik,sans-serif;text-transform:uppercase;letter-spacing:.05em;color:#51636a;margin:10px 0 6px}
+#expdrawer .exp-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
+#expdrawer .exp-grid button{min-height:44px;padding:7px 9px;font-size:12px;font-weight:600;text-align:left;display:flex;align-items:center;gap:6px;line-height:1.15}
+#expdrawer .exp-grid button.wide{grid-column:1/-1;justify-content:center;font-weight:700}
+#expdrawer .exp-grid button.hot{background:var(--hot);color:#fff}
+#expdrawer .exp-grid button.teal{background:var(--teal);color:#fff}
+#expdrawer .exp-note{font-size:11.5px;color:#4a5d63;margin:4px 0 0;line-height:1.3}
+
+/* Infinite Inventory Panel, 9-Slot Hotbar, C4 Detonator & Live Crash/Lag Perf Bar */
+#invbtn{position:absolute;top:calc(env(safe-area-inset-top,0px) + 10px);right:242px;z-index:12;min-height:38px;padding:7px 12px;font-size:12.5px;font-weight:700;background:#14242ae6;color:#7cf5b5;border:1.5px solid #4be39a88;border-radius:10px;pointer-events:auto;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+#c4det{position:absolute;bottom:calc(env(safe-area-inset-bottom,0px) + 78px);left:50%;transform:translateX(-50%);z-index:15;min-height:40px;padding:8px 16px;font-size:13px;font-weight:800;background:#d8402be8;color:#fff;border:2px solid #ffe08a;border-radius:12px;pointer-events:auto;box-shadow:0 6px 20px #d8402b88;animation:pulseC4 1.1s infinite alternate}
+@keyframes pulseC4{from{transform:translateX(-50%) scale(1)}to{transform:translateX(-50%) scale(1.04)}}
+#perfbar{position:absolute;top:calc(env(safe-area-inset-top,0px) + 10px);left:10px;z-index:12;display:flex;align-items:center;gap:6px;padding:5px 9px;border-radius:9px;background:#14242ad9;color:#d6ecea;font:700 11px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:auto;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+#perfbar button{min-height:24px;padding:3px 7px;font-size:10.5px;font-weight:700;background:#ffffff24;color:#ffe08a;border-radius:6px;box-shadow:none}
+#perfbar .pf-warn{color:#ff8a6b}
+#cityhud{position:absolute;top:calc(env(safe-area-inset-top,0px) + 46px);left:10px;z-index:12;display:flex;align-items:center;gap:6px;padding:5px 10px;border-radius:9px;background:#14242ad9;color:#eef7fa;border:1.5px solid #5fe9ff55;font:700 11.5px/1.2 Rubik,sans-serif;pointer-events:auto;cursor:pointer;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);max-width:min(440px,78vw);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#cityhud:hover{background:#1d3540;border-color:#ffe08a}
+#cityhud small{font-weight:600;color:#8ad7e8;font-size:10.5px}
+#cityhud .city-lod-pill{font-weight:700;color:#aef7d0;font-size:10.5px;font-variant-numeric:tabular-nums}
+body.building #cityhud{display:none!important}
+#invpanel{position:fixed;inset:50% auto auto 50%;transform:translate(-50%,-50%);width:min(680px,calc(100vw - 20px));max-height:min(82dvh,640px);display:flex;flex-direction:column;gap:8px;padding:14px;border-radius:16px;background:#fffffffa;color:var(--ink);box-shadow:0 18px 48px #0000004d;z-index:34;pointer-events:auto}
+#invpanel[hidden]{display:none}
+#invpanel .inv-tabs{display:flex;flex-wrap:wrap;gap:5px}
+#invpanel .inv-tabs button{min-height:36px;padding:6px 10px;font-size:12px;font-weight:700;background:#eef3f4;color:var(--ink);border-radius:8px;box-shadow:none}
+#invpanel .inv-tabs button[aria-pressed=true]{background:var(--ink);color:#fff}
+#invpanel .inv-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));gap:7px;overflow-y:auto;padding-right:2px}
+#invpanel .inv-card{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-height:66px;padding:8px 10px;border-radius:10px;background:#f4f8f9;color:var(--ink);text-align:left;box-shadow:none;border:1.5px solid #dbe4e7}
+#invpanel .inv-card[aria-pressed=true]{border-color:var(--hot);background:#fff4ec}
+#invpanel .inv-card b{font-size:12.5px}
+#invpanel .inv-card small{font-size:10.5px;color:#4a5d63;line-height:1.25}
+#invpanel .inv-card .inv-qty{font-size:10px;font-weight:800;color:#0e7a56;background:#dff7ec;padding:2px 6px;border-radius:999px}
+#invpanel .inv-foot{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11.5px;color:#4a5d63;border-top:1px solid #e4ecee;padding-top:6px}
+#hot{max-width:min(96vw,880px);overflow-x:auto;flex-wrap:nowrap;scrollbar-width:none}
+#hot::-webkit-scrollbar{display:none}
+#hot button{flex:none;white-space:nowrap;font-size:12px;padding:7px 9px}
+.touch #invbtn{display:none}
+body.building #invbtn,body.building #invpanel,body.building #c4det{display:none!important}
+
+.touch #expbtn,.touch #wardbtn{display:none}
+body.building #expdrawer,body.building #expbtn,body.building #wardbtn,body.building #wardrobe,body.building #vflight,body.building #zonebar{display:none!important}
+@media(max-width:600px){#vflight .vf-ctl{display:none}}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script></head><body>
+<canvas id="c" tabindex="0" aria-label="Everbrick 3D World"></canvas>
+<main id="title"><div>
+  <span class="eb-badge" id="eb-engine">Native Brick Engine</span>
+  <h1>Everbrick <small>v4.6</small></h1>
+  <div class="mode-picker" role="group" aria-label="Game mode">
+    <button type="button" data-mode="survival" aria-pressed="true">⚔️ Survival</button>
+    <button type="button" data-mode="creative" aria-pressed="false">🎨 Creative</button>
+    <button type="button" data-mode="test_world" aria-pressed="false">🧪 Test Scenario World</button>
+  </div>
+  <p class="mode-hint">Collect bricks, fight monsters and explore the world.</p>
+  <button id="start" class="go" disabled>Start building</button><div id="load"><i></i></div><div class="room"><input id="room" type="text" inputmode="numeric" maxlength="6" placeholder="Room number" aria-label="Local room number"><button id="local">Local co-op</button></div><p class="sm" id="online">For co-op, open two windows in this browser and enter the same number. Only solo worlds save.</p></div></main>
+<section id="hud" hidden>
+  <button type="button" id="mode-pill" title="Game mode and menu (H)" aria-controls="menu">⚔️ Survival</button>
+  <div id="comp" aria-hidden="true"></div><div id="quest"></div><div id="inv"></div><div id="region" aria-live="polite"></div><div id="toasts" aria-live="polite"></div><div id="cross"></div>
+  <div id="vflight" hidden></div>
+  <div id="perfbar" aria-label="Performance and Crash Reporter"><span id="perftxt">60 FPS</span><button id="perfcopy" type="button" title="Copy JSON Crash & Lag Report for Engineering Team">📋 Report</button></div>
+  <button id="cityhud" type="button" title="Current Mega-City — click to open City & Orbit Explorer">🏙️ Metropolis <small>· 240 bldgs</small><span class="city-lod-pill" id="citylod" hidden>· 1:1 Bricks: 0</span></button>
+  <button id="invbtn" type="button" title="Inventory, weapons, tools, bricks &amp; open sets (I / Tab)">🎒 Bag (I)</button>
+  <button id="wardbtn" type="button" title="Adult LEGO Minifigure Wardrobe (16 Variations + Mix & Match) (N)">🎭 Minifig</button>
+  <button id="expbtn" type="button" title="World styles and zones (L)">🧭 Explore</button>
+  <button id="c4det" type="button" hidden>💣 [G] Detonate C4 (0)</button>
+  <div id="zonebar" role="group" aria-label="World shortcuts">
+    <button type="button" data-exp="arena100" data-chaos-only="1" hidden class="accent">🧪 Arena (100)</button>
+    <button type="button" data-exp="total_chaos" data-chaos-only="1" hidden class="accent">🌍 Chaos Combo</button>
+    <button type="button" data-exp="tornado" data-chaos-only="1" hidden>🌪️ Tornado!</button>
+    <button type="button" data-exp="storm" data-chaos-only="1" hidden>⛈️ Storm!</button>
+    <button type="button" data-exp="volcano" data-chaos-only="1" hidden>🌋 Volcano!</button>
+    <button type="button" data-exp="meteor_cataclysm" data-chaos-only="1" hidden>☄️ Twin Meteor!</button>
+    <button type="button" data-exp="tsunami" data-chaos-only="1" hidden>🌊 Mega-Tsunami!</button>
+    <button type="button" data-exp="gravity_flip" data-chaos-only="1" hidden>🪐 Gravity Flip</button>
+    <button type="button" data-exp="spawn_horde" data-chaos-only="1" hidden>👾 Horde!</button>
+    <button type="button" data-exp="big_boom" data-chaos-only="1" hidden>💥 Boom!</button>
+    <button type="button" data-exp="gears_lab" data-chaos-only="1" hidden>⚙️ Technic Gears</button>
+    <button type="button" data-exp="tomato" data-chaos-only="1" hidden>🍅 50-Tomato Crush</button>
+    <button type="button" data-exp="omr_car" data-chaos-only="1" hidden>🏎️ Car</button>
+    <button type="button" data-exp="omr_plane" data-chaos-only="1" hidden>✈️ Plane</button>
+    <button type="button" data-exp="omr_xwing" data-chaos-only="1" hidden>🛸 X-Wing</button>
+    <button type="button" data-exp="rocket" data-chaos-only="1" hidden>🚀 Launch Rocket</button>
+    <button type="button" data-exp="build_ship" class="ship">🚀 Build Ship</button>
+    <button type="button" data-exp="inventory">🎒 Bag</button>
+    <button type="button" data-exp="zoom_out" aria-label="Zoom out">🔍−</button>
+    <button type="button" data-exp="zoom_in" aria-label="Zoom in">🔍+</button>
+    <button type="button" data-exp="wardrobe">🎭 Minifig</button>
+    <button type="button" data-exp="browse_opensets" data-chaos-only="1" hidden>📦 Open Sets</button>
+    <button type="button" data-exp="workbench" data-chaos-only="1" hidden>🧱 Workbench</button>
+    <button type="button" data-exp="explore">🧭 Explore</button>
+    <button type="button" data-megacity="metropolis">🏙️ Metropolis</button>
+    <button type="button" data-megacity="vitruvian">🏛️ Vitruvian</button>
+    <button type="button" data-megacity="harbor_megaport">🌉 Harbor Bridge</button>
+    <button type="button" data-megacity="spaceport_airport">✈️ Spaceport</button>
+    <button type="button" data-megacity="alpine_citadel">🏔️ Alpine Castle</button>
+    <button type="button" data-megacity="giza_canyon">🏜️ Giza &amp; Canyon</button>
+    <button type="button" data-megacity="volcano">🌋 Volcano</button>
+    <button type="button" data-planet="overview">🛰️ Orbit View</button>
+    <button type="button" data-zone="airfield">✈️ Airfield</button>
+    <button type="button" data-zone="downtown">🏎️ Cars</button>
+    <button type="button" data-zone="harbor">⛵ Harbor</button>
+    <button type="button" data-zone="spaceport">🚀 Spaceport</button>
+    <button type="button" data-zone="lunar">🌕 Moon</button>
+    <button type="button" data-zone="mars">🔴 Mars</button>
+    <button type="button" data-zone="oldtown">🏰 Old Town</button>
+  </div>
+  <div id="boss" hidden><b></b><i></i></div><button id="use" data-k="KeyE" hidden></button>
+  <div id="bars"><div id="bhp"><i></i><span>You</span></div><div id="bshd" hidden><i></i><span>Shield</span></div><div id="bair" hidden><i></i><span>Air</span></div><div id="bfuel" hidden><i></i><span>Boost</span></div></div>
+  <div id="hot"></div><div id="keys"></div>
+  <div id="tbar"><button data-k="KeyI">Bag</button><button data-k="KeyB">Build</button><button data-k="OpenSets">2.8k Sets</button><button data-k="KeyN">Minifig</button><button data-k="F8" class="lab-btn" data-chaos-only="1" hidden>Arena (100)</button><button data-k="KeyM">Map</button><button data-k="KeyH">Menu</button></div>
+  <div id="stick"><i></i></div><div id="pal" hidden></div><div id="tact"><button id="out" hidden>Get out</button><button id="apart" hidden>Take apart</button></div>
+  <div id="touch"><button data-k="grapple" hidden>Grapple</button><button data-k="dash" hidden>Dash</button><button data-k="down" hidden>Crouch</button><button data-k="run" hidden>Boost</button><button data-k="alt" hidden>Take</button><button data-k="jump">Jump</button><button data-k="fire" class="big">Smash</button></div>
+</section>
+<section id="expdrawer" hidden aria-label="World Styles and Physics Experiments">
+  <div class="exp-hdr"><h3>World Explorer</h3><button type="button" class="exp-close" id="expclose">Close</button></div>
+  <div id="arena-panel" hidden>
+    <div class="exp-sec">Test Arena · 100 scenarios</div>
+    <label for="arena-group">Experiment</label>
+    <select id="arena-group"></select>
+    <div id="arena-runs" class="exp-grid"></div>
+  </div>
+  <div class="exp-sec" data-chaos-only="1" hidden>Chaos, physics &amp; vehicles</div>
+  <div class="exp-grid">
+    <button type="button" data-exp="arena100" data-chaos-only="1" hidden class="accent">🧪 Arena (100)</button>
+    <button type="button" data-exp="total_chaos" data-chaos-only="1" hidden class="accent">🌍 Chaos Combo</button>
+    <button type="button" data-exp="tornado" data-chaos-only="1" hidden>🌪️ Tornado!</button>
+    <button type="button" data-exp="storm" data-chaos-only="1" hidden>⛈️ Storm!</button>
+    <button type="button" data-exp="volcano" data-chaos-only="1" hidden>🌋 Volcano!</button>
+    <button type="button" data-exp="meteor_cataclysm" data-chaos-only="1" hidden>☄️ Twin Meteor!</button>
+    <button type="button" data-exp="tsunami" data-chaos-only="1" hidden>🌊 Mega-Tsunami!</button>
+    <button type="button" data-exp="gravity_flip" data-chaos-only="1" hidden>🪐 Gravity Flip</button>
+    <button type="button" data-exp="spawn_horde" data-chaos-only="1" hidden>👾 Horde!</button>
+    <button type="button" data-exp="big_boom" data-chaos-only="1" hidden>💥 Boom!</button>
+    <button type="button" data-exp="gears_lab" data-chaos-only="1" hidden>⚙️ Technic Gears</button>
+    <button type="button" data-exp="tomato" data-chaos-only="1" hidden>🍅 50-Tomato Crush</button>
+    <button type="button" data-exp="omr_car" data-chaos-only="1" hidden>🏎️ Car</button>
+    <button type="button" data-exp="omr_plane" data-chaos-only="1" hidden>✈️ Plane</button>
+    <button type="button" data-exp="omr_xwing" data-chaos-only="1" hidden>🛸 X-Wing</button>
+    <button type="button" data-exp="rocket" data-chaos-only="1" hidden>🚀 Launch Rocket</button>
+  </div>
+  <div class="exp-sec">6 Mega-Cities (2048×2048 Continent · 520+ Buildings)</div>
+  <div class="exp-grid" id="megacitygrid">
+    <button type="button" data-megacity="metropolis">🏙️ Neo-Brick Metropolis</button>
+    <button type="button" data-megacity="vitruvian">🏛️ Vitruvian &amp; Venice</button>
+    <button type="button" data-megacity="harbor_megaport">🌉 Harbor &amp; 320-St Bridge</button>
+    <button type="button" data-megacity="spaceport_airport">✈️ Airport &amp; Spaceport</button>
+    <button type="button" data-megacity="alpine_citadel">🏔️ Alpine Castle &amp; Peaks</button>
+    <button type="button" data-megacity="giza_canyon">🏜️ Giza &amp; Red Canyon</button>
+    <button type="button" data-megacity="volcano" class="hot">🌋 165-St Volcanic Caldera</button>
+    <button type="button" data-planet="overview" class="teal">🛰️ Full Orbit Overview</button>
+  </div>
+  <div class="exp-sec">Explore Live World Zones (40 Official 3D OMR Sets)</div>
+  <div class="exp-grid">
+    <button type="button" data-zone="airfield">✈️ Airfield (8 Planes)</button>
+    <button type="button" data-zone="downtown">🏎️ Downtown (9 Cars)</button>
+    <button type="button" data-zone="harbor">⛵ Harbor (5 Ships/Sub)</button>
+    <button type="button" data-zone="spaceport">🚀 Spaceport (Rocket + 14)</button>
+    <button type="button" data-zone="lunar">🌕 Moon Craters (0.16g)</button>
+    <button type="button" data-zone="mars">🔴 Mars Canyon (0.38g)</button>
+    <button type="button" data-zone="oldtown">🏰 Old Town (4 Bldgs)</button>
+  </div>
+  <div class="exp-sec">Cosmos &amp; Planet Travel</div>
+  <div class="exp-grid" id="planetgrid">
+    <button type="button" data-planet="overview" class="wide teal">🛰️ Orbital Panorama (Square Flat Earth + Moon)</button>
+    <button type="button" data-planet="earth">🌍 Flat Earth</button>
+    <button type="button" data-planet="moon">🌕 Sphere Moon (0.16G)</button>
+    <button type="button" data-planet="mars">🔴 Mars (0.38G)</button>
+    <button type="button" data-planet="saturn">🪐 Ringed Giant</button>
+    <button type="button" data-planet="europa">❄️ Ice Europa</button>
+    <button type="button" data-planet="io">🌋 Lava Io</button>
+  </div>
+  <div class="exp-sec" data-chaos-only="1" hidden>10 Crazy Features (Sandbox)</div>
+  <div class="exp-grid" id="crazygrid" data-chaos-only="1" hidden>
+    <button type="button" data-crazy="magnet_beam" data-chaos-only="1" hidden>🧲 Magnet Beam</button>
+    <button type="button" data-crazy="jetpack" data-chaos-only="1" hidden>🚀 Jetpack</button>
+    <button type="button" data-crazy="alien_ufo" data-chaos-only="1" hidden>🛸 Alien UFO</button>
+    <button type="button" data-crazy="black_hole" data-chaos-only="1" hidden>🕳️ Black Hole</button>
+    <button type="button" data-crazy="stunt_loop" data-chaos-only="1" hidden>🏎️ Stunt Loop</button>
+    <button type="button" data-crazy="slow_mo" data-chaos-only="1" hidden>⏱️ Slow-Mo</button>
+    <button type="button" data-crazy="freeze_ray" data-chaos-only="1" hidden>❄️ Freeze Ray</button>
+    <button type="button" data-crazy="parachute" data-chaos-only="1" hidden>🪂 Parachute</button>
+    <button type="button" data-crazy="friendly_mech" data-chaos-only="1" hidden>🤖 Friendly Mech</button>
+    <button type="button" data-crazy="fireworks_drop" data-chaos-only="1" hidden>🎆 Fireworks/Supply Drop</button>
+  </div>
+  <div class="exp-sec" data-chaos-only="1" hidden>Switch City Style (6 Architectural Styles)</div>
+  <div class="exp-grid" id="citygrid" data-chaos-only="1" hidden>
+    <button type="button" data-city="modern" aria-pressed="true">🏙️ Modern Metropolis</button>
+    <button type="button" data-city="medieval" aria-pressed="false">🏰 Medieval Citadel</button>
+    <button type="button" data-city="vitruvian" aria-pressed="false">🏛️ Vitruvian Classical</button>
+    <button type="button" data-city="cyberpunk" aria-pressed="false">🌆 Cyberpunk Megacity</button>
+    <button type="button" data-city="pagoda" aria-pressed="false">⛩️ Japanese Pagoda</button>
+    <button type="button" data-city="spaceport" aria-pressed="false">🚀 Spaceport Colony</button>
+  </div>
+  <div class="exp-sec">Build &amp; customise</div>
+  <div class="exp-grid">
+    <button type="button" data-exp="build_ship" class="wide hot">🚀 Build a Spaceship</button>
+    <button type="button" data-exp="wardrobe" class="wide">🎭 Adult LEGO Minifigure Wardrobe (16 Variations + Mix &amp; Match)</button>
+    <button type="button" data-exp="browse_opensets" class="wide teal">📦 Open 2,869 LEGO Sets &amp; 40 3D OMR Catalog</button>
+    <button type="button" data-exp="toggle_touch" class="wide">📱 Toggle iPad / Touch Controls</button>
+  </div>
+  <p class="exp-note" id="expstatus">All 40 official LDraw OMR 3D sets live across 5 zones · Zero build height limit ∞</p>
+</section>
+<section id="invpanel" hidden aria-label="LEGO Inventory">
+  <div class="exp-hdr"><h3 id="bag-title">🎒 Brick Bag</h3><button type="button" class="exp-close" id="invclose">Close</button></div>
+  <div class="inv-tabs" id="invtabs"></div>
+  <div class="inv-grid" id="invgrid"></div>
+  <div class="inv-foot"><span id="invslot-info">Click any item to equip into active Hotbar Slot (1–9) · Right-click or [G] detonates C4</span><span id="invcollected">Collected: 0 bricks</span></div>
+</section>
+<section id="wardrobe" hidden aria-label="Adult LEGO Minifigure Wardrobe">
+  <div class="exp-hdr"><h3>Adult Minifig Wardrobe</h3><button type="button" class="exp-close" id="wardclose">Close</button></div>
+  <div class="mf-badge"><span id="mf-cur-label">👷 Master Builder · 4 Bricks Tall</span><span id="mf-engine-tag">ABS Brick Pipeline</span></div>
+  <div class="exp-sec">16 Official Adult Minifigure Variations</div>
+  <div class="mf-presets" id="mf-presets"></div>
+  <div class="exp-sec">Mix &amp; Match Printed Parts</div>
+  <div class="mf-mix">
+    <label>Printed Face<select id="mf-face"></select></label>
+    <label>Printed Torso<select id="mf-torso"></select></label>
+    <label>Hat / Helmet / Hair<select id="mf-hat"></select></label>
+    <label>Back Gear / Cape<select id="mf-gear"></select></label>
+  </div>
+  <div class="exp-sec">Skin Tone</div>
+  <div class="mf-swatches" id="mf-skin"></div>
+  <div class="exp-sec">Torso &amp; Arms Color</div>
+  <div class="mf-swatches" id="mf-topc"></div>
+  <div class="exp-sec">Legs &amp; Hips Color</div>
+  <div class="mf-swatches" id="mf-lowc"></div>
+</section>
+<div id="fall" hidden><b id="fallw"></b><span>Someone is clicking you back together</span></div>
+<section id="talk" hidden><h2 id="tname"></h2><p id="tsub"></p><div id="ttext"></div><div id="tbtn"></div></section>
+<section id="map" hidden><button data-x class="x">Close</button><div class="mapw"><canvas id="mapc" width="300" height="300"></canvas><div id="mapn"></div></div><div id="mapl"></div></section>
+<section id="menu" hidden><h2>Game mode</h2>
+  <div class="mode-picker" role="group" aria-label="Game mode">
+    <button type="button" data-mode="survival" aria-pressed="true">⚔️ Survival</button>
+    <button type="button" data-mode="creative" aria-pressed="false">🎨 Creative</button>
+    <button type="button" data-mode="test_world" aria-pressed="false">🧪 Test Scenario World</button>
+  </div>
+  <p class="mode-hint">Collect bricks, fight monsters and explore the world.</p>
+  <h3>How it works</h3><p>Parts have no fixed job. Wings + engine fly like a real airplane with runway takeoff and banked turns. A rotor hovers. A boat sails. Build anything with 25,235 bricks &amp; 16 real materials — zero height limit.</p>
+  <dl id="how"><dt>W A S D</dt><dd>Move, drive, bank turns &amp; steer</dd><dt>Space / C</dt><dd>Jump, plane takeoff/climb, helicopter hover, sub dive</dd><dt>Shift</dt><dd>Run, vehicle boost, or Starship Hyperdrive Warp</dd><dt>B</dt><dd>Pro Workbench (2,869 Open Sets, 25k Bricks, 16 Materials, ∞ Height)</dd><dt>N</dt><dd>Adult LEGO Minifigure Wardrobe (16 Variations + Mix &amp; Match)</dd><dt>L</dt><dd>World Explorer (40 sets across 7 zones)</dd><dt data-chaos-only="1" hidden>F8</dt><dd data-chaos-only="1" hidden>Test Arena (100 physics scenarios)</dd><dt>U / K</dt><dd>Toggle collision hulls (U) or cycle modes (K)</dd><dt>E / X</dt><dd>Talk, enter/exit vehicle (E), take apart (X)</dd><dt>M</dt><dd>Map and rumours</dd></dl>
+  <dl id="howt" hidden><dt>Left thumb</dt><dd>Walk, drive, or bank/steer. Push further to run</dd><dt>Right thumb</dt><dd>Look around · Two-finger pinch zooms camera</dd><dt>Jump / Down / Boost</dt><dd>Takeoff &amp; climb planes, hover helicopters, dive subs, warp starships</dd><dt>Top Bar</dt><dd>Build, 2.8k Open Sets, Minifig Wardrobe, Map, Menu</dd><dt>Explore Strip</dt><dd>1-tap jump to Airfield Planes, Downtown Cars, Harbor Fleet, Spaceport &amp; Old Town</dd></dl>
+  <div class="mb"><button class="go" data-m="go">Back to the world</button><button data-m="touch">Touch UI: <span id="mtouch">Auto</span></button><button data-m="arena100" data-chaos-only="1" hidden>Test Arena (100)</button><button data-m="hull">Hulls: <span id="mhull">Off</span></button><button data-m="gfx">Graphics: <span id="mgfx"></span></button><button data-m="snd">Sound: <span id="msnd"></span></button><button data-m="new">Start a new world</button></div></section>
+<section id="bench" hidden><div class="bl"><div id="btabs"></div><div id="btray"></div></div><div id="verdict"></div>
+  <div class="bb"><div id="bsize"></div><div id="bcol"></div><div id="bmat"></div><div id="btools"></div><div class="bg"><label>Name <input id="bname" maxlength="40" autocomplete="off"></label><span id="bcost"></span><button data-a="close">Back</button><button data-a="wear">Wear it</button><button class="go" data-a="launch">Launch</button></div></div></section><div id="tip" hidden></div>
+<script type="module" src="js/main.js"></script></body></html>

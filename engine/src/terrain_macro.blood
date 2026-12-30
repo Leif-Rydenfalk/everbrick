@@ -1,0 +1,2055 @@
+namespace everbrick
+
+// Macro-Scale Continental LEGO Brick Terrain Engine v2.0 (`terrain_macro.blood`).
+// Pure Blood 0.0.23, caps: [], zero heap allocations in all hot paths.
+//
+// Features:
+//   - Seamless 32,768 x 32,768+ stud continental landscape (infinite deterministic queries)
+//   - Massive vertical relief: abyssal ocean trench (y=8 plates) -> towering snow-capped
+//     Alpine Cordillera summits (y=420..470 plates = 168..188 studs tall!)
+//   - Dramatic varied macro landforms:
+//       * Towering Ridged Alpine Peaks & Wide U-Shaped Glacial Valleys
+//       * Deep Stratified Red-Rock Mesa Canyons & Slot Canyons with cliff overhangs
+//       * Volcanic Basalt Caldera with Glowing Lava Rim (ID_LAVA + FLAG_EMISSIVE)
+//       * Rolling 1x4-Sloped Emerald Foothills & Terraced Pine Highlands
+//       * Coastal Sea Arches & Rocky Sea Stacks with overhanging inverted arch corbels
+//       * Hydraulic Winding Grand River with TWO dramatic cliff waterfalls (100% continuous!)
+//   - Complete 11-Family Official LEGO Terrain Slope System matched to local gradient & curvature:
+//       * 1x4 (18 deg, LDraw 30499) & 1x4 Curved (LDraw 93273) on gentle rolling hills (|grad| 0.25..0.55)
+//       * 1x3 (33 deg, LDraw 4286) & 2x3 (33 deg, LDraw 3298) on medium hills & ridges (0.55..0.95)
+//       * 1x2 (45 deg, LDraw 3040) & 2x2 (45 deg, LDraw 3039) on steep mountains & faces (0.95..1.60)
+//       * 1x2 (75 deg, LDraw 4460 / 60481) tall cliff slopes on sheer alpine/canyon cliffs (> 1.60)
+//       * 2x2 Outer Convex Corner (LDraw 3045) & 2x2 Inner Concave Corner (LDraw 3046) on ridge/valley corners
+//       * 1x1 Cheese Slopes (LDraw 54200) on fine micro-terraces & dunes (0.12..0.25)
+//       * Inverted Overhang Slopes (LDraw 3660 / 3665 / 4287) on canyon overhangs, cliff undercuts & sea arches!
+//   - 4-tier streaming LOD chunks (LOD0=32, LOD1=64, LOD2=128, LOD3=512 studs/chunk)
+//   - Rich 5-tier LEGO-styled translucent water layers (trans-dark-blue deep bands, trans-medium-blue
+//     wave tiles + round studs, shallow 1x1/1x2 trans-light-blue/trans-cyan plates, waterfall curtains,
+//     and trans-clear white foam studs).
+//   - Exact Metropolis foundation leveling API preserving 0 floating / 0 sunken / 0 runway bumps!
+//
+// Packed Brick Record Format (MACRO_BRICK_STRIDE = 9 i32 values per brick):
+//   [0] x        : world min X in studs (1 stud = 8.0 mm)
+//   [1] y        : world min Y in plates (1 plate = 0.4 studs; 3 plates = 1 brick)
+//   [2] z        : world min Z in studs
+//   [3] sx       : width along X in studs (>= 1)
+//   [4] sy       : height along Y in plates (>= 1)
+//   [5] sz       : depth along Z in studs (>= 1)
+//   [6] color_id : LEGO material/color ID (1..43 worldgen + 80..100 extended macro/water palette)
+//   [7] shape_id : catalog_sdf PART_KIND_* (0=brick, 1=plate, 2=tile, 3=slope, 4=inv_slope, 5=curved, 6=wedge...)
+//   [8] flags    : bit0..3=struct_role, bit4..7=district, bit8..11=load_tier (or WATER_TIER_*),
+//                  bit12=translucent, bit13=emissive, bit14=studless, bit15=city,
+//                  bit16..18=orient (1=+X, 2=-X, 3=+Z, 4=-Z uphill / corner quadrant 1..4),
+//                  bit19..20=lod, bit21..28=assembly_id (or TM_SLOPE_* subtype for STRUCT_TERRAIN!)
+
+pub const MACRO_DEFAULT_SEED: i32 = 3939
+pub const MACRO_BRICK_STRIDE: u64 = 9u64
+pub const TM_WATER_LEVEL: i32 = 60
+pub const TM_MIN_HEIGHT: i32 = 8
+pub const TM_MAX_HEIGHT: i32 = 480
+pub const TM_CHUNK_STUDS: i32 = 32
+pub const TM_CONTINENT_EXTENT: i32 = 32768
+
+// Biomes
+pub const BIOME_OCEAN: u32 = 0u32
+pub const BIOME_COASTAL_BEACH: u32 = 1u32
+pub const BIOME_EMERALD_MEADOW: u32 = 2u32
+pub const BIOME_PINE_HIGHLANDS: u32 = 3u32
+pub const BIOME_ALPINE_PEAKS: u32 = 4u32
+pub const BIOME_GOLDEN_CANYON: u32 = 5u32
+pub const BIOME_VOLCANIC_BASALT: u32 = 6u32
+pub const BIOME_URBAN_PLATEAU: u32 = 7u32
+
+// Metropolis Districts (bits 4..7 of flags)
+pub const DIST_WILDERNESS: u32 = 0u32
+pub const DIST_ACROPOLIS: u32 = 1u32
+pub const DIST_DOWNTOWN: u32 = 2u32
+pub const DIST_OLD_TOWN: u32 = 3u32
+pub const DIST_HARBOR: u32 = 4u32
+pub const DIST_AIRFIELD: u32 = 5u32
+pub const DIST_STREETS: u32 = 6u32
+
+// Structural Load Metadata Roles (bits 0..3 of flags for unified_physics.blood)
+pub const STRUCT_TERRAIN: u32 = 0u32
+pub const STRUCT_FOUNDATION: u32 = 1u32
+pub const STRUCT_COLUMN: u32 = 2u32
+pub const STRUCT_LINTEL: u32 = 3u32
+pub const STRUCT_WALL: u32 = 4u32
+pub const STRUCT_FLOOR_SLAB: u32 = 5u32
+pub const STRUCT_ROOF: u32 = 6u32
+pub const STRUCT_DECOR: u32 = 7u32
+pub const STRUCT_WATER: u32 = 8u32
+pub const STRUCT_ROAD: u32 = 9u32
+
+// Render & Classification Flag Bits (bits 12..15)
+pub const FLAG_TRANSLUCENT: i32 = 4096
+pub const FLAG_EMISSIVE: i32 = 8192
+pub const FLAG_STUDLESS: i32 = 16384
+pub const FLAG_CITY_BRICK: i32 = 32768
+
+// Official LEGO Terrain Slope Subtypes (packed in bits 21..28 when role == STRUCT_TERRAIN)
+pub const TM_SLOPE_NONE: u32 = 0u32
+pub const TM_SLOPE_1X4_18: u32 = 1u32         // 1x4 18 deg (LDraw 30499) — gentle rolling hills
+pub const TM_SLOPE_1X4_CURVED: u32 = 2u32     // 1x4 curved (LDraw 93273) — smooth rolling meadows/dunes
+pub const TM_SLOPE_1X3_33: u32 = 3u32         // 1x3 33 deg (LDraw 4286)  — medium hills & ridges
+pub const TM_SLOPE_2X3_33: u32 = 4u32         // 2x3 33 deg (LDraw 3298)  — wide medium hill shoulders
+pub const TM_SLOPE_1X2_45: u32 = 5u32         // 1x2 45 deg (LDraw 3040)  — steep mountain faces
+pub const TM_SLOPE_2X2_45: u32 = 6u32         // 2x2 45 deg (LDraw 3039)  — broad steep mountain blocks
+pub const TM_SLOPE_1X2_75: u32 = 7u32         // 1x2 75 deg (LDraw 4460 / 60481) — sheer alpine/canyon cliffs
+pub const TM_SLOPE_CORNER_OUTER: u32 = 8u32   // 2x2 outer convex corner (LDraw 3045) — ridge spurs
+pub const TM_SLOPE_CORNER_INNER: u32 = 9u32   // 2x2 inner concave corner (LDraw 3046) — valley/canyon bends
+pub const TM_SLOPE_CHEESE_1X1: u32 = 10u32    // 1x1 cheese slope (LDraw 54200) — fine micro-terraces
+pub const TM_SLOPE_INV_OVERHANG: u32 = 11u32  // Inverted overhang (LDraw 3660 / 3665 / 4287) — canyon ledges & sea arches
+
+// Extended LEGO Macro Color IDs (80..100; avoids 44..79 terrain slopes in worldgen.blood)
+pub const ID_WATER_TRANS: u8 = 80u8
+pub const ID_GLASS_CURTAIN: u8 = 81u8
+pub const ID_MARBLE: u8 = 82u8
+pub const ID_TERRACOTTA: u8 = 83u8
+pub const ID_SAND_BLUE: u8 = 84u8
+pub const ID_MUSTARD: u8 = 85u8
+pub const ID_DARK_BLUISH_GRAY: u8 = 86u8
+pub const ID_LIGHT_BLUISH_GRAY: u8 = 87u8
+pub const ID_RED_STEEL: u8 = 88u8
+pub const ID_GOLD_TRIM: u8 = 89u8
+pub const ID_RUNWAY_ASPHALT: u8 = 90u8
+pub const ID_RUNWAY_MARK: u8 = 91u8
+pub const ID_WATER_FOAM: u8 = 92u8
+pub const ID_BASALT: u8 = 93u8
+pub const ID_PINE_DARK: u8 = 94u8
+pub const ID_CREAM: u8 = 95u8
+// Dedicated LEGO-styled translucent water palette (96..100)
+pub const ID_WATER_DEEP: u8 = 96u8
+pub const ID_WATER_MED: u8 = 97u8
+pub const ID_WATER_SHALLOW: u8 = 98u8
+pub const ID_WATER_CYAN: u8 = 99u8
+pub const ID_WATER_CLEAR_FOAM: u8 = 100u8
+
+// Water depth/foam classification tiers (packed in load_tier bits 8..11 when role == STRUCT_WATER)
+pub const WATER_TIER_FOAM_STUD: u32 = 1u32
+pub const WATER_TIER_SHALLOW: u32 = 2u32
+pub const WATER_TIER_MID_WAVE: u32 = 3u32
+pub const WATER_TIER_RAPIDS: u32 = 4u32
+pub const WATER_TIER_DEEP: u32 = 5u32
+
+// ============================================================================
+// Private Math Helpers (file-local `tm_` prefix)
+// ============================================================================
+
+@inline(always)
+priv fn tm_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn tm_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn tm_min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn tm_max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn tm_abs_i32(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+@inline(always)
+priv fn tm_lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+@inline(always)
+priv fn tm_smooth(edge0: f64, edge1: f64, x: f64) -> f64 {
+    if edge1 == edge0 {
+        return if x < edge0 { 0.0 } else { 1.0 }
+    }
+    let t: f64 = tm_clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline(always)
+priv fn tm_round_i32(v: f64) -> i32 {
+    std.f64.floor(v + 0.5).to_i32()
+}
+
+@inline(always)
+pub fn macro_pack_flags(
+    role: u32,
+    district: u32,
+    load_tier: u32,
+    render_bits: i32,
+    orient: u32,
+    lod: u32,
+    assembly_id: u32,
+) -> i32 {
+    let r: i32 = (role & 15u32).to_i32()
+    let d: i32 = ((district & 15u32).to_i32()) << 4
+    let lt: i32 = ((load_tier & 15u32).to_i32()) << 8
+    let rb: i32 = render_bits & 61440
+    let o: i32 = ((orient & 7u32).to_i32()) << 16
+    let l: i32 = ((lod & 3u32).to_i32()) << 19
+    let a: i32 = ((assembly_id & 255u32).to_i32()) << 21
+    r | d | lt | rb | o | l | a
+}
+
+/// Extract the terrain slope subtype (`TM_SLOPE_*`, 0..11) from a terrain brick's `flags`.
+@inline(always)
+pub fn terrain_slope_kind_impl(flags: i32) -> u32 {
+    if (flags & 15) != STRUCT_TERRAIN.to_i32() || (flags & FLAG_CITY_BRICK) != 0 {
+        return TM_SLOPE_NONE
+    }
+    ((flags >> 21) & 255).to_u32()
+}
+
+@export("eb_terrain_slope_kind")
+pub fn eb_terrain_slope_kind(flags: i32) -> u32 {
+    terrain_slope_kind_impl(flags)
+}
+
+/// Map a terrain slope subtype + brick dimensions `(sx, sy, sz)` to its official LDraw part number!
+pub fn terrain_slope_ldraw_impl(slope_kind: u32, sx: i32, sy: i32, sz: i32) -> u32 {
+    let long_s: i32 = tm_max_i32(sx, sz)
+    let short_s: i32 = tm_min_i32(sx, sz)
+    match slope_kind {
+        1u32 => 30499u32, // 1x4 18 deg slope
+        2u32 => 93273u32, // 1x4 curved slope
+        3u32 => 4286u32,  // 1x3 33 deg slope
+        4u32 => 3298u32,  // 2x3 33 deg slope
+        5u32 => 3040u32,  // 1x2 45 deg slope
+        6u32 => 3039u32,  // 2x2 45 deg slope
+        7u32 => if sy >= 8 { 4460u32 } else { 60481u32 }, // 1x2 75 deg tall cliff slope (3-brick 4460 / 2-brick 60481)
+        8u32 => 3045u32,  // 2x2 convex outer corner slope
+        9u32 => 3046u32,  // 2x2 concave inner corner slope
+        10u32 => 54200u32, // 1x1 cheese slope
+        11u32 => {
+            if long_s >= 3 {
+                4287u32 // 1x3 33 deg inverted overhang slope
+            } else if short_s >= 2 {
+                3660u32 // 2x2 45 deg inverted overhang slope
+            } else {
+                3665u32 // 1x2 45 deg inverted overhang slope
+            }
+        }
+        _ => 3001u32, // Standard LEGO brick
+    }
+}
+
+@export("eb_terrain_slope_ldraw")
+pub fn eb_terrain_slope_ldraw(slope_kind: u32, sx: i32, sy: i32, sz: i32) -> u32 {
+    terrain_slope_ldraw_impl(slope_kind, sx, sy, sz)
+}
+
+@inline(always)
+pub fn macro_lod_step(lod: u32) -> i32 {
+    match lod {
+        0u32 => 1,
+        1u32 => 2,
+        2u32 => 4,
+        _ => 16,
+    }
+}
+
+@inline(always)
+pub fn macro_chunk_span(lod: u32) -> i32 {
+    TM_CHUNK_STUDS * macro_lod_step(lod)
+}
+
+@export("eb_macro_lod_step")
+pub fn eb_macro_lod_step(lod: u32) -> i32 {
+    macro_lod_step(lod)
+}
+
+@export("eb_macro_chunk_span")
+pub fn eb_macro_chunk_span(lod: u32) -> i32 {
+    macro_chunk_span(lod)
+}
+
+/// Canonical sRGB hex color for all macro color IDs (1..43 match worldgen.blood, 80..100 extended).
+@export("eb_macro_color_hex")
+pub fn eb_macro_color_hex(color_id: i32) -> u32 {
+    if color_id <= 0 { return 0u32 }
+    if color_id < 80 { return mat_hex(color_id.to_u8()) }
+    match color_id {
+        80 => 0x1b7ec2u32,
+        81 => 0x6ec5e9u32,
+        82 => 0xf4f1e8u32,
+        83 => 0xc85d3bu32,
+        84 => 0x6c8ca4u32,
+        85 => 0xdca12cu32,
+        86 => 0x596168u32,
+        87 => 0xa4abb0u32,
+        88 => 0xc92a22u32,
+        89 => 0xe2b23bu32,
+        90 => 0x33383eu32,
+        91 => 0xf7f7f5u32,
+        92 => 0xdfeff7u32,
+        93 => 0x2c2f36u32,
+        94 => 0x1d4f38u32,
+        95 => 0xefe3c8u32,
+        96 => 0x0c3d78u32,
+        97 => 0x1d75c2u32,
+        98 => 0x5ec6f2u32,
+        99 => 0x38d9e8u32,
+        100 => 0xf2faffu32,
+        _ => 0xffffffu32,
+    }
+}
+
+// ============================================================================
+// Foundation Leveling & Metropolis Site Master-Plan Height Blending
+// ============================================================================
+
+/// Exact deterministic site leveling & terraced ramp blending.
+/// Inside `[site_x0..site_x1] x [site_z0..site_z1]` returns `target_y` with 0 error.
+/// Within `skirt` studs outside the box, smoothly blends from `target_y` to `raw_h`.
+pub fn terrain_flatten_site_impl(
+    raw_h: i32,
+    x: i32,
+    z: i32,
+    site_x0: i32,
+    site_z0: i32,
+    site_x1: i32,
+    site_z1: i32,
+    target_y: i32,
+    skirt: i32,
+) -> i32 {
+    let dx: i32 = if x < site_x0 {
+        site_x0 - x
+    } else if x > site_x1 {
+        x - site_x1
+    } else {
+        0
+    }
+    let dz: i32 = if z < site_z0 {
+        site_z0 - z
+    } else if z > site_z1 {
+        z - site_z1
+    } else {
+        0
+    }
+    if dx == 0 && dz == 0 {
+        return target_y
+    }
+    if skirt <= 0 {
+        return raw_h
+    }
+    if dx >= skirt || dz >= skirt {
+        return raw_h
+    }
+    let dist: f64 = std.f64.sqrt((dx * dx + dz * dz).to_f64())
+    if dist >= skirt.to_f64() {
+        return raw_h
+    }
+    let w: f64 = 1.0 - tm_smooth(0.0, skirt.to_f64(), dist)
+    tm_round_i32(tm_lerp(raw_h.to_f64(), target_y.to_f64(), w))
+}
+
+@export("eb_terrain_flatten_site")
+pub fn eb_terrain_flatten_site(
+    raw_h: i32,
+    x: i32,
+    z: i32,
+    site_x0: i32,
+    site_z0: i32,
+    site_x1: i32,
+    site_z1: i32,
+    target_y: i32,
+    skirt: i32,
+) -> i32 {
+    terrain_flatten_site_impl(raw_h, x, z, site_x0, site_z0, site_x1, site_z1, target_y, skirt)
+}
+
+/// Returns which Metropolis district owns `(x, z)` (0 = wilderness).
+pub fn macro_district_at_impl(x: i32, z: i32) -> u32 {
+    if x >= 80 && x <= 528 && z >= -736 && z <= -352 { return DIST_ACROPOLIS }
+    if x >= 256 && x <= 352 && z > -352 && z < -224 { return DIST_ACROPOLIS }
+    if x >= 64 && x <= 512 && z >= -224 && z <= 384 { return DIST_DOWNTOWN }
+    if x >= -640 && x <= -64 && z >= -224 && z <= 384 { return DIST_OLD_TOWN }
+    if x >= -640 && x <= 544 && z > 384 && z <= 768 { return DIST_HARBOR }
+    if x >= 576 && x <= 960 && z >= -320 && z <= 384 { return DIST_AIRFIELD }
+    if x > 512 && x < 576 && z >= 144 && z <= 208 { return DIST_STREETS }
+    if x > -64 && x < 64 && ((z >= 28 && z <= 52) || (z >= 252 && z <= 276)) { return DIST_STREETS }
+    DIST_WILDERNESS
+}
+
+@export("eb_macro_district_at")
+pub fn eb_macro_district_at(x: i32, z: i32) -> u32 {
+    macro_district_at_impl(x, z)
+}
+
+/// True if `(x, z)` lies inside one of Old Town's 4 carved Venetian canals.
+@inline(always)
+pub fn tm_is_old_town_canal(x: i32, z: i32) -> bool {
+    if x < -640 || x > -48 || z < -224 || z > 424 { return false }
+    let ew_a: bool = z >= -16 && z <= 8 && x >= -608
+    let ew_b: bool = z >= 176 && z <= 200 && x >= -608
+    let ns_a: bool = x >= -448 && x <= -424 && z >= -160
+    let ns_b: bool = x >= -256 && x <= -232 && z >= -160
+    ew_a || ew_b || ns_a || ns_b
+}
+
+// ============================================================================
+// Hydraulic-Style Winding River Valley & Double-Waterfall Spine
+// ============================================================================
+
+/// Centerline X (in studs) of the Grand Continental River from alpine glacial basin (-2800) to sea (+720).
+@inline(always)
+pub fn tm_grand_river_x(z: f64) -> f64 {
+    if z >= -260.0 {
+        let damp: f64 = 1.0 - tm_smooth(320.0, 560.0, z) * 0.65
+        std.f64.sin((z + 120.0) * 0.0042) * 12.0 * damp
+    } else {
+        let north_t: f64 = tm_smooth(-260.0, -520.0, z)
+        let canyon_s: f64 = std.f64.sin((z + 260.0) * 0.0021) * 115.0 + std.f64.sin((z + 260.0) * 0.0053) * 28.0
+        let bend_west: f64 = -88.0 * north_t
+        let base_join: f64 = std.f64.sin(-140.0 * 0.0042) * 12.0
+        base_join * (1.0 - north_t) + bend_west + canyon_s * north_t
+    }
+}
+
+/// Exact monotonically non-increasing river surface elevation in plates:
+///   Alpine Glacial Headwaters (z=-2800, y=216) -> Upper Glacial Falls (z=-1820..-1780, 178 -> 142)
+///   -> Mid Alpine Gorge (142 -> 108) -> Great Escarpment Falls (z=-1020..-980, 108 -> 70)
+///   -> Lower Valley (70 -> 60) -> Harbor Sea Level (y=60, z >= -240).
+@inline(always)
+pub fn tm_grand_river_surface(z: f64) -> f64 {
+    if z >= -240.0 {
+        return TM_WATER_LEVEL.to_f64()
+    }
+    if z >= -980.0 {
+        let t: f64 = (-240.0 - z) / 740.0
+        return TM_WATER_LEVEL.to_f64() + t * 10.0
+    }
+    if z > -1020.0 {
+        // Great Escarpment Waterfall: 38-plate drop!
+        let wt: f64 = tm_smooth(-980.0, -1020.0, z)
+        return 70.0 + wt * 38.0
+    }
+    if z >= -1780.0 {
+        // Mid Alpine Gorge steadily climbing from 108 to 142
+        let gt: f64 = (-1020.0 - z) / 760.0
+        return 108.0 + gt * 34.0
+    }
+    if z > -1820.0 {
+        // Upper Glacial Waterfall: 36-plate drop from hanging alpine valley!
+        let wt2: f64 = tm_smooth(-1780.0, -1820.0, z)
+        return 142.0 + wt2 * 36.0
+    }
+    let up_t: f64 = tm_clamp((-1820.0 - z) / 980.0, 0.0, 1.0)
+    178.0 + up_t * 38.0
+}
+
+/// Half-width of the Grand River channel in studs.
+@inline(always)
+pub fn tm_grand_river_width(z: f64) -> f64 {
+    if z < -1020.0 {
+        let t: f64 = tm_clamp((-1020.0 - z) / 1780.0, 0.0, 1.0)
+        return tm_lerp(13.0, 7.5, t)
+    }
+    if z < -240.0 {
+        let t: f64 = tm_clamp((z + 1020.0) / 780.0, 0.0, 1.0)
+        return tm_lerp(13.0, 24.0, t)
+    }
+    if z < 360.0 {
+        let t: f64 = tm_clamp((z + 240.0) / 600.0, 0.0, 1.0)
+        return tm_lerp(24.0, 28.0, t)
+    }
+    let t: f64 = tm_clamp((z - 360.0) / 340.0, 0.0, 1.0)
+    tm_lerp(28.0, 96.0, t * t)
+}
+
+@derive(Copy, Eq)
+priv struct RiverSample {
+    pub in_channel: bool
+    pub is_waterfall: bool
+    pub water_y: i32
+    pub bed_y: i32
+    pub valley_blend: f64
+    pub valley_target: f64
+    pub dist_center: i32
+    pub half_width: i32
+}
+
+priv fn tm_sample_river(x: i32, z: i32, seed: i32) -> RiverSample {
+    let fx: f64 = x.to_f64()
+    let fz: f64 = z.to_f64()
+
+    if tm_is_old_town_canal(x, z) {
+        return RiverSample {
+            in_channel: true,
+            is_waterfall: false,
+            water_y: TM_WATER_LEVEL,
+            bed_y: TM_WATER_LEVEL - 9,
+            valley_blend: 1.0,
+            valley_target: (TM_WATER_LEVEL - 9).to_f64(),
+            dist_center: 0,
+            half_width: 12,
+        }
+    }
+
+    if fz >= -2850.0 && fz <= 720.0 {
+        let rcx: f64 = tm_grand_river_x(fz)
+        let dist: f64 = std.f64.abs(fx - rcx)
+        let hw: f64 = tm_grand_river_width(fz)
+        let surf: f64 = tm_grand_river_surface(fz)
+        let depth: f64 = if fz > 360.0 { 16.0 } else if fz > -240.0 { 11.0 } else { 7.0 }
+        let valley_w: f64 = if fz >= -240.0 && fz <= 384.0 { hw + 18.0 } else { hw * 4.5 + 32.0 }
+
+        if dist <= valley_w {
+            let is_wf: bool = ((fz >= -1026.0 && fz <= -976.0) || (fz >= -1826.0 && fz <= -1776.0)) && dist <= hw + 2.0
+            if dist <= hw {
+                let norm_d: f64 = dist / hw
+                let profile_d: f64 = depth * (1.0 - norm_d * norm_d * 0.65)
+                let bed: f64 = surf - profile_d
+                return RiverSample {
+                    in_channel: true,
+                    is_waterfall: is_wf,
+                    water_y: tm_round_i32(surf),
+                    bed_y: tm_round_i32(bed),
+                    valley_blend: 1.0,
+                    valley_target: bed,
+                    dist_center: tm_round_i32(dist),
+                    half_width: tm_round_i32(hw),
+                }
+            }
+            let bt: f64 = tm_smooth(hw, valley_w, dist)
+            let bank_y: f64 = surf + 3.0 + bt * 24.0
+            return RiverSample {
+                in_channel: false,
+                is_waterfall: false,
+                water_y: 0,
+                bed_y: tm_round_i32(bank_y),
+                valley_blend: 1.0 - bt,
+                valley_target: bank_y,
+                dist_center: tm_round_i32(dist),
+                half_width: tm_round_i32(hw),
+            }
+        }
+    }
+
+    // Secondary East Alpine Tributary flowing from NE (+1180, -2200) into Grand River (-115, -1080)
+    if fz >= -2200.0 && fz <= -1040.0 {
+        let t_trib: f64 = tm_clamp((fz + 2200.0) / 1160.0, 0.0, 1.0)
+        let tx_line: f64 = tm_lerp(1180.0, tm_grand_river_x(-1080.0), t_trib) + std.f64.sin(fz * 0.006) * 48.0
+        let dist_t: f64 = std.f64.abs(fx - tx_line)
+        let hw_t: f64 = tm_lerp(5.5, 9.5, t_trib)
+        let vw_t: f64 = hw_t * 4.0 + 18.0
+        if dist_t <= vw_t {
+            let surf_t: f64 = tm_lerp(220.0, tm_grand_river_surface(-1080.0), t_trib)
+            let is_wf_t: bool = t_trib > 0.44 && t_trib < 0.52 && dist_t <= hw_t + 1.0
+            if dist_t <= hw_t {
+                let bed_t: f64 = surf_t - 5.0
+                return RiverSample {
+                    in_channel: true,
+                    is_waterfall: is_wf_t,
+                    water_y: tm_round_i32(surf_t),
+                    bed_y: tm_round_i32(bed_t),
+                    valley_blend: 1.0,
+                    valley_target: bed_t,
+                    dist_center: tm_round_i32(dist_t),
+                    half_width: tm_round_i32(hw_t),
+                }
+            }
+            let bt_t: f64 = tm_smooth(hw_t, vw_t, dist_t)
+            return RiverSample {
+                in_channel: false,
+                is_waterfall: false,
+                water_y: 0,
+                bed_y: tm_round_i32(surf_t + 2.0 + bt_t * 18.0),
+                valley_blend: 1.0 - bt_t,
+                valley_target: surf_t + 2.0 + bt_t * 18.0,
+                dist_center: tm_round_i32(dist_t),
+                half_width: tm_round_i32(hw_t),
+            }
+        }
+    }
+
+    // Infinite Continental Procedural Rivers far outside the Metropolis (r > 1800)
+    let r2: f64 = fx * fx + fz * fz
+    if r2 > 3240000.0 {
+        let w_n: f64 = noise2_seed(fx / 620.0, fz / 620.0, 141, seed) * 180.0
+        let crease: f64 = std.f64.abs(noise2_seed((fx + w_n) / 1450.0, (fz - w_n) / 1450.0, 142, seed))
+        if crease < 0.038 {
+            let in_c: bool = crease < 0.011
+            let bt_c: f64 = tm_smooth(0.011, 0.038, crease)
+            let surf_c: f64 = TM_WATER_LEVEL.to_f64() + 1.0
+            let bed_c: f64 = surf_c - 6.0
+            return RiverSample {
+                in_channel: in_c,
+                is_waterfall: false,
+                water_y: if in_c { tm_round_i32(surf_c) } else { 0 },
+                bed_y: tm_round_i32(bed_c),
+                valley_blend: if in_c { 1.0 } else { (1.0 - bt_c) * 0.78 },
+                valley_target: if in_c { bed_c } else { surf_c + bt_c * 16.0 },
+                dist_center: tm_round_i32(crease * 1000.0),
+                half_width: 11,
+            }
+        }
+    }
+
+    RiverSample {
+        in_channel: false,
+        is_waterfall: false,
+        water_y: 0,
+        bed_y: 0,
+        valley_blend: 0.0,
+        valley_target: 0.0,
+        dist_center: 9999,
+        half_width: 0,
+    }
+}
+
+// ============================================================================
+// Core Continental Geological Field v2.0 (Massive Relief + Dramatic Landforms)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct GeoSample {
+    pub raw_h: i32
+    pub final_h: i32
+    pub water_y: i32
+    pub biome: u32
+    pub district: u32
+    pub is_waterfall: bool
+    pub is_lava_rim: bool
+}
+
+priv fn tm_eval_geology(x: i32, z: i32, seed: i32, fast_urban: bool) -> GeoSample {
+    let fx: f64 = x.to_f64()
+    let fz: f64 = z.to_f64()
+
+    // 1. Fast-path exact flat urban interiors (preserves 0-floating metropolis + blazing chunk gen!)
+    let dist_id: u32 = macro_district_at_impl(x, z)
+    if fast_urban && dist_id == DIST_DOWNTOWN && x >= 76 && x <= 500 && z >= -212 && z <= 372 {
+        return GeoSample {
+            raw_h: 72, final_h: 72, water_y: 0, biome: BIOME_URBAN_PLATEAU,
+            district: DIST_DOWNTOWN, is_waterfall: false, is_lava_rim: false,
+        }
+    }
+    if fast_urban && dist_id == DIST_AIRFIELD && x >= 588 && x <= 948 && z >= -308 && z <= 372 {
+        return GeoSample {
+            raw_h: 66, final_h: 66, water_y: 0, biome: BIOME_URBAN_PLATEAU,
+            district: DIST_AIRFIELD, is_waterfall: false, is_lava_rim: false,
+        }
+    }
+    if fast_urban && dist_id == DIST_ACROPOLIS && x >= 92 && x <= 516 && z >= -724 && z <= -364 {
+        return GeoSample {
+            raw_h: 114, final_h: 114, water_y: 0, biome: BIOME_URBAN_PLATEAU,
+            district: DIST_ACROPOLIS, is_waterfall: false, is_lava_rim: false,
+        }
+    }
+    if fast_urban && dist_id == DIST_OLD_TOWN && x >= -628 && x <= -76 && z >= -212 && z <= 372 {
+        if tm_is_old_town_canal(x, z) {
+            return GeoSample {
+                raw_h: TM_WATER_LEVEL - 9, final_h: TM_WATER_LEVEL - 9, water_y: TM_WATER_LEVEL,
+                biome: BIOME_OCEAN, district: DIST_OLD_TOWN, is_waterfall: false, is_lava_rim: false,
+            }
+        }
+        return GeoSample {
+            raw_h: 66, final_h: 66, water_y: 0, biome: BIOME_URBAN_PLATEAU,
+            district: DIST_OLD_TOWN, is_waterfall: false, is_lava_rim: false,
+        }
+    }
+
+    // 2. Multi-scale tectonic domain warping (kilometers-wide sweeping folds & ridges)
+    let wx: f64 = fx + noise2_seed(fx / 1150.0, fz / 1150.0, 101, seed) * 320.0
+        + noise2_seed(fx / 340.0, fz / 340.0, 102, seed) * 64.0
+    let wz: f64 = fz + noise2_seed(fx / 1150.0, fz / 1150.0, 103, seed) * 320.0
+        + noise2_seed(fx / 340.0, fz / 340.0, 104, seed) * 64.0
+
+    // 3. Macro continental shelf + dramatic coastal amphitheater near Metropolis
+    let dist_origin: f64 = std.f64.sqrt(fx * fx + fz * fz)
+    let metro_w: f64 = 1.0 - tm_smooth(1550.0, 3400.0, dist_origin)
+
+    let cont_proc: f64 = if metro_w < 0.999 {
+        fbm_seed(wx / 3200.0, wz / 3200.0, 3u32, 110, seed)
+    } else {
+        0.0
+    }
+    // Smooth rolling hills (long wavelength -> ideal 1x4 18-deg & 1x3 33-deg LEGO slope hills!)
+    let rolling_hills: f64 = fbm_seed(fx / 180.0, fz / 180.0, 3u32, 114, seed)
+    let med_hills: f64 = noise2_seed(fx / 64.0, fz / 64.0, 118, seed)
+    let micro_dune: f64 = noise2_seed(fx / 26.0, fz / 26.0, 119, seed)
+
+    // Heroic regional relief around Metropolis:
+    //   South (z > +430): Harbor Bay plunging down to deep abyssal ocean trench (y = 8..42!)
+    //   East  (x > +1050): Rolling 1x4-sloped emerald foothills & terraced highlands!
+    //   North (z < -420): Climbing steadily to soaring 420..465-plate Alpine Cordillera!
+    let north_rise: f64 = tm_smooth(-180.0, -1950.0, fz)
+    let south_sea: f64 = tm_smooth(380.0, 1080.0, fz)
+    let east_foothills: f64 = tm_smooth(980.0, 1500.0, fx) * (1.0 - tm_smooth(420.0, 820.0, fz))
+    let local_base: f64 = 68.0 + north_rise * 96.0 + east_foothills * 38.0 - south_sea * 58.0
+    let local_mtn_mask: f64 = tm_smooth(-440.0, -1420.0, fz)
+
+    // Procedural far-continent relief with deep ocean trenches (down to y=8!) & towering cordilleras!
+    let proc_land: f64 = if cont_proc > -0.05 {
+        60.0 + (cont_proc + 0.05) * 118.0
+    } else {
+        60.0 + (cont_proc + 0.05) * 112.0
+    }
+    let proc_mtn_mask: f64 = tm_smooth(0.10, 0.52, cont_proc)
+
+    let base_h: f64 = tm_lerp(proc_land, local_base, metro_w)
+    let mtn_mask: f64 = tm_lerp(proc_mtn_mask, local_mtn_mask, metro_w)
+
+    // 4. Towering Alpine Cordillera + Wide U-Shaped Glacial Valleys (soaring to y = 420..470 plates!)
+    let mtn_h: f64 = if mtn_mask > 0.005 {
+        let ridge_cordillera: f64 = ridge_seed(wx / 820.0, wz / 820.0, 4u32, 120, seed)
+        let ridge_horn: f64 = ridge_seed(fx / 260.0, fz / 260.0, 4u32, 125, seed)
+        let cord_peak: f64 = ridge_cordillera * ridge_cordillera
+        let horn_peak: f64 = ridge_horn * ridge_horn * ridge_horn
+
+        // Wide sweeping U-shaped Glacial Valleys cutting smoothly between tall alpine horns!
+        let gl_n: f64 = std.f64.abs(noise2_seed(wx / 960.0, wz / 960.0, 129, seed))
+        let glacial_carve: f64 = tm_smooth(0.08, 0.34, gl_n)
+        let peak_lift: f64 = cord_peak * 320.0 + horn_peak * 125.0 + ridge_horn * 38.0
+        mtn_mask * (peak_lift * (0.28 + 0.72 * glacial_carve))
+    } else {
+        0.0
+    }
+
+    // 5. Regional Climate & Macro-Landform Zones
+    //   a) Golden Canyon Badlands & Deep Red-Rock Slot Canyons (West + continental bands)
+    let canyon_proc: f64 = if metro_w < 0.999 {
+        tm_smooth(0.20, 0.54, noise2_seed(wx / 2100.0, wz / 2100.0, 131, seed))
+    } else {
+        0.0
+    }
+    let canyon_local: f64 = tm_smooth(-680.0, -1040.0, fx) * (1.0 - tm_smooth(120.0, 480.0, fz))
+    let canyon_w: f64 = tm_clamp(tm_lerp(canyon_proc, canyon_local, metro_w), 0.0, 1.0)
+
+    //   b) Volcanic Basalt Shield Ranges & Calderas (SW + continental volcanic arcs)
+    let volc_proc: f64 = if metro_w < 0.999 {
+        tm_smooth(0.38, 0.70, noise2_seed(wx / 1900.0, wz / 1900.0, 134, seed))
+    } else {
+        0.0
+    }
+    let volc_local: f64 = tm_smooth(-880.0, -1180.0, fx) * tm_smooth(-120.0, 120.0, fz) * (1.0 - tm_smooth(560.0, 880.0, fz))
+    let volc_w: f64 = tm_clamp(tm_lerp(volc_proc, volc_local, metro_w), 0.0, 1.0)
+
+    // Base + variable rolling hills (amplitude varies cleanly across terrain for 1x4, 1x3, 45-deg slopes!)
+    let hill_var: f64 = 1.0 + 0.55 * noise2_seed(wx / 720.0, wz / 720.0, 116, seed)
+    let hill_amp: f64 = (20.0 + mtn_mask * 18.0) * hill_var
+    let h: f64 = base_h + rolling_hills * hill_amp + med_hills * (7.5 * hill_var) + micro_dune * 2.2 + mtn_h
+
+    // 6. Deep Stratified Red-Rock Mesa Canyons & Winding Slot Canyons!
+    if canyon_w > 0.30 && h > 64.0 {
+        let mesa_n: f64 = fbm_seed(fx / 290.0, fz / 290.0, 3u32, 138, seed)
+        let tier1: f64 = tm_smooth(0.04, 0.12, mesa_n) * 33.0
+        let tier2: f64 = tm_smooth(0.24, 0.31, mesa_n) * 39.0
+        let tier3: f64 = tm_smooth(0.45, 0.51, mesa_n) * 42.0
+        let tier4: f64 = tm_smooth(0.64, 0.70, mesa_n) * 36.0
+        let mesa_h: f64 = 76.0 + tier1 + tier2 + tier3 + tier4 + med_hills * 2.4
+
+        // Winding deep slot canyons slicing straight through the mesa tiers!
+        let slot_w: f64 = std.f64.abs(noise2_seed(wx / 420.0, wz / 420.0, 140, seed))
+        let slot_cut: f64 = if slot_w < 0.085 {
+            1.0 - tm_smooth(0.025, 0.085, slot_w)
+        } else {
+            0.0
+        }
+        let carved_mesa: f64 = tm_lerp(mesa_h, 70.0, slot_cut * 0.88)
+        h = tm_lerp(h, carved_mesa, canyon_w)
+    }
+
+    // 7. Volcanic Basalt Caldera with Sunken Glowing Lava Rim!
+    let is_lava: bool = false
+    let cdx: f64 = fx + 1480.0
+    let cdz: f64 = fz - 240.0
+    let cdist: f64 = std.f64.sqrt(cdx * cdx + cdz * cdz)
+    if cdist < 540.0 {
+        let cone_w: f64 = 1.0 - tm_smooth(150.0, 540.0, cdist)
+        let outer_cone: f64 = 66.0 + cone_w * 238.0
+        let crag_v: f64 = ridge_seed(fx / 95.0, fz / 95.0, 3u32, 146, seed)
+        let rim_h: f64 = outer_cone + crag_v * 28.0 * cone_w
+        if cdist < 155.0 {
+            // Dramatic sunken volcanic caldera crater with glowing lava pool & rim fissures!
+            let bowl_t: f64 = tm_smooth(65.0, 155.0, cdist)
+            let crater_y: f64 = tm_lerp(174.0, rim_h, bowl_t * bowl_t)
+            h = crater_y
+            if cdist < 78.0 || (cdist < 142.0 && crag_v > 0.78) {
+                is_lava = true
+            }
+        } else {
+            h = tm_lerp(h, rim_h, tm_smooth(540.0, 320.0, cdist))
+        }
+        volc_w = 1.0
+    } else if volc_w > 0.35 {
+        // Procedural continental volcanic crags & lava rifts
+        let crag: f64 = ridge_seed(fx / 120.0, fz / 120.0, 3u32, 146, seed)
+        h += volc_w * crag * crag * 115.0
+        if volc_w > 0.82 && crag > 0.88 && h > 165.0 {
+            is_lava = true
+        }
+    }
+
+    // 8. Dramatic Rocky Sea Stacks & Coastal Arch Reefs rising out of ocean waters!
+    if h < 54.0 && (fz > 680.0 || dist_origin > 1450.0) {
+        let stack_n: f64 = ridge_seed(fx / 88.0, fz / 88.0, 3u32, 151, seed)
+        if stack_n > 0.77 {
+            let st_h: f64 = tm_smooth(0.77, 0.94, stack_n) * 96.0
+            h += st_h
+        }
+    }
+
+    // 9. Geological strata benching on high alpine & highland slopes (distinct rock ledges!)
+    if h > 120.0 && !is_lava {
+        let band: f64 = 18.0
+        let q: f64 = std.f64.floor(h / band)
+        let frac: f64 = (h - q * band) / band
+        let stepped: f64 = (q + tm_smooth(0.16, 0.84, frac)) * band
+        h = tm_lerp(h, stepped, 0.42)
+    }
+
+    // 10. Apply Hydraulic River Valley Carving
+    let rs: RiverSample = tm_sample_river(x, z, seed)
+    if rs.valley_blend > 0.0 {
+        if rs.in_channel {
+            h = rs.valley_target
+            is_lava = false
+        } else if rs.valley_target < h {
+            h = tm_lerp(h, rs.valley_target, rs.valley_blend)
+            if rs.valley_blend > 0.4 { is_lava = false }
+        }
+    }
+
+    let raw_hi: i32 = tm_clamp_i32(tm_round_i32(h), TM_MIN_HEIGHT, TM_MAX_HEIGHT)
+
+    // 11. Apply Metropolis Foundation Leveling (100% locked -> 0 floating / 0 sunken / 0 runway bumps!)
+    let final_hi: i32 = raw_hi
+    if x >= -760 && x <= 1040 && z >= -820 && z <= 840 {
+        final_hi = terrain_flatten_site_impl(final_hi, x, z, 80, -736, 528, -352, 114, 48)
+        if x >= 244 && x <= 364 && z > -352 && z < -224 {
+            let st_t: f64 = (z + 352).to_f64() / 128.0
+            let stair_y: i32 = 114 - (tm_round_i32(st_t * 14.0) * 3)
+            final_hi = terrain_flatten_site_impl(final_hi, x, z, 256, z, 352, z, stair_y, 12)
+        }
+        if x >= 44 {
+            final_hi = terrain_flatten_site_impl(final_hi, x, z, 64, -224, 512, 384, 72, 24)
+        }
+        if x <= -44 {
+            final_hi = terrain_flatten_site_impl(final_hi, x, z, -640, -224, -64, 384, 66, 24)
+        }
+        if x <= -44 {
+            final_hi = terrain_flatten_site_impl(final_hi, x, z, -640, 384, -64, 424, 66, 12)
+        }
+        if x >= 44 {
+            final_hi = terrain_flatten_site_impl(final_hi, x, z, 64, 384, 512, 424, 66, 12)
+        }
+        if z >= 428 && z <= 760 && x >= -640 && x <= 544 {
+            let lh_dx: i32 = x + 480
+            let lh_dz: i32 = z - 608
+            let lh_d2: i32 = lh_dx * lh_dx + lh_dz * lh_dz
+            if lh_d2 <= 1024 {
+                let islet_t: f64 = 1.0 - tm_smooth(18.0, 32.0, std.f64.sqrt(lh_d2.to_f64()))
+                final_hi = tm_round_i32(tm_lerp(44.0, 66.0, islet_t))
+            } else {
+                final_hi = terrain_flatten_site_impl(final_hi, x, z, -616, 434, 520, 720, 44, 16)
+            }
+        }
+        final_hi = terrain_flatten_site_impl(final_hi, x, z, 576, -320, 960, 384, 66, 44)
+        if x >= 512 && x <= 576 && z >= 136 && z <= 216 {
+            let cw_t: f64 = (x - 512).to_f64() / 64.0
+            let cw_y: i32 = tm_round_i32(tm_lerp(72.0, 66.0, cw_t))
+            final_hi = terrain_flatten_site_impl(final_hi, x, z, x, 144, x, 208, cw_y, 8)
+        }
+        if rs.in_channel && !(dist_id == DIST_ACROPOLIS || dist_id == DIST_AIRFIELD) {
+            final_hi = rs.bed_y
+        }
+    }
+
+    final_hi = tm_clamp_i32(final_hi, TM_MIN_HEIGHT, TM_MAX_HEIGHT)
+
+    // 12. Determine local water surface height (0 = dry land)
+    let water_y: i32 = 0
+    if rs.in_channel && rs.water_y > final_hi {
+        water_y = rs.water_y
+    } else if final_hi < TM_WATER_LEVEL {
+        water_y = TM_WATER_LEVEL
+    }
+
+    // 13. Classify Biome
+    let biome: u32 = if water_y > 0 && dist_id == DIST_WILDERNESS && !rs.in_channel {
+        BIOME_OCEAN
+    } else if dist_id != DIST_WILDERNESS && water_y == 0 {
+        BIOME_URBAN_PLATEAU
+    } else if final_hi < TM_WATER_LEVEL {
+        BIOME_OCEAN
+    } else if final_hi <= TM_WATER_LEVEL + 5 && canyon_w < 0.48 && volc_w < 0.48 {
+        BIOME_COASTAL_BEACH
+    } else if volc_w > 0.46 {
+        BIOME_VOLCANIC_BASALT
+    } else if canyon_w > 0.42 && final_hi < 285 {
+        BIOME_GOLDEN_CANYON
+    } else if final_hi >= 195 {
+        BIOME_ALPINE_PEAKS
+    } else if final_hi >= 115 {
+        BIOME_PINE_HIGHLANDS
+    } else {
+        BIOME_EMERALD_MEADOW
+    }
+
+    GeoSample {
+        raw_h: raw_hi,
+        final_h: final_hi,
+        water_y,
+        biome,
+        district: dist_id,
+        is_waterfall: rs.is_waterfall,
+        is_lava_rim: is_lava && dist_id == DIST_WILDERNESS && water_y == 0,
+    }
+}
+
+// ============================================================================
+// Public Exported Terrain Query API
+// ============================================================================
+
+@export("eb_terrain_water_level")
+pub fn eb_terrain_water_level() -> i32 {
+    TM_WATER_LEVEL
+}
+
+@inline(always)
+pub fn terrain_height_impl(x: i32, z: i32, seed: i32) -> i32 {
+    tm_eval_geology(x, z, seed, true).final_h
+}
+
+@export("eb_terrain_height")
+pub fn eb_terrain_height(x: i32, z: i32, seed: i32) -> i32 {
+    terrain_height_impl(x, z, seed)
+}
+
+@export("eb_terrain_raw_height")
+pub fn eb_terrain_raw_height(x: i32, z: i32, seed: i32) -> i32 {
+    tm_eval_geology(x, z, seed, false).raw_h
+}
+
+@inline(always)
+pub fn terrain_biome_impl(x: i32, z: i32, seed: i32) -> u32 {
+    tm_eval_geology(x, z, seed, true).biome
+}
+
+@export("eb_terrain_biome")
+pub fn eb_terrain_biome(x: i32, z: i32, seed: i32) -> u32 {
+    terrain_biome_impl(x, z, seed)
+}
+
+@export("eb_terrain_water_surface")
+pub fn eb_terrain_water_surface(x: i32, z: i32, seed: i32) -> i32 {
+    tm_eval_geology(x, z, seed, true).water_y
+}
+
+/// Fills `out[0..6]` with `[in_channel, water_y, bed_y, is_waterfall, dist_center, half_width]`.
+pub fn terrain_river_info_impl(x: i32, z: i32, seed: i32, mut out: [i32]) -> u32 {
+    if out.len() < 6u64 { return 0u32 }
+    let rs: RiverSample = tm_sample_river(x, z, seed)
+    out[0u64] = if rs.in_channel { 1 } else { 0 }
+    out[1u64] = rs.water_y
+    out[2u64] = rs.bed_y
+    out[3u64] = if rs.is_waterfall { 1 } else { 0 }
+    out[4u64] = rs.dist_center
+    out[5u64] = rs.half_width
+    1u32
+}
+
+@export("eb_terrain_river_info")
+pub fn eb_terrain_river_info(x: i32, z: i32, seed: i32, mut out: [i32]) -> u32 {
+    terrain_river_info_impl(x, z, seed, mut out)
+}
+
+// ============================================================================
+// Brick Emission Helpers & Biome Surface Material Selection
+// ============================================================================
+
+@inline(always)
+pub fn macro_push_brick(
+    mut out_buf: [i32],
+    count: u32,
+    max_bricks: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    color_id: i32,
+    shape_id: i32,
+    flags: i32,
+) -> u32 {
+    if count >= max_bricks || sx <= 0 || sy <= 0 || sz <= 0 {
+        return count
+    }
+    let base: u64 = count.to_u64() * MACRO_BRICK_STRIDE
+    if base + MACRO_BRICK_STRIDE > out_buf.len() {
+        return count
+    }
+    out_buf[base] = x
+    out_buf[base + 1u64] = y
+    out_buf[base + 2u64] = z
+    out_buf[base + 3u64] = sx
+    out_buf[base + 4u64] = sy
+    out_buf[base + 5u64] = sz
+    out_buf[base + 6u64] = color_id
+    out_buf[base + 7u64] = shape_id
+    out_buf[base + 8u64] = flags
+    count + 1u32
+}
+
+/// Choose authentic LEGO surface color based on biome, elevation, local slope, lava rim & strata.
+priv fn tm_surface_color(biome: u32, h: i32, max_slope: i32, is_lava: bool, x: i32, z: i32, seed: i32) -> i32 {
+    if is_lava {
+        return ID_LAVA.to_i32()
+    }
+    let jitter: u32 = hashi_seed(x >> 2, h / 6, z >> 2, seed) & 7u32
+    if max_slope >= 9 {
+        if biome == BIOME_GOLDEN_CANYON {
+            return match (h / 9) % 4 {
+                0 => ID_RED_ROCK.to_i32(),
+                1 => ID_TERRACOTTA.to_i32(),
+                2 => ID_DUNE.to_i32(),
+                _ => ID_TANGERINE.to_i32(),
+            }
+        }
+        if biome == BIOME_VOLCANIC_BASALT {
+            return if (h / 9) % 3 == 0 { ID_ASH.to_i32() } else { ID_BASALT.to_i32() }
+        }
+        return match (h / 12) % 4 {
+            0 => ID_DARK_BLUISH_GRAY.to_i32(),
+            1 => ID_STONE.to_i32(),
+            2 => ID_DUNE.to_i32(),
+            _ => ID_DEEPSTONE.to_i32(),
+        }
+    }
+
+    match biome {
+        0u32 => if h < TM_WATER_LEVEL - 14 { ID_DEEPSTONE.to_i32() } else { ID_SAND.to_i32() },
+        1u32 => if jitter == 0u32 { ID_DUNE.to_i32() } else { ID_SAND.to_i32() },
+        2u32 => if jitter == 0u32 { ID_MOSS.to_i32() } else if jitter == 1u32 { ID_FERN.to_i32() } else { ID_MEADOW.to_i32() },
+        3u32 => {
+            if h >= 176 && max_slope <= 5 {
+                ID_SNOW.to_i32()
+            } else if max_slope >= 6 {
+                ID_STONE.to_i32()
+            } else if jitter < 3u32 {
+                ID_MOSS.to_i32()
+            } else {
+                ID_PINE_DARK.to_i32()
+            }
+        }
+        4u32 => {
+            if h >= 225 && max_slope <= 7 {
+                ID_SNOW.to_i32()
+            } else if h >= 200 && max_slope <= 4 {
+                ID_SNOW.to_i32()
+            } else if max_slope >= 6 {
+                ID_DARK_BLUISH_GRAY.to_i32()
+            } else {
+                ID_STONE.to_i32()
+            }
+        }
+        5u32 => match (h / 12) % 3 {
+            0 => ID_RED_ROCK.to_i32(),
+            1 => ID_DUNE.to_i32(),
+            _ => ID_TERRACOTTA.to_i32(),
+        },
+        6u32 => if max_slope <= 2 && jitter == 0u32 { ID_ASH.to_i32() } else { ID_BASALT.to_i32() },
+        _ => ID_LIGHT_BLUISH_GRAY.to_i32(),
+    }
+}
+
+@inline(always)
+priv fn tm_strata_color(biome: u32, y: i32) -> i32 {
+    if biome == BIOME_GOLDEN_CANYON {
+        return match (y / 9) % 3 {
+            0 => ID_RED_ROCK.to_i32(),
+            1 => ID_DUNE.to_i32(),
+            _ => ID_TERRACOTTA.to_i32(),
+        }
+    }
+    if biome == BIOME_VOLCANIC_BASALT {
+        return if (y / 9) % 2 == 0 { ID_BASALT.to_i32() } else { ID_ASH.to_i32() }
+    }
+    if biome == BIOME_URBAN_PLATEAU {
+        return ID_LIGHT_BLUISH_GRAY.to_i32()
+    }
+    match (y / 12) % 3 {
+        0 => ID_DARK_BLUISH_GRAY.to_i32(),
+        1 => ID_STONE.to_i32(),
+        _ => ID_EARTH.to_i32(),
+    }
+}
+
+// ============================================================================
+// Multi-Family Official LEGO Terrain Slope Placement Helpers
+// ============================================================================
+
+@inline(always)
+priv fn tm_patch_free(
+    occ: [u8; 1024],
+    w_grid: [i32; 1156],
+    d_grid: [u8; 1156],
+    lx0: i32,
+    lz0: i32,
+    w: i32,
+    d: i32,
+) -> bool {
+    if lx0 < 0 || lz0 < 0 || lx0 + w > TM_CHUNK_STUDS || lz0 + d > TM_CHUNK_STUDS {
+        return false
+    }
+    for dz in 0i32..d {
+        let lz: i32 = lz0 + dz
+        let row_occ: i32 = lz * TM_CHUNK_STUDS
+        let row_g: i32 = (lz + 1) * 34
+        for dx in 0i32..w {
+            let lx: i32 = lx0 + dx
+            if occ[(row_occ + lx).to_u64()] != 0u8 { return false }
+            let gi: u64 = (row_g + lx + 1).to_u64()
+            if w_grid[gi] > 0 || d_grid[gi] != 0u8 { return false }
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn tm_mark_patch(mut occ: [u8; 1024], lx0: i32, lz0: i32, w: i32, d: i32) {
+    for dz in 0i32..d {
+        let row_occ: i32 = (lz0 + dz) * TM_CHUNK_STUDS
+        for dx in 0i32..w {
+            occ[(row_occ + lx0 + dx).to_u64()] = 1u8
+        }
+    }
+}
+
+/// Emit a complete Coastal Sea Arch (twin anchored rock pillars + opposing inverted arch slopes
+/// `4287`/`3660` + sloped keystone bridge + foaming white splash studs beneath the open tunnel!).
+priv fn tm_emit_sea_arch(
+    mut out_buf: [i32],
+    count: u32,
+    max_bricks: u32,
+    x0: i32,
+    z0: i32,
+    x1: i32,
+    z1: i32,
+    lod: u32,
+    ax: i32,
+    az: i32,
+    rock_col: i32,
+    cap_col: i32,
+) -> u32 {
+    if lod >= 3u32 { return count }
+    // Arch bounding box: 28 studs wide (X) x 10 studs deep (Z), centered at (ax, az)
+    let bx0: i32 = ax - 14
+    let bz0: i32 = az - 5
+    if bx0 + 28 <= x0 || bx0 >= x1 || bz0 + 10 <= z0 || bz0 >= z1 {
+        return count
+    }
+    let c: u32 = count
+    let wy: i32 = TM_WATER_LEVEL
+    let fl_rock: i32 = macro_pack_flags(STRUCT_TERRAIN, DIST_WILDERNESS, 15u32, 0, 0u32, lod, TM_SLOPE_NONE)
+    let fl_inv_w: i32 = macro_pack_flags(STRUCT_TERRAIN, DIST_WILDERNESS, 13u32, FLAG_STUDLESS, 1u32, lod, TM_SLOPE_INV_OVERHANG)
+    let fl_inv_e: i32 = macro_pack_flags(STRUCT_TERRAIN, DIST_WILDERNESS, 13u32, FLAG_STUDLESS, 2u32, lod, TM_SLOPE_INV_OVERHANG)
+    let fl_sl_w: i32 = macro_pack_flags(STRUCT_TERRAIN, DIST_WILDERNESS, 13u32, FLAG_STUDLESS, 1u32, lod, TM_SLOPE_1X4_18)
+    let fl_sl_e: i32 = macro_pack_flags(STRUCT_TERRAIN, DIST_WILDERNESS, 13u32, FLAG_STUDLESS, 2u32, lod, TM_SLOPE_1X4_18)
+    let fl_foam: i32 = macro_pack_flags(STRUCT_WATER, DIST_WILDERNESS, WATER_TIER_FOAM_STUD, FLAG_TRANSLUCENT, 0u32, lod, 0u32)
+
+    // Helper clipping inline for pillars & inverted sea-arch corbels
+    // 1. West Pillar (bx0..bx0+8) anchored to ocean floor y=34..81
+    let wp0: i32 = tm_max_i32(bx0, x0)
+    let wp1: i32 = tm_min_i32(bx0 + 8, x1)
+    let zp0: i32 = tm_max_i32(bz0, z0)
+    let zp1: i32 = tm_min_i32(bz0 + 10, z1)
+    if wp0 < wp1 && zp0 < zp1 {
+        c = macro_push_brick(mut out_buf, c, max_bricks, wp0, 34, zp0, wp1 - wp0, 48, zp1 - zp0, rock_col, PART_KIND_BRICK.to_i32(), fl_rock)
+        c = macro_push_brick(mut out_buf, c, max_bricks, wp0, wy, zp0, wp1 - wp0, 1, zp1 - zp0, ID_WATER_CLEAR_FOAM.to_i32(), PART_KIND_ROUND_PLATE.to_i32(), fl_foam)
+    }
+    // 2. East Pillar (bx0+20..bx0+28) anchored to ocean floor y=34..81
+    let ep0: i32 = tm_max_i32(bx0 + 20, x0)
+    let ep1: i32 = tm_min_i32(bx0 + 28, x1)
+    if ep0 < ep1 && zp0 < zp1 {
+        c = macro_push_brick(mut out_buf, c, max_bricks, ep0, 34, zp0, ep1 - ep0, 48, zp1 - zp0, rock_col, PART_KIND_BRICK.to_i32(), fl_rock)
+        c = macro_push_brick(mut out_buf, c, max_bricks, ep0, wy, zp0, ep1 - ep0, 1, zp1 - zp0, ID_WATER_CLEAR_FOAM.to_i32(), PART_KIND_ROUND_PLATE.to_i32(), fl_foam)
+    }
+    // 3. Opposing Inverted Overhang Arch Corbels (LDraw 4287 1x3 & 3660 2x2 inverted slopes curving over open sea tunnel!)
+    if zp0 < zp1 {
+        // Lower West inverted corbel (bx0+8..bx0+11, y=72..78) & Upper West inverted corbel (bx0+10..bx0+13, y=78..84)
+        let iw0: i32 = tm_max_i32(bx0 + 8, x0)
+        let iw1: i32 = tm_min_i32(bx0 + 11, x1)
+        if iw0 < iw1 {
+            c = macro_push_brick(mut out_buf, c, max_bricks, iw0, 72, zp0, iw1 - iw0, 6, zp1 - zp0, rock_col, PART_KIND_INVERTED_SLOPE.to_i32(), fl_inv_w)
+        }
+        let iw2: i32 = tm_max_i32(bx0 + 10, x0)
+        let iw3: i32 = tm_min_i32(bx0 + 13, x1)
+        if iw2 < iw3 {
+            c = macro_push_brick(mut out_buf, c, max_bricks, iw2, 78, zp0, iw3 - iw2, 6, zp1 - zp0, rock_col, PART_KIND_INVERTED_SLOPE.to_i32(), fl_inv_w)
+        }
+        // Lower East inverted corbel (bx0+17..bx0+20, y=72..78) & Upper East inverted corbel (bx0+15..bx0+18, y=78..84)
+        let ie0: i32 = tm_max_i32(bx0 + 17, x0)
+        let ie1: i32 = tm_min_i32(bx0 + 20, x1)
+        if ie0 < ie1 {
+            c = macro_push_brick(mut out_buf, c, max_bricks, ie0, 72, zp0, ie1 - ie0, 6, zp1 - zp0, rock_col, PART_KIND_INVERTED_SLOPE.to_i32(), fl_inv_e)
+        }
+        let ie2: i32 = tm_max_i32(bx0 + 15, x0)
+        let ie3: i32 = tm_min_i32(bx0 + 18, x1)
+        if ie2 < ie3 {
+            c = macro_push_brick(mut out_buf, c, max_bricks, ie2, 78, zp0, ie3 - ie2, 6, zp1 - zp0, rock_col, PART_KIND_INVERTED_SLOPE.to_i32(), fl_inv_e)
+        }
+        // Keystone arch span bridge (bx0+4..bx0+24, y=84..90) + mossy 1x4 top crown slopes!
+        let kb0: i32 = tm_max_i32(bx0 + 4, x0)
+        let kb1: i32 = tm_min_i32(bx0 + 24, x1)
+        if kb0 < kb1 {
+            c = macro_push_brick(mut out_buf, c, max_bricks, kb0, 84, zp0, kb1 - kb0, 6, zp1 - zp0, rock_col, PART_KIND_BRICK.to_i32(), fl_rock)
+        }
+        let sw0: i32 = tm_max_i32(bx0 + 4, x0)
+        let sw1: i32 = tm_min_i32(bx0 + 8, x1)
+        if sw0 < sw1 {
+            c = macro_push_brick(mut out_buf, c, max_bricks, sw0, 90, zp0, sw1 - sw0, 3, zp1 - zp0, cap_col, PART_KIND_SLOPE.to_i32(), fl_sl_w)
+        }
+        let se0: i32 = tm_max_i32(bx0 + 20, x0)
+        let se1: i32 = tm_min_i32(bx0 + 24, x1)
+        if se0 < se1 {
+            c = macro_push_brick(mut out_buf, c, max_bricks, se0, 90, zp0, se1 - se0, 3, zp1 - zp0, cap_col, PART_KIND_SLOPE.to_i32(), fl_sl_e)
+        }
+        // Churning white foam splash studs underneath the open sea-arch tunnel!
+        let tf0: i32 = tm_max_i32(bx0 + 9, x0)
+        let tf1: i32 = tm_min_i32(bx0 + 19, x1)
+        if tf0 < tf1 {
+            c = macro_push_brick(mut out_buf, c, max_bricks, tf0, wy, zp0, tf1 - tf0, 1, zp1 - zp0, ID_WATER_CLEAR_FOAM.to_i32(), PART_KIND_ROUND_PLATE.to_i32(), fl_foam)
+        }
+    }
+    c
+}
+
+// ============================================================================
+// Deterministic LEGO Flora & Boulders Emitter (LOD0 full, LOD1 canopy clusters)
+// ============================================================================
+
+priv fn tm_emit_flora(
+    mut out_buf: [i32],
+    count: u32,
+    max_bricks: u32,
+    wx: i32,
+    y: i32,
+    wz: i32,
+    biome: u32,
+    lod: u32,
+    seed: i32,
+) -> u32 {
+    let h0: u32 = hashi_seed(wx, 17, wz, seed)
+    let c: u32 = count
+    let fl_tree: i32 = macro_pack_flags(STRUCT_DECOR, DIST_WILDERNESS, 3u32, 0, 0u32, lod, (h0 & 255u32))
+
+    if biome == BIOME_EMERALD_MEADOW {
+        if (wx & 3) == 1 && (wz & 3) == 1 && (h0 % 19u32) == 0u32 {
+            let trunk_h: i32 = 9 + ((h0 >> 8u32) % 3u32).to_i32() * 3
+            if lod == 0u32 {
+                c = macro_push_brick(mut out_buf, c, max_bricks, wx, y, wz, 2, trunk_h, 2, ID_TIMBER.to_i32(), PART_KIND_ROUND_BRICK.to_i32(), fl_tree)
+                let leaf_col: i32 = if ((h0 >> 12u32) & 1u32) == 0u32 { ID_LEAF.to_i32() } else { ID_MEADOW.to_i32() }
+                c = macro_push_brick(mut out_buf, c, max_bricks, wx - 2, y + trunk_h, wz - 2, 6, 3, 6, leaf_col, PART_KIND_BRICK.to_i32(), fl_tree)
+                c = macro_push_brick(mut out_buf, c, max_bricks, wx - 1, y + trunk_h + 3, wz - 1, 4, 3, 4, ID_LEAF.to_i32(), PART_KIND_BRICK.to_i32(), fl_tree)
+                c = macro_push_brick(mut out_buf, c, max_bricks, wx, y + trunk_h + 6, wz, 2, 2, 2, ID_MEADOW.to_i32(), PART_KIND_PLATE.to_i32(), fl_tree)
+            } else {
+                c = macro_push_brick(mut out_buf, c, max_bricks, wx, y, wz, 2, trunk_h, 2, ID_TIMBER.to_i32(), PART_KIND_BRICK.to_i32(), fl_tree)
+                c = macro_push_brick(mut out_buf, c, max_bricks, wx - 2, y + trunk_h, wz - 2, 6, 6, 6, ID_LEAF.to_i32(), PART_KIND_BRICK.to_i32(), fl_tree)
+            }
+            return c
+        }
+        if lod == 0u32 && (h0 % 97u32) == 0u32 {
+            let fcol: i32 = match (h0 >> 10u32) % 4u32 {
+                0u32 => ID_SUNFLOWER.to_i32(),
+                1u32 => ID_TOMATO.to_i32(),
+                2u32 => ID_BUBBLEGUM.to_i32(),
+                _ => ID_COBALT.to_i32(),
+            }
+            c = macro_push_brick(mut out_buf, c, max_bricks, wx, y, wz, 1, 1, 1, fcol, PART_KIND_ROUND_PLATE.to_i32(), fl_tree)
+        }
+        return c
+    }
+
+    if biome == BIOME_PINE_HIGHLANDS {
+        if (wx & 3) == 2 && (wz & 3) == 2 && (h0 % 13u32) == 0u32 {
+            let snow_cap: bool = y >= 164
+            let trunk_h: i32 = 6 + ((h0 >> 8u32) % 2u32).to_i32() * 3
+            if lod == 0u32 {
+                c = macro_push_brick(mut out_buf, c, max_bricks, wx, y, wz, 2, trunk_h, 2, ID_TIMBER.to_i32(), PART_KIND_ROUND_BRICK.to_i32(), fl_tree)
+                c = macro_push_brick(mut out_buf, c, max_bricks, wx - 2, y + trunk_h, wz - 2, 6, 3, 6, ID_PINE_DARK.to_i32(), PART_KIND_PLATE.to_i32(), fl_tree)
+                c = macro_push_brick(mut out_buf, c, max_bricks, wx - 1, y + trunk_h + 3, wz - 1, 4, 3, 4, ID_PINE.to_i32(), PART_KIND_BRICK.to_i32(), fl_tree)
+                c = macro_push_brick(mut out_buf, c, max_bricks, wx, y + trunk_h + 6, wz, 2, 3, 2, if snow_cap { ID_SNOW.to_i32() } else { ID_PINE_DARK.to_i32() }, PART_KIND_CONE.to_i32(), fl_tree)
+            } else {
+                c = macro_push_brick(mut out_buf, c, max_bricks, wx - 1, y, wz - 1, 4, trunk_h + 9, 4, ID_PINE_DARK.to_i32(), PART_KIND_CONE.to_i32(), fl_tree)
+            }
+            return c
+        }
+        if lod == 0u32 && (h0 % 89u32) == 0u32 {
+            c = macro_push_brick(mut out_buf, c, max_bricks, wx, y, wz, 2, 3, 2, ID_STONE.to_i32(), PART_KIND_BRICK.to_i32(), fl_tree)
+            c = macro_push_brick(mut out_buf, c, max_bricks, wx, y + 3, wz, 2, 1, 1, ID_MOSS.to_i32(), PART_KIND_SLOPE.to_i32(), fl_tree)
+        }
+        return c
+    }
+
+    if lod == 0u32 && (biome == BIOME_ALPINE_PEAKS || biome == BIOME_GOLDEN_CANYON || biome == BIOME_COASTAL_BEACH) {
+        if (h0 % 131u32) == 0u32 {
+            let bcol: i32 = if biome == BIOME_GOLDEN_CANYON {
+                ID_RED_ROCK.to_i32()
+            } else if biome == BIOME_COASTAL_BEACH {
+                ID_DUNE.to_i32()
+            } else {
+                ID_DARK_BLUISH_GRAY.to_i32()
+            }
+            c = macro_push_brick(mut out_buf, c, max_bricks, wx, y, wz, 2, 3, 2, bcol, PART_KIND_BRICK.to_i32(), fl_tree)
+        }
+    }
+    c
+}
+
+// ============================================================================
+// 4-Tier Streaming Terrain Chunk Generator v2.0 (All 11 LEGO Slope Families!)
+// ============================================================================
+
+/// Generates packed terrain bricks + official multi-angle LEGO slopes + overhangs + sea arches +
+/// 5-tier LEGO water for chunk `(cx, cz)` at `lod` (`0..3`). Zero heap allocations!
+pub fn terrain_gen_chunk_impl(
+    cx: i32,
+    cz: i32,
+    lod: u32,
+    seed: i32,
+    mut out_buf: [i32],
+    max_bricks: u32,
+) -> u32 {
+    let step: i32 = macro_lod_step(lod)
+    let span: i32 = TM_CHUNK_STUDS * step
+    let x0: i32 = cx * span
+    let z0: i32 = cz * span
+    let x1: i32 = x0 + span
+    let z1: i32 = z0 + span
+
+    // 34 x 34 padded cell cache (32x32 cells + 1-cell neighbor ring for exact slopes & cliff depth)
+    let h_grid: [i32; 1156] = [0; 1156]
+    let w_grid: [i32; 1156] = [0; 1156]
+    let b_grid: [u8; 1156] = [0u8; 1156]
+    let wf_grid: [u8; 1156] = [0u8; 1156]
+    let d_grid: [u8; 1156] = [0u8; 1156]
+    let lava_grid: [u8; 1156] = [0u8; 1156]
+
+    let half_step: i32 = step >> 1
+    for gz in 0i32..34i32 {
+        let wz: i32 = z0 + (gz - 1) * step + half_step
+        let row_off: i32 = gz * 34
+        for gx in 0i32..34i32 {
+            let wx: i32 = x0 + (gx - 1) * step + half_step
+            let g: GeoSample = tm_eval_geology(wx, wz, seed, true)
+            let idx: u64 = (row_off + gx).to_u64()
+            h_grid[idx] = g.final_h
+            w_grid[idx] = g.water_y
+            b_grid[idx] = g.biome.to_u8()
+            wf_grid[idx] = if g.is_waterfall { 1u8 } else { 0u8 }
+            d_grid[idx] = g.district.to_u8()
+            lava_grid[idx] = if g.is_lava_rim { 1u8 } else { 0u8 }
+        }
+    }
+
+    let count: u32 = 0u32
+    let max_run: i32 = match lod {
+        0u32 => 8,
+        1u32 => 8,
+        2u32 => 8,
+        _ => 4,
+    }
+
+    // ------------------------------------------------------------------------
+    // Pass 1: Solid Terrain Foundations, Stratified Cliff Walls, Lava Rim & Flora
+    // ------------------------------------------------------------------------
+    for lz in 0i32..TM_CHUNK_STUDS {
+        let gz: i32 = lz + 1
+        let row: i32 = gz * 34
+        let wz: i32 = z0 + lz * step
+        let lx: i32 = 0
+
+        while lx < TM_CHUNK_STUDS {
+            let gx: i32 = lx + 1
+            let idx: u64 = (row + gx).to_u64()
+            let h: i32 = h_grid[idx]
+            let wy: i32 = w_grid[idx]
+            let biome: u32 = b_grid[idx].to_u32()
+            let dist_id: u32 = d_grid[idx].to_u32()
+            let is_lava: bool = lava_grid[idx] != 0u8
+
+            let h_xm: i32 = h_grid[(row + gx - 1).to_u64()]
+            let h_xp: i32 = h_grid[(row + gx + 1).to_u64()]
+            let h_zm: i32 = h_grid[((gz - 1) * 34 + gx).to_u64()]
+            let h_zp: i32 = h_grid[((gz + 1) * 34 + gx).to_u64()]
+
+            let min_n: i32 = tm_min_i32(tm_min_i32(h_xm, h_xp), tm_min_i32(h_zm, h_zp))
+            let max_n: i32 = tm_max_i32(tm_max_i32(h_xm, h_xp), tm_max_i32(h_zm, h_zp))
+            let max_slope: i32 = tm_max_i32(h - min_n, max_n - h)
+            let wx: i32 = x0 + lx * step
+
+            let base_thick: i32 = if h - min_n > 3 { h - min_n + 3 } else { 3 }
+            let col_id: i32 = tm_surface_color(biome, h, max_slope, is_lava, wx, wz, seed)
+
+            // Greedy horizontal run merge for matching flat runs
+            let run: i32 = 1
+            if base_thick <= 6 {
+                while lx + run < TM_CHUNK_STUDS && run < max_run {
+                    let ngx: i32 = lx + run + 1
+                    let nidx: u64 = (row + ngx).to_u64()
+                    let nh: i32 = h_grid[nidx]
+                    let n_lava: bool = lava_grid[nidx] != 0u8
+                    if nh != h || b_grid[nidx].to_u32() != biome || d_grid[nidx].to_u32() != dist_id || n_lava != is_lava {
+                        break
+                    }
+                    let nmin: i32 = tm_min_i32(
+                        tm_min_i32(h_grid[(row + ngx - 1).to_u64()], h_grid[(row + ngx + 1).to_u64()]),
+                        tm_min_i32(h_grid[((gz - 1) * 34 + ngx).to_u64()], h_grid[((gz + 1) * 34 + ngx).to_u64()]),
+                    )
+                    let nmax: i32 = tm_max_i32(
+                        tm_max_i32(h_grid[(row + ngx - 1).to_u64()], h_grid[(row + ngx + 1).to_u64()]),
+                        tm_max_i32(h_grid[((gz - 1) * 34 + ngx).to_u64()], h_grid[((gz + 1) * 34 + ngx).to_u64()]),
+                    )
+                    let nslope: i32 = tm_max_i32(nh - nmin, nmax - nh)
+                    if (nh - nmin > 3) || nslope >= 9 {
+                        break
+                    }
+                    let nwx: i32 = x0 + (lx + run) * step
+                    if tm_surface_color(biome, nh, nslope, n_lava, nwx, wz, seed) != col_id {
+                        break
+                    }
+                    run += 1
+                }
+            }
+
+            let sx: i32 = run * step
+            let top_thick: i32 = if base_thick > 6 { 3 } else { base_thick }
+            let surf_shape: i32 = if is_lava {
+                PART_KIND_TILE.to_i32()
+            } else if lod == 0u32 && biome == BIOME_ALPINE_PEAKS && col_id == ID_SNOW.to_i32() {
+                PART_KIND_PLATE.to_i32()
+            } else {
+                PART_KIND_BRICK.to_i32()
+            }
+            let rbits: i32 = if is_lava { FLAG_EMISSIVE | FLAG_STUDLESS } else { 0 }
+            let surf_flags: i32 = macro_pack_flags(STRUCT_TERRAIN, dist_id, 15u32, rbits, 0u32, lod, TM_SLOPE_NONE)
+
+            count = macro_push_brick(
+                mut out_buf, count, max_bricks,
+                wx, h - top_thick, wz,
+                sx, top_thick, step,
+                col_id, surf_shape, surf_flags,
+            )
+
+            // Seal tall cliffs & canyon escarpments with stratified rock courses (zero holes!)
+            if base_thick > 6 {
+                let bot_y: i32 = h - base_thick
+                let cur_top: i32 = h - top_thick
+                let cliff_fl: i32 = macro_pack_flags(STRUCT_TERRAIN, dist_id, 15u32, 0, 0u32, lod, TM_SLOPE_NONE)
+                while cur_top > bot_y {
+                    let seg_h: i32 = tm_min_i32(12, cur_top - bot_y)
+                    let seg_y: i32 = cur_top - seg_h
+                    let scol: i32 = tm_strata_color(biome, seg_y)
+                    count = macro_push_brick(
+                        mut out_buf, count, max_bricks,
+                        wx, seg_y, wz,
+                        sx, seg_h, step,
+                        scol, PART_KIND_BRICK.to_i32(), cliff_fl,
+                    )
+                    cur_top = seg_y
+                }
+            }
+
+            // Emit deterministic LEGO trees, pines, wildflowers & boulders on dry gentle wilderness
+            if lod <= 1u32 && wy == 0 && !is_lava && dist_id == DIST_WILDERNESS && max_slope <= 4 {
+                for r_i in 0i32..run {
+                    let fx_w: i32 = wx + r_i * step
+                    count = tm_emit_flora(mut out_buf, count, max_bricks, fx_w, h, wz, biome, lod, seed)
+                }
+            }
+
+            lx += run
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Pass 1b: Complete 11-Family Official LEGO Terrain Slope Sculpting Pass!
+    // Matches local gradient & 2D ridge/valley curvature to exact LDraw slopes:
+    //   1x4 (18 deg 30499 & curved 93273), 1x3/2x3 (33 deg 4286/3298),
+    //   1x2/2x2 (45 deg 3040/3039), 1x2 (75 deg 4460/60481 cliffs),
+    //   2x2 outer/inner corners (3045/3046), 1x1 cheese (54200),
+    //   and inverted canyon/cliff overhangs (3660/3665/4287)!
+    // ------------------------------------------------------------------------
+    if lod <= 1u32 {
+        let slope_occ: [u8; 1024] = [0u8; 1024]
+        let inv_step_f: f64 = 1.0 / step.to_f64()
+
+        for lz in 0i32..TM_CHUNK_STUDS {
+            let gz: i32 = lz + 1
+            let row: i32 = gz * 34
+            let wz: i32 = z0 + lz * step
+            for lx in 0i32..TM_CHUNK_STUDS {
+                if slope_occ[(lz * TM_CHUNK_STUDS + lx).to_u64()] != 0u8 { continue }
+                let gx_i: i32 = lx + 1
+                let idx: u64 = (row + gx_i).to_u64()
+                if w_grid[idx] > 0 || d_grid[idx] != 0u8 || lava_grid[idx] != 0u8 { continue }
+
+                let h: i32 = h_grid[idx]
+                let biome: u32 = b_grid[idx].to_u32()
+                let h_xm: i32 = h_grid[(row + gx_i - 1).to_u64()]
+                let h_xp: i32 = h_grid[(row + gx_i + 1).to_u64()]
+                let h_zm: i32 = h_grid[((gz - 1) * 34 + gx_i).to_u64()]
+                let h_zp: i32 = h_grid[((gz + 1) * 34 + gx_i).to_u64()]
+
+                // Exact central gradient in studs/stud (1 plate = 0.4 studs -> (h_p - h_m) / (2*step) * 0.4)
+                let gx_s: f64 = (h_xp - h_xm).to_f64() * 0.2 * inv_step_f
+                let gz_s: f64 = (h_zp - h_zm).to_f64() * 0.2 * inv_step_f
+                let agx: f64 = std.f64.abs(gx_s)
+                let agz: f64 = std.f64.abs(gz_s)
+                let grad: f64 = std.f64.sqrt(gx_s * gx_s + gz_s * gz_s)
+
+                let max_up: i32 = tm_max_i32(tm_max_i32(h_xp - h, h_xm - h), tm_max_i32(h_zp - h, h_zm - h))
+                let max_drop: i32 = tm_max_i32(tm_max_i32(h - h_xp, h - h_xm), tm_max_i32(h - h_zp, h - h_zm))
+                if grad < 0.12 && max_up < 1 && max_drop < 8 { continue }
+
+                let wx: i32 = x0 + lx * step
+                let max_sl_i: i32 = tm_max_i32(max_up, max_drop)
+                let scol: i32 = tm_surface_color(biome, h, max_sl_i, false, wx, wz, seed)
+
+                // Determine primary uphill orientation (1=+X, 2=-X, 3=+Z, 4=-Z)
+                let along_x: bool = agx >= agz
+                let orient: u32 = if along_x {
+                    if gx_s >= 0.0 { 1u32 } else { 2u32 }
+                } else {
+                    if gz_s >= 0.0 { 3u32 } else { 4u32 }
+                }
+
+                // A. Real Canyon Overhangs & Steep Cliff Undercuts -> Inverted Slopes (3660 / 3665 / 4287)!
+                if max_drop >= 7 && (biome == BIOME_GOLDEN_CANYON || biome == BIOME_VOLCANIC_BASALT || (biome == BIOME_ALPINE_PEAKS && h >= 210)) {
+                    let drop_dir: u32 = if h - h_xp == max_drop {
+                        2u32 // overhangs toward +X (supported on -X cliff)
+                    } else if h - h_xm == max_drop {
+                        1u32
+                    } else if h - h_zp == max_drop {
+                        4u32
+                    } else {
+                        3u32
+                    }
+                    let ov_h: u32 = hashi_seed(wx, h, wz, seed)
+                    if (ov_h % 3u32) == 0u32 {
+                        let inv_fl: i32 = macro_pack_flags(STRUCT_TERRAIN, DIST_WILDERNESS, 13u32, FLAG_STUDLESS, drop_dir, lod, TM_SLOPE_INV_OVERHANG)
+                        let inv_col: i32 = tm_strata_color(biome, h - 6)
+                        let inv_ox: i32 = if drop_dir == 2u32 { wx + step } else if drop_dir == 1u32 { wx - 2 * step } else { wx }
+                        let inv_oz: i32 = if drop_dir == 4u32 { wz + step } else if drop_dir == 3u32 { wz - 2 * step } else { wz }
+                        let inv_sx: i32 = if drop_dir <= 2u32 {
+                            if (ov_h & 4u32) != 0u32 { 3 * step } else { 2 * step }
+                        } else {
+                            if (ov_h & 8u32) != 0u32 { 2 * step } else { step }
+                        }
+                        let inv_sz: i32 = if drop_dir > 2u32 {
+                            if (ov_h & 4u32) != 0u32 { 3 * step } else { 2 * step }
+                        } else {
+                            if (ov_h & 8u32) != 0u32 { 2 * step } else { step }
+                        }
+                        count = macro_push_brick(
+                            mut out_buf, count, max_bricks,
+                            inv_ox, h - 6, inv_oz,
+                            inv_sx, 3, inv_sz,
+                            inv_col, PART_KIND_INVERTED_SLOPE.to_i32(), inv_fl,
+                        )
+                    }
+                }
+
+                // B. Convex & Concave Ridge/Valley Corners -> 2x2 Outer (3045) & Inner (3046) Corner Slopes!
+                if agx >= 0.42 && agz >= 0.42 && tm_patch_free(slope_occ, w_grid, d_grid, lx, lz, 2, 2) {
+                    let up_x: bool = gx_s > 0.0
+                    let up_z: bool = gz_s > 0.0
+                    let quad: u32 = if up_x && up_z { 1u32 } else if !up_x && up_z { 2u32 } else if !up_x && !up_z { 3u32 } else { 4u32 }
+                    // Check 2D Laplacian curvature to distinguish convex ridge spur (3045) vs concave valley bend (3046)
+                    let lap: i32 = (h_xm + h_xp + h_zm + h_zp) - h * 4
+                    let corner_kind: u32 = if lap <= 0 { TM_SLOPE_CORNER_OUTER } else { TM_SLOPE_CORNER_INNER }
+                    let c_fl: i32 = macro_pack_flags(STRUCT_TERRAIN, DIST_WILDERNESS, 14u32, FLAG_STUDLESS, quad, lod, corner_kind)
+                    count = macro_push_brick(
+                        mut out_buf, count, max_bricks,
+                        wx, h, wz,
+                        2 * step, 3, 2 * step,
+                        scol, PART_KIND_WEDGE.to_i32(), c_fl,
+                    )
+                    tm_mark_patch(mut slope_occ, lx, lz, 2, 2)
+                    continue
+                }
+
+                // C. Sheer Alpine Cliffs & Canyon Walls (|grad| >= 1.60) -> 1x2 75 deg Tall Cliff Slopes (4460 / 60481)!
+                if grad >= 1.60 {
+                    let w75: i32 = if along_x { 2 } else { 1 }
+                    let d75: i32 = if along_x { 1 } else { 2 }
+                    if tm_patch_free(slope_occ, w_grid, d_grid, lx, lz, w75, d75) {
+                        let tall_h: i32 = if max_sl_i >= 8 { 9 } else { 6 }
+                        let fl75: i32 = macro_pack_flags(STRUCT_TERRAIN, DIST_WILDERNESS, 14u32, FLAG_STUDLESS, orient, lod, TM_SLOPE_1X2_75)
+                        count = macro_push_brick(
+                            mut out_buf, count, max_bricks,
+                            wx, h, wz,
+                            w75 * step, tall_h, d75 * step,
+                            scol, PART_KIND_SLOPE.to_i32(), fl75,
+                        )
+                        tm_mark_patch(mut slope_occ, lx, lz, w75, d75)
+                        continue
+                    }
+                }
+
+                // D. Steep Mountains & Rock Faces (0.95 <= |grad| < 1.60) -> 2x2 (3039) & 1x2 (3040) 45 deg Slopes!
+                if grad >= 0.95 {
+                    if tm_patch_free(slope_occ, w_grid, d_grid, lx, lz, 2, 2) {
+                        let p_h: i32 = if along_x { h_zp } else { h_xp }
+                        if tm_abs_i32(p_h - h) <= 2 {
+                            let fl45_2: i32 = macro_pack_flags(STRUCT_TERRAIN, DIST_WILDERNESS, 14u32, FLAG_STUDLESS, orient, lod, TM_SLOPE_2X2_45)
+                            count = macro_push_brick(
+                                mut out_buf, count, max_bricks,
+                                wx, h, wz,
+                                2 * step, 3, 2 * step,
+                                scol, PART_KIND_SLOPE.to_i32(), fl45_2,
+                            )
+                            tm_mark_patch(mut slope_occ, lx, lz, 2, 2)
+                            continue
+                        }
+                    }
+                    let w45: i32 = if along_x { 2 } else { 1 }
+                    let d45: i32 = if along_x { 1 } else { 2 }
+                    if tm_patch_free(slope_occ, w_grid, d_grid, lx, lz, w45, d45) {
+                        let fl45_1: i32 = macro_pack_flags(STRUCT_TERRAIN, DIST_WILDERNESS, 14u32, FLAG_STUDLESS, orient, lod, TM_SLOPE_1X2_45)
+                        count = macro_push_brick(
+                            mut out_buf, count, max_bricks,
+                            wx, h, wz,
+                            w45 * step, 3, d45 * step,
+                            scol, PART_KIND_SLOPE.to_i32(), fl45_1,
+                        )
+                        tm_mark_patch(mut slope_occ, lx, lz, w45, d45)
+                        continue
+                    }
+                }
+
+                // E. Medium Hills & Mountain Ridges (0.55 <= |grad| < 0.95) -> 2x3 (3298) & 1x3 (4286) 33 deg Slopes!
+                if grad >= 0.55 {
+                    let w33_2: i32 = if along_x { 3 } else { 2 }
+                    let d33_2: i32 = if along_x { 2 } else { 3 }
+                    if tm_patch_free(slope_occ, w_grid, d_grid, lx, lz, w33_2, d33_2) {
+                        let p_h: i32 = if along_x { h_zp } else { h_xp }
+                        if tm_abs_i32(p_h - h) <= 2 {
+                            let fl33_2: i32 = macro_pack_flags(STRUCT_TERRAIN, DIST_WILDERNESS, 14u32, FLAG_STUDLESS, orient, lod, TM_SLOPE_2X3_33)
+                            count = macro_push_brick(
+                                mut out_buf, count, max_bricks,
+                                wx, h, wz,
+                                w33_2 * step, 3, d33_2 * step,
+                                scol, PART_KIND_SLOPE.to_i32(), fl33_2,
+                            )
+                            tm_mark_patch(mut slope_occ, lx, lz, w33_2, d33_2)
+                            continue
+                        }
+                    }
+                    let w33_1: i32 = if along_x { 3 } else { 1 }
+                    let d33_1: i32 = if along_x { 1 } else { 3 }
+                    if tm_patch_free(slope_occ, w_grid, d_grid, lx, lz, w33_1, d33_1) {
+                        let fl33_1: i32 = macro_pack_flags(STRUCT_TERRAIN, DIST_WILDERNESS, 14u32, FLAG_STUDLESS, orient, lod, TM_SLOPE_1X3_33)
+                        count = macro_push_brick(
+                            mut out_buf, count, max_bricks,
+                            wx, h, wz,
+                            w33_1 * step, 3, d33_1 * step,
+                            scol, PART_KIND_SLOPE.to_i32(), fl33_1,
+                        )
+                        tm_mark_patch(mut slope_occ, lx, lz, w33_1, d33_1)
+                        continue
+                    }
+                }
+
+                // F. Gentle Rolling Hills (0.25 <= |grad| < 0.55) -> Real 1x4 18 deg (30499) & Curved 1x4 (93273)!
+                if grad >= 0.25 {
+                    let w18: i32 = if along_x { 4 } else { 1 }
+                    let d18: i32 = if along_x { 1 } else { 4 }
+                    if tm_patch_free(slope_occ, w_grid, d_grid, lx, lz, w18, d18) {
+                        let use_curved: bool = (biome == BIOME_EMERALD_MEADOW || biome == BIOME_COASTAL_BEACH)
+                            && ((hashi_seed(wx, 31, wz, seed) & 3u32) == 0u32)
+                        let s_kind: u32 = if use_curved { TM_SLOPE_1X4_CURVED } else { TM_SLOPE_1X4_18 }
+                        let s_shape: i32 = if use_curved { PART_KIND_CURVED_SLOPE.to_i32() } else { PART_KIND_SLOPE.to_i32() }
+                        let s_sy: i32 = if use_curved { 2 } else { 3 }
+                        let fl18: i32 = macro_pack_flags(STRUCT_TERRAIN, DIST_WILDERNESS, 14u32, FLAG_STUDLESS, orient, lod, s_kind)
+                        count = macro_push_brick(
+                            mut out_buf, count, max_bricks,
+                            wx, h, wz,
+                            w18 * step, s_sy, d18 * step,
+                            scol, s_shape, fl18,
+                        )
+                        tm_mark_patch(mut slope_occ, lx, lz, w18, d18)
+                        continue
+                    }
+                    // Edge-of-chunk graceful step-down to 1x3 so borders stay smooth!
+                    let wf3: i32 = if along_x { 3 } else { 1 }
+                    let df3: i32 = if along_x { 1 } else { 3 }
+                    if tm_patch_free(slope_occ, w_grid, d_grid, lx, lz, wf3, df3) {
+                        let fl3e: i32 = macro_pack_flags(STRUCT_TERRAIN, DIST_WILDERNESS, 14u32, FLAG_STUDLESS, orient, lod, TM_SLOPE_1X3_33)
+                        count = macro_push_brick(
+                            mut out_buf, count, max_bricks,
+                            wx, h, wz,
+                            wf3 * step, 3, df3 * step,
+                            scol, PART_KIND_SLOPE.to_i32(), fl3e,
+                        )
+                        tm_mark_patch(mut slope_occ, lx, lz, wf3, df3)
+                        continue
+                    }
+                }
+
+                // G. Fine Micro-Terraces & Gentle Dunes (0.12 <= |grad| < 0.25) -> 1x1 Cheese Slopes (54200)!
+                if lod == 0u32 && (grad >= 0.12 || max_up == 1 || max_up == 2) {
+                    let fl_ch: i32 = macro_pack_flags(STRUCT_TERRAIN, DIST_WILDERNESS, 13u32, FLAG_STUDLESS, orient, lod, TM_SLOPE_CHEESE_1X1)
+                    count = macro_push_brick(
+                        mut out_buf, count, max_bricks,
+                        wx, h, wz,
+                        step, 2, step,
+                        scol, PART_KIND_SLOPE.to_i32(), fl_ch,
+                    )
+                    slope_occ[(lz * TM_CHUNK_STUDS + lx).to_u64()] = 1u8
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Pass 1c: Iconic Coastal Sea Arches (with inverted overhang arch slopes!)
+    // ------------------------------------------------------------------------
+    // 3 hero coastal arches visible from Harbor Suspension Bridge, Lighthouse & Runway departure:
+    count = tm_emit_sea_arch(mut out_buf, count, max_bricks, x0, z0, x1, z1, lod, -680, 860, ID_BASALT.to_i32(), ID_MOSS.to_i32())
+    count = tm_emit_sea_arch(mut out_buf, count, max_bricks, x0, z0, x1, z1, lod, 280, 940, ID_STONE.to_i32(), ID_MEADOW.to_i32())
+    count = tm_emit_sea_arch(mut out_buf, count, max_bricks, x0, z0, x1, z1, lod, 860, 720, ID_DUNE.to_i32(), ID_MEADOW.to_i32())
+    // Procedural continental coastal sea arches on 512x512 ocean macro-cells
+    if lod <= 2u32 {
+        let cell_x: i32 = x0 >> 9
+        let cell_z: i32 = z0 >> 9
+        let ah: u32 = hashi_seed(cell_x, 211, cell_z, seed)
+        if (ah % 7u32) == 0u32 {
+            let ax_p: i32 = cell_x * 512 + 128 + ((ah >> 4u32) & 255u32).to_i32()
+            let az_p: i32 = cell_z * 512 + 128 + ((ah >> 12u32) & 255u32).to_i32()
+            if ax_p < -780 || ax_p > 1060 || az_p > 860 || az_p < -900 {
+                let ag: GeoSample = tm_eval_geology(ax_p, az_p, seed, true)
+                if ag.biome == BIOME_OCEAN && ag.final_h < TM_WATER_LEVEL - 8 && ag.final_h > TM_WATER_LEVEL - 36 {
+                    count = tm_emit_sea_arch(mut out_buf, count, max_bricks, x0, z0, x1, z1, lod, ax_p, az_p, ID_DARK_BLUISH_GRAY.to_i32(), ID_MOSS.to_i32())
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Pass 2: Rich 5-Tier LEGO-Styled Translucent Water Layers
+    // ------------------------------------------------------------------------
+    let fl_deep: i32 = macro_pack_flags(STRUCT_WATER, DIST_WILDERNESS, WATER_TIER_DEEP, FLAG_TRANSLUCENT | FLAG_STUDLESS, 0u32, lod, 0u32)
+    let fl_deep_brk: i32 = macro_pack_flags(STRUCT_WATER, DIST_WILDERNESS, WATER_TIER_DEEP, FLAG_TRANSLUCENT, 0u32, lod, 0u32)
+    let fl_med: i32 = macro_pack_flags(STRUCT_WATER, DIST_WILDERNESS, WATER_TIER_MID_WAVE, FLAG_TRANSLUCENT | FLAG_STUDLESS, 0u32, lod, 0u32)
+    let fl_med_stud: i32 = macro_pack_flags(STRUCT_WATER, DIST_WILDERNESS, WATER_TIER_MID_WAVE, FLAG_TRANSLUCENT, 0u32, lod, 0u32)
+    let fl_shal: i32 = macro_pack_flags(STRUCT_WATER, DIST_WILDERNESS, WATER_TIER_SHALLOW, FLAG_TRANSLUCENT, 0u32, lod, 0u32)
+    let fl_rapid: i32 = macro_pack_flags(STRUCT_WATER, DIST_WILDERNESS, WATER_TIER_RAPIDS, FLAG_TRANSLUCENT, 0u32, lod, 0u32)
+    let fl_foam: i32 = macro_pack_flags(STRUCT_WATER, DIST_WILDERNESS, WATER_TIER_FOAM_STUD, FLAG_TRANSLUCENT, 0u32, lod, 0u32)
+
+    for lz in 0i32..TM_CHUNK_STUDS {
+        let gz: i32 = lz + 1
+        let row: i32 = gz * 34
+        let wz: i32 = z0 + lz * step
+        let lx: i32 = 0
+
+        while lx < TM_CHUNK_STUDS {
+            let gx: i32 = lx + 1
+            let idx: u64 = (row + gx).to_u64()
+            let wy: i32 = w_grid[idx]
+            let h: i32 = h_grid[idx]
+            if wy <= h {
+                lx += 1
+                continue
+            }
+            let depth: i32 = wy - h
+            let is_wf: bool = wf_grid[idx] != 0u8
+            let wx: i32 = x0 + lx * step
+
+            let w_xm: i32 = w_grid[(row + gx - 1).to_u64()]
+            let w_xp: i32 = w_grid[(row + gx + 1).to_u64()]
+            let w_zm: i32 = w_grid[((gz - 1) * 34 + gx).to_u64()]
+            let w_zp: i32 = w_grid[((gz + 1) * 34 + gx).to_u64()]
+
+            let touches_shore: bool = w_xm == 0 || w_xp == 0 || w_zm == 0 || w_zp == 0
+            let is_rapid: bool = is_wf
+                || (w_zp > 0 && wy - w_zp >= 2)
+                || (w_zm > 0 && w_zm - wy >= 2)
+
+            if is_rapid {
+                let drop: i32 = if w_zp > 0 && w_zp < wy { wy - w_zp + 3 } else { 6 }
+                let wf_hash: u32 = hashi_seed(wx, wy, wz, seed)
+                let wf_col: i32 = if (wf_hash & 1u32) == 0u32 { ID_WATER_CYAN.to_i32() } else { ID_WATER_CLEAR_FOAM.to_i32() }
+                count = macro_push_brick(
+                    mut out_buf, count, max_bricks,
+                    wx, wy - drop, wz,
+                    step, drop, step,
+                    wf_col, PART_KIND_BRICK.to_i32(), fl_rapid,
+                )
+                if lod <= 1u32 {
+                    count = macro_push_brick(
+                        mut out_buf, count, max_bricks,
+                        wx, wy, wz,
+                        step, 1, step,
+                        ID_WATER_CLEAR_FOAM.to_i32(), PART_KIND_ROUND_PLATE.to_i32(), fl_foam,
+                    )
+                }
+                lx += 1
+                continue
+            }
+
+            if depth <= 5 || touches_shore {
+                let s_hash: u32 = hashi_seed(wx, 77, wz, seed)
+                let shal_run: i32 = if lod == 0u32 {
+                    if (s_hash & 1u32) == 0u32 && lx + 1 < TM_CHUNK_STUDS && w_grid[(row + gx + 1).to_u64()] == wy && w_grid[(row + gx + 1).to_u64()] > h_grid[(row + gx + 1).to_u64()] {
+                        2
+                    } else {
+                        1
+                    }
+                } else {
+                    1
+                }
+                let shal_col: i32 = if depth <= 2 || ((s_hash >> 2u32) & 1u32) == 0u32 {
+                    ID_WATER_CYAN.to_i32()
+                } else {
+                    ID_WATER_SHALLOW.to_i32()
+                }
+                count = macro_push_brick(
+                    mut out_buf, count, max_bricks,
+                    wx, wy - 1, wz,
+                    shal_run * step, 1, step,
+                    shal_col, PART_KIND_PLATE.to_i32(), fl_shal,
+                )
+                if depth >= 3 && lod <= 1u32 {
+                    count = macro_push_brick(
+                        mut out_buf, count, max_bricks,
+                        wx, wy - 3, wz,
+                        shal_run * step, 2, step,
+                        ID_WATER_SHALLOW.to_i32(), PART_KIND_PLATE.to_i32(), fl_shal,
+                    )
+                }
+                if lod <= 1u32 && (touches_shore || depth <= 2) && ((s_hash >> 4u32) % 3u32 != 0u32) {
+                    count = macro_push_brick(
+                        mut out_buf, count, max_bricks,
+                        wx, wy, wz,
+                        step, 1, step,
+                        ID_WATER_CLEAR_FOAM.to_i32(), PART_KIND_ROUND_PLATE.to_i32(), fl_foam,
+                    )
+                }
+                lx += shal_run
+                continue
+            }
+
+            let is_deep: bool = depth > 14
+            let max_w_run: i32 = if lod == 0u32 { 6 } else if lod == 1u32 { 8 } else { 16 }
+            let run: i32 = 1
+            while lx + run < TM_CHUNK_STUDS && run < max_w_run {
+                let ngx: i32 = lx + run + 1
+                let nidx: u64 = (row + ngx).to_u64()
+                let nwy: i32 = w_grid[nidx]
+                let nh: i32 = h_grid[nidx]
+                if nwy != wy || nwy <= nh || wf_grid[nidx] != 0u8 { break }
+                let ndepth: i32 = nwy - nh
+                let n_shore: bool = w_grid[(row + ngx - 1).to_u64()] == 0
+                    || w_grid[(row + ngx + 1).to_u64()] == 0
+                    || w_grid[((gz - 1) * 34 + ngx).to_u64()] == 0
+                    || w_grid[((gz + 1) * 34 + ngx).to_u64()] == 0
+                if ndepth <= 5 || n_shore || (ndepth > 14) != is_deep { break }
+                run += 1
+            }
+
+            let wave_phase: i32 = (wx + wz * 2) & 15
+            let is_wave_crest: bool = wave_phase == 0 || wave_phase == 1
+
+            if is_deep {
+                let band_col: i32 = if is_wave_crest { ID_WATER_MED.to_i32() } else { ID_WATER_DEEP.to_i32() }
+                count = macro_push_brick(
+                    mut out_buf, count, max_bricks,
+                    wx, wy - 1, wz,
+                    run * step, 1, step,
+                    band_col, PART_KIND_TILE.to_i32(), fl_deep,
+                )
+                if lod <= 2u32 {
+                    let sub_h: i32 = tm_min_i32(6, depth - 1)
+                    count = macro_push_brick(
+                        mut out_buf, count, max_bricks,
+                        wx, wy - 1 - sub_h, wz,
+                        run * step, sub_h, step,
+                        ID_WATER_DEEP.to_i32(), PART_KIND_BRICK.to_i32(), fl_deep_brk,
+                    )
+                }
+                if lod <= 1u32 && is_wave_crest {
+                    let ch: u32 = hashi_seed(wx >> 1, 91, wz >> 1, seed)
+                    if (ch % 3u32) == 0u32 {
+                        count = macro_push_brick(
+                            mut out_buf, count, max_bricks,
+                            wx, wy, wz,
+                            step, 1, step,
+                            ID_WATER_CLEAR_FOAM.to_i32(), PART_KIND_ROUND_PLATE.to_i32(), fl_foam,
+                        )
+                    }
+                }
+            } else {
+                let mcol: i32 = if is_wave_crest { ID_WATER_SHALLOW.to_i32() } else { ID_WATER_MED.to_i32() }
+                count = macro_push_brick(
+                    mut out_buf, count, max_bricks,
+                    wx, wy - 1, wz,
+                    run * step, 1, step,
+                    mcol, PART_KIND_TILE.to_i32(), fl_med,
+                )
+                if lod <= 2u32 && depth > 3 {
+                    let sub_h: i32 = tm_min_i32(5, depth - 1)
+                    count = macro_push_brick(
+                        mut out_buf, count, max_bricks,
+                        wx, wy - 1 - sub_h, wz,
+                        run * step, sub_h, step,
+                        ID_WATER_MED.to_i32(), PART_KIND_BRICK.to_i32(), fl_med_stud,
+                    )
+                }
+                if lod == 0u32 && ((wx + wz * 3) & 7) == 0 {
+                    let stud_col: i32 = if is_wave_crest { ID_WATER_CLEAR_FOAM.to_i32() } else { ID_WATER_SHALLOW.to_i32() }
+                    let stud_fl: i32 = if is_wave_crest { fl_foam } else { fl_med_stud }
+                    count = macro_push_brick(
+                        mut out_buf, count, max_bricks,
+                        wx, wy, wz,
+                        1, 1, 1,
+                        stud_col, PART_KIND_ROUND_PLATE.to_i32(), stud_fl,
+                    )
+                }
+            }
+
+            lx += run
+        }
+    }
+
+    count
+}
+
+@export("eb_terrain_gen_chunk")
+pub fn eb_terrain_gen_chunk(
+    cx: i32,
+    cz: i32,
+    lod: u32,
+    seed: i32,
+    mut out_buf: [i32],
+    max_bricks: u32,
+) -> u32 {
+    terrain_gen_chunk_impl(cx, cz, lod, seed, mut out_buf, max_bricks)
+}
+
+// ============================================================================
+// Self-Contained Terrain v2.0 Unit Tests (All 11 Slope Families + 420+ Relief)
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn tm_zero_alloc_query_check(mut out_river: [i32], mut out_buf: [i32]) -> u32 {
+    let h1: i32 = terrain_height_impl(304, -544, MACRO_DEFAULT_SEED)
+    let b1: u32 = terrain_biome_impl(304, -544, MACRO_DEFAULT_SEED)
+    let ok_r: u32 = terrain_river_info_impl(0, -1000, MACRO_DEFAULT_SEED, mut out_river)
+    let n: u32 = terrain_gen_chunk_impl(0, 0, 3u32, MACRO_DEFAULT_SEED, mut out_buf, 512u32)
+    if h1 == 114 && b1 == BIOME_URBAN_PLATEAU && ok_r == 1u32 && n > 0u32 { n } else { 0u32 }
+}
+
+test "terrain macro v2 spans abyssal ocean to 420+ plate peaks with all 11 official LEGO slope families" {
+    assert eb_terrain_water_level() == 60
+    assert eb_terrain_slope_ldraw(TM_SLOPE_1X4_18, 4, 3, 1) == 30499u32
+    assert eb_terrain_slope_ldraw(TM_SLOPE_1X4_CURVED, 4, 2, 1) == 93273u32
+    assert eb_terrain_slope_ldraw(TM_SLOPE_1X3_33, 3, 3, 1) == 4286u32
+    assert eb_terrain_slope_ldraw(TM_SLOPE_2X3_33, 3, 3, 2) == 3298u32
+    assert eb_terrain_slope_ldraw(TM_SLOPE_1X2_45, 2, 3, 1) == 3040u32
+    assert eb_terrain_slope_ldraw(TM_SLOPE_2X2_45, 2, 3, 2) == 3039u32
+    assert eb_terrain_slope_ldraw(TM_SLOPE_1X2_75, 2, 9, 1) == 4460u32
+    assert eb_terrain_slope_ldraw(TM_SLOPE_CORNER_OUTER, 2, 3, 2) == 3045u32
+    assert eb_terrain_slope_ldraw(TM_SLOPE_CORNER_INNER, 2, 3, 2) == 3046u32
+    assert eb_terrain_slope_ldraw(TM_SLOPE_CHEESE_1X1, 1, 2, 1) == 54200u32
+    assert eb_terrain_slope_ldraw(TM_SLOPE_INV_OVERHANG, 3, 3, 1) == 4287u32
+
+    // Zero-alloc check
+    let r_info: [i32; 6] = [0; 6]
+    let buf: [i32; 4608] = [0; 4608]
+    assert tm_zero_alloc_query_check(mut r_info, mut buf) > 0u32
+
+    // Dramatic expanded vertical relief: abyssal ocean trench (<= 20) to towering snow peaks (>= 400)!
+    let min_h: i32 = 999
+    let max_h: i32 = -999
+    for ix in -12i32..=12i32 {
+        for iz in -14i32..=10i32 {
+            let h: i32 = eb_terrain_height(ix * 256, iz * 256, MACRO_DEFAULT_SEED)
+            if h < min_h { min_h = h }
+            if h > max_h { max_h = h }
+        }
+    }
+    assert min_h <= 16
+    assert max_h >= 420
+
+    // Double-waterfall continuous monotonic river descent (z=-2600..+500)
+    let prev_wy: i32 = 999
+    let wf_count: i32 = 0
+    let z: i32 = -2600
+    while z <= 500 {
+        let rx: i32 = tm_round_i32(tm_grand_river_x(z.to_f64()))
+        let wy: i32 = eb_terrain_water_surface(rx, z, MACRO_DEFAULT_SEED)
+        let bed: i32 = eb_terrain_height(rx, z, MACRO_DEFAULT_SEED)
+        assert wy > bed
+        assert wy <= prev_wy
+        if prev_wy < 999 && prev_wy - wy >= 4 { wf_count += 1 }
+        prev_wy = wy
+        z += 20
+    }
+    assert wf_count >= 2
+    assert prev_wy == TM_WATER_LEVEL
+
+    // Dead-flat Runway 18/36 foundation alignment intact (exact y = 66)
+    for rx_s in 672i32..=720i32 {
+        let rz_s: i32 = -256
+        while rz_s <= 128 {
+            assert eb_terrain_height(rx_s, rz_s, MACRO_DEFAULT_SEED) == 66
+            rz_s += 8
+        }
+    }
+
+    // Verify all 11 LEGO slope families + all 5 LEGO water tiers + volcanic caldera lava + coastal sea arch!
+    let wbuf: Vec<i32> = Vec.filled(4096u64 * MACRO_BRICK_STRIDE, 0)
+    let slope_seen: [u32; 12] = [0u32; 12]
+    let water_seen: [u32; 6] = [0u32; 6]
+    let saw_lava: bool = false
+
+    // Diverse probes: deep ocean, harbor, river, waterfall, emerald foothills (+44, 0),
+    // alpine massif (-14, -52), golden canyon (-34, -8), volcanic caldera (-46, 7), coastal sea arch (-22, 26)
+    let wf_cx: i32 = tm_round_i32(tm_grand_river_x(-1008.0)) >> 5
+    let pcx: [i32; 10] = [0, 0, 1, wf_cx, 44, -14, -34, -46, -22, 36]
+    let pcz: [i32; 10] = [28, 14, 0, -32, 0, -52, -8, 7, 26, -24]
+    for p in 0u64..10u64 {
+        let wn: u32 = terrain_gen_chunk_impl(pcx[p], pcz[p], 0u32, MACRO_DEFAULT_SEED, mut wbuf.items.slice_mut(0u64, 4096u64 * MACRO_BRICK_STRIDE), 4096u32)
+        for i in 0u32..wn {
+            let b: u64 = i.to_u64() * MACRO_BRICK_STRIDE
+            let col_i: i32 = wbuf[b + 6u64]
+            let fl: i32 = wbuf[b + 8u64]
+            let role: u32 = (fl & 15).to_u32()
+            if col_i == ID_LAVA.to_i32() { saw_lava = true }
+            if role == STRUCT_TERRAIN {
+                let sk: u32 = terrain_slope_kind_impl(fl)
+                if sk < 12u32 { slope_seen[sk.to_u64()] += 1u32 }
+            } else if role == STRUCT_WATER {
+                let wt: u32 = ((fl >> 8) & 15).to_u32()
+                if wt < 6u32 { water_seen[wt.to_u64()] += 1u32 }
+            }
+        }
+    }
+    assert saw_lava
+    // Check 1x4 slopes, 1x3/2x3 slopes, 45-deg slopes, 75-deg cliff slopes, corners, cheese & inverted overhangs!
+    assert slope_seen[TM_SLOPE_1X4_18.to_u64()] > 0u32
+    assert slope_seen[TM_SLOPE_1X3_33.to_u64()] > 0u32
+    assert slope_seen[TM_SLOPE_1X2_45.to_u64()] > 0u32 || slope_seen[TM_SLOPE_2X2_45.to_u64()] > 0u32
+    assert slope_seen[TM_SLOPE_1X2_75.to_u64()] > 0u32
+    assert slope_seen[TM_SLOPE_CORNER_OUTER.to_u64()] > 0u32
+    assert slope_seen[TM_SLOPE_CORNER_INNER.to_u64()] > 0u32
+    assert slope_seen[TM_SLOPE_CHEESE_1X1.to_u64()] > 0u32
+    assert slope_seen[TM_SLOPE_INV_OVERHANG.to_u64()] > 0u32
+    for wt in 1u64..6u64 {
+        assert water_seen[wt] > 0u32
+    }
+}

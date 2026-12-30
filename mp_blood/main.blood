@@ -1,0 +1,73 @@
+namespace everbrick_mp
+
+priv fn emit(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("everbrick-mp: stdout write error")
+    }
+}
+
+priv fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if !trimmed.is_empty() { trimmed } else { fallback.clone() }
+        },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let host = env_or("EVERBRICK_MP_HOST", "127.0.0.1")
+        let port_str = env_or("EVERBRICK_MP_PORT", "7842")
+        let op = if !args.is_empty() { args[0].clone() } else { "serve" }
+
+        if op == "--help" || op == "-h" || op == "help" {
+            emit("usage: everbrick-mp <serve|health> [--host 127.0.0.1] [--port 7842]\n")
+            return 0
+        }
+
+        let i: u64 = if op == "serve" || op == "health" { 1 } else { 0 }
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--host" && i + 1 < args.len() {
+                host = args[i + 1].clone()
+                i += 2
+            } else if arg == "--port" && i + 1 < args.len() {
+                port_str = args[i + 1].clone()
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+
+        let port_u64 = std.num.parse_u64(port_str) catch {
+            std.Malformed { .. } => 7842,
+            std.Overflow { .. } => 7842,
+        }
+        let port = if port_u64 == 0 || port_u64 > 65535 { 7842u16 } else { port_u64.to_u16() }
+
+        if op == "health" {
+            let now_ms = std.sys.Clock.now() / 1000000
+            let mgr = RoomManager.new(now_ms)
+            let h = mgr.health_snapshot(port, 0, now_ms)
+            let out = std.json.encode(h)
+            emit("$out\n")
+            return 0
+        }
+
+        if !is_loopback_host(host) {
+            std.sys.Stdio.eprintln("everbrick-mp: refused non-loopback host '$host' (loopback-only policy)")
+            return 2
+        }
+
+        provide { std.tasks.PoolTasks } {
+            return serve_mp(port)
+        }
+    }
+}

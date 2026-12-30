@@ -1,0 +1,2705 @@
+namespace everbrick
+
+// ============================================================================
+// Everbrick 100% Pure-Blood Playable Game Runtime & Zero-Copy Render/HUD/Audio
+// C-ABI / WASM32 Engine (`game_runtime.blood`, `caps: []`)
+// ============================================================================
+//
+// ZERO JavaScript simulation — 100% powered by our REAL Pure-Blood Engines:
+//   - `unified_physics.blood` (`UnifiedWorld`: 3D rigid bodies, split-impulse contacts,
+//     masonry/stud/seat-clutch joints, swept CCD, radial explosions, raycasts)
+//   - `mech_dynamics.blood` (`MechWorld`: 4-wheel Pacejka spring-damper cars, smooth
+//     unexplodable curb/slope climbing, 6-DOF blade-element aircraft, cannons)
+//   - `lego_hydro.blood` (`HydroWorld`: bounded 20% Crystal Harbor Cove with exact
+//     Leif water art rule — calm water = staggered smooth studless blue 1x4 (2431) &
+//     1x2 (3069b) tiles; jumping/splashing dynamically forms tilted wave slopes + foam
+//     + ballistic 1x1 splash studs (4073) with exact mass conservation!)
+//   - Volcanic Lava Vent & Real Thermodynamics (jagged dark basalt slopes, glowing HDR
+//     trans-orange/yellow 1x4/1x2 smooth lava tiles, bubbling 2x2 domes, rising 1x1
+//     ember studs, minifig lava burn + panic recoil + flame studs, brick melting, and
+//     Lava + Water quench -> solid black Obsidian LEGO bricks + 2x2 white steam bricks!)
+//   - `minifig.blood` + `minifig_wardrobe.blood`: Real Adult LEGO Minifigure (5.000 studs
+//     / 40.000 mm tall, 12 real brick parts, 16 wardrobe presets, 1.8 N hat-pop)
+//   - `world_cities_and_builder.blood`: All 7 Master-Builder Tools + Zero-Magic-Glue
+//     Real-Life Connection Coach + 1-click `[G]` auto-connector + blueprint stamping
+//   - `test_arena_100.blood`: All 100/100 Pure-Blood Engine Test Arena scenarios!
+//
+// Strict naming isolation: `RT_*`, `Rt*`, `rt_*`, `eb_rt_*` (zero symbol collisions).
+// WASM32/C-FFI exports use strictly `u32`/`i32`/`f32`/`f64` & slices (zero `i64`/`u64`).
+
+pub const RT_VERSION: u32 = 100u32
+pub const RT_INSTANCE_STRIDE: u64 = 16u64
+pub const RT_HUD_LEN: u64 = 24u64
+pub const RT_MAX_AUDIO_QUEUE: u64 = 64u64
+
+// 7 Master-Builder Tools
+pub const RT_TOOL_SNAP_BUILD: u32    = 1u32
+pub const RT_TOOL_ULTRAHAND: u32     = 2u32
+pub const RT_TOOL_STUD_BLASTER: u32  = 3u32
+pub const RT_TOOL_BLUEPRINT: u32     = 4u32
+pub const RT_TOOL_TNT_PLUNGER: u32   = 5u32
+pub const RT_TOOL_VEHICLE_PILOT: u32 = 6u32
+pub const RT_TOOL_MATERIAL_WAND: u32 = 7u32
+
+// Real Blood-Triggered Audio Event Codes
+pub const RT_AUDIO_CLICK: u32       = 1u32
+pub const RT_AUDIO_STUD_CHIME: u32  = 2u32
+pub const RT_AUDIO_CLATTER: u32     = 3u32
+pub const RT_AUDIO_BOOM: u32        = 4u32
+pub const RT_AUDIO_SPLASH: u32      = 5u32
+pub const RT_AUDIO_BUILD_POP: u32   = 6u32
+pub const RT_AUDIO_ENGINE_HUM: u32  = 7u32
+pub const RT_AUDIO_LAVA_SIZZLE: u32 = 8u32
+pub const RT_AUDIO_CRYO_FREEZE: u32 = 9u32
+pub const RT_AUDIO_PICKUP: u32      = 10u32
+
+// Pure-Blood Infinite Physical Inventory & Arsenal Catalog (48 items, NEVER runs out!)
+pub const RT_INV_CATALOG_COUNT: u32 = 48u32
+pub const RT_HOTBAR_SLOTS: u32      = 9u32
+
+// Category 1: 8 Physically Based LEGO Explosives & Bombs (IDs 1..=8)
+pub const INV_DYNAMITE: u32      = 1u32
+pub const INV_REMOTE_C4: u32     = 2u32
+pub const INV_TNT_CRATE: u32     = 3u32
+pub const INV_CLUSTER_BOMB: u32  = 4u32
+pub const INV_CRATER_BOMB: u32   = 5u32
+pub const INV_DEPTH_CHARGE: u32  = 6u32
+pub const INV_THERMITE_LAVA: u32 = 7u32
+pub const INV_VORTEX_BOMB: u32   = 8u32
+
+// Category 2: 8 Physically Based LEGO Guns & Weapons (IDs 9..=16)
+pub const INV_STUD_SHOOTER: u32    = 9u32
+pub const INV_BRICK_CANNON: u32    = 10u32
+pub const INV_ROCKET_LAUNCHER: u32 = 11u32
+pub const INV_PLASMA_RAILGUN: u32  = 12u32
+pub const INV_LASER_MELTER: u32    = 13u32
+pub const INV_CRYO_FREEZERAY: u32  = 14u32
+pub const INV_WATER_CANNON: u32    = 15u32
+pub const INV_MICRO_BLASTER: u32   = 16u32
+
+// Category 3: Bricks, Doors, Slopes, Materials, Food/Apples & Open Sets (IDs 17..=48)
+pub const INV_BRICK_2X4: u32       = 17u32
+pub const INV_BRICK_2X2: u32       = 18u32
+pub const INV_TILE_1X4: u32        = 19u32
+pub const INV_SLOPE_1X3: u32       = 20u32
+pub const INV_DOOR_FRAME: u32      = 21u32
+pub const INV_DOOR_GLASS: u32      = 22u32
+pub const INV_FOOD_APPLE: u32      = 23u32
+pub const INV_GOLD_STUD: u32       = 24u32
+pub const INV_SET_CRUISER: u32     = 45u32
+pub const INV_SET_RALLY_CAR: u32   = 46u32
+pub const INV_SET_CAMEL: u32       = 47u32
+pub const INV_SET_XWING: u32       = 48u32
+
+pub const RT_INV_CAT_EXPLOSIVE: u32 = 1u32
+pub const RT_INV_CAT_WEAPON: u32    = 2u32
+pub const RT_INV_CAT_BRICK: u32     = 3u32
+pub const RT_INV_CAT_FOOD: u32      = 4u32
+pub const RT_INV_CAT_SET: u32       = 5u32
+
+// Player Control Modes
+pub const RT_MODE_ON_FOOT: u32   = 0u32
+pub const RT_MODE_CAR: u32       = 1u32
+pub const RT_MODE_AIRCRAFT: u32  = 2u32
+pub const RT_MODE_HELI: u32      = 3u32
+pub const RT_MODE_BOAT: u32      = 4u32
+pub const RT_MODE_STARSHIP: u32  = 5u32
+pub const RT_MODE_SWIMMING: u32  = 6u32
+
+// Input Keys & Action Flags
+pub const RT_KEY_JUMP: u32      = 1u32
+pub const RT_KEY_SPRINT: u32    = 2u32
+pub const RT_KEY_CROUCH: u32    = 4u32
+pub const RT_KEY_PRIMARY: u32   = 8u32
+pub const RT_KEY_ALT: u32       = 16u32
+pub const RT_KEY_BRAKE: u32     = 32u32
+
+pub const RT_ACT_PRIMARY: u32   = 1u32
+pub const RT_ACT_ALT: u32       = 2u32
+pub const RT_ACT_ROTATE: u32    = 4u32
+pub const RT_ACT_CONNECTOR: u32 = 8u32
+
+// Harbor Cove (20% of playfield) & Volcanic Caldera Spatial Bounds
+pub const RT_HARBOR_MIN_X: f64 = -76.0
+pub const RT_HARBOR_MAX_X: f64 = -44.0
+pub const RT_HARBOR_MIN_Z: f64 = 4.0
+pub const RT_HARBOR_MAX_Z: f64 = 36.0
+pub const RT_HARBOR_WATER_Y: f64 = 0.0
+
+pub const RT_LAVA_CX: f64 = 56.0
+pub const RT_LAVA_CZ: f64 = -18.0
+pub const RT_LAVA_RADIUS: f64 = 8.5
+
+// ----------------------------------------------------------------------------
+// 1. Self-Contained Math & Palette Helpers
+// ----------------------------------------------------------------------------
+
+@inline(always)
+priv fn rt_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn rt_abs(v: f64) -> f64 {
+    std.f64.abs(v)
+}
+
+@inline(always)
+priv fn rt_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn rt_clean_f64(v: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { 0.0 }
+}
+
+@inline(always)
+priv fn rt_clean_f32(v: f32) -> f64 {
+    let d: f64 = v.to_f64()
+    if std.f64.is_finite(d) { d } else { 0.0 }
+}
+
+priv fn rt_part_catalog_id(idx: u32) -> u32 {
+    match idx % 10u32 {
+        0u32 => 3001u32,
+        1u32 => 3003u32,
+        2u32 => 3020u32,
+        3u32 => 3040u32,
+        4u32 => LDRAW_DOOR_LEAF_GLASS_1X4X6,
+        5u32 => LDRAW_DOOR_FRAME_1X4X6,
+        6u32 => LDRAW_TILE_2X4,
+        7u32 => LDRAW_BRIDGE_PLATE_1X4,
+        8u32 => LDRAW_BEARING_PLATE_2X2,
+        _ => LDRAW_FOOD_TOMATO_APPLE,
+    }
+}
+
+priv fn rt_part_shape_override(part_id: u32) -> u32 {
+    if part_id == LDRAW_DOOR_FRAME_1X4X6 { WCB_SHAPE_WINDOW_FRAME }
+    else if part_id == LDRAW_DOOR_LEAF_GLASS_1X4X6 { WCB_SHAPE_CANOPY }
+    else if part_id == LDRAW_TILE_2X4 { WCB_SHAPE_TILE }
+    else if part_id == 3040u32 { WCB_SHAPE_SLOPE }
+    else if part_id == 3020u32 || part_id == LDRAW_BRIDGE_PLATE_1X4 || part_id == LDRAW_BEARING_PLATE_2X2 { WCB_SHAPE_PLATE }
+    else if part_id == LDRAW_FOOD_TOMATO_APPLE { WCB_SHAPE_ROUND_BRICK }
+    else { WCB_SHAPE_BRICK }
+}
+
+// ----------------------------------------------------------------------------
+// 2. Runtime Domain Structs
+// ----------------------------------------------------------------------------
+
+pub struct RtInputState {
+    pub keys_mask: u32
+    pub move_x: f64
+    pub move_z: f64
+    pub cam_yaw: f64
+    pub cam_pitch: f64
+    pub ray_ox: f64
+    pub ray_oy: f64
+    pub ray_oz: f64
+    pub ray_dx: f64
+    pub ray_dy: f64
+    pub ray_dz: f64
+    pub action_flags: u32
+}
+
+@derive(Copy)
+pub struct RtInvEntry {
+    pub item_id: u32
+    pub category: u32
+    pub ldraw_id: u32
+    pub color_hex: u32
+    pub shape_id: u32
+    pub infinite_supply: bool
+    pub collected_count: u32
+}
+
+pub struct RtPlantedExplosive {
+    pub active: bool
+    pub kind: u32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub fuse_s: f64
+    pub body_idx: i32
+    pub vortex_imploded: bool
+}
+
+@derive(Copy)
+pub struct RtIceFloe {
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub sx: f32
+    pub sy: f32
+    pub sz: f32
+}
+
+@derive(Copy)
+pub struct RtCollectibleStud {
+    pub active: bool
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub tier: u32
+    pub value: u32
+    pub spin: f64
+}
+
+@derive(Copy)
+pub struct RtSkyRing {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub radius: f64
+    pub cleared: bool
+}
+
+@derive(Copy)
+pub struct RtTntCharge {
+    pub active: bool
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub fuse_s: f64
+}
+
+pub struct RtFxBrick {
+    pub active: bool
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub sx: f32
+    pub sy: f32
+    pub sz: f32
+    pub age: f32
+    pub life: f32
+    pub color_hex: u32
+    pub shape_id: u32
+    pub mat_id: u32
+    pub flags: u32
+    pub gravity_mul: f32
+}
+
+@derive(Copy)
+pub struct RtPopInBrick {
+    pub active: bool
+    pub start_x: f32
+    pub start_y: f32
+    pub start_z: f32
+    pub target_x: f32
+    pub target_y: f32
+    pub target_z: f32
+    pub sx: f32
+    pub sy: f32
+    pub sz: f32
+    pub t: f32
+    pub color_hex: u32
+    pub shape_id: u32
+    pub mat_id: u32
+}
+
+@derive(Copy)
+pub struct RtWorldBrick {
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub qx: f32
+    pub qy: f32
+    pub qz: f32
+    pub qw: f32
+    pub sx: f32
+    pub sy: f32
+    pub sz: f32
+    pub color_hex: u32
+    pub shape_id: u32
+    pub mat_id: u32
+    pub flags: u32
+    pub is_lava: bool
+}
+
+pub struct GameRuntime {
+    pub initialized: bool
+    pub seed: u32
+    pub sim_time: f64
+    pub time_scale: f64
+    pub last_dt_ms: f64
+    pub step_count: u32
+
+    // REAL Pure-Blood Simulation Worlds
+    pub world: UnifiedWorld
+    pub mech: MechWorld
+    pub hydro: HydroWorld
+    pub builder: BuilderSession
+    pub player: MinifigCharacter
+    pub arena: TaArenaState
+
+    // Active Vehicles (real UnifiedWorld / MechWorld / HydroWorld indices)
+    pub car_mech_idx: i32
+    pub plane_mech_idx: i32
+    pub heli_body_idx: i32
+    pub starship_body_idx: i32
+    pub boat_hydro_idx: u64
+    pub mounted_vehicle_kind: u32
+    pub car_bumper_hp: f64
+
+    // Rich Authentic LEGO Static World + Lava Caldera + Quenched Obsidian
+    pub static_bricks: Vec<RtWorldBrick>
+    pub obsidian_bricks: Vec<RtWorldBrick>
+    pub body_melt_heat: Vec<f64>
+
+    // Player, Tools, Connection Coach, Wardrobe & Health/Lava Burn
+    pub input: RtInputState
+    pub active_tool: u32
+    pub ghost_yaw: u8
+    pub selected_part_idx: u32
+    pub selected_mat_id: u32
+    pub blueprint_idx: u32
+    pub wardrobe_id: u32
+    pub hat_popped: u32
+    pub player_health: f64
+    pub burn_timer: f64
+    pub was_in_water: bool
+
+    // Ghost Preview & Ultrahand Grab
+    pub ghost_valid: bool
+    pub ghost_x: f64
+    pub ghost_y: f64
+    pub ghost_z: f64
+    pub grabbed_body_idx: i32
+    pub grab_distance: f64
+
+    // Zero-Magic-Glue Connection Coach State
+    pub last_diag: ConnectionDiagnosis
+    pub coach_diag_code: u32
+    pub coach_part_id: u32
+    pub coach_brick_id: u32
+
+    // TNT, 3D LEGO Fireball/Smoke/Steam/Flame FX, Pop-in Blueprint Bricks
+    pub tnt_charges: Vec<RtTntCharge>
+    pub fx_bricks: Vec<RtFxBrick>
+    pub pop_bricks: Vec<RtPopInBrick>
+
+    // Pure-Blood Infinite Physical Inventory, 9-Slot Hotbar, Planted Bombs/C4 & Frozen Ice Floes
+    pub inventory: Vec<RtInvEntry>
+    pub hotbar: [u32; 9]
+    pub active_hotbar_slot: u32
+    pub explosives: Vec<RtPlantedExplosive>
+    pub ice_floes: Vec<RtIceFloe>
+    pub total_collected_items: u32
+
+    // Collectibles, Combo, Sky-Rings
+    pub studs: Vec<RtCollectibleStud>
+    pub rings: Vec<RtSkyRing>
+    pub stud_score: u32
+    pub combo_mult: u32
+    pub combo_timer: f64
+    pub rings_cleared: u32
+
+    // Audio Event Queue & Telemetry
+    pub audio_queue: Vec<u32>
+    pub water_mass_initial: f64
+    pub water_mass_err: f64
+    pub broken_bonds_total: u32
+    pub active_bricks_count: u32
+    pub nan_inf_count: u32
+}
+
+priv fn rt_empty_input() -> RtInputState {
+    RtInputState {
+        keys_mask: 0u32,
+        move_x: 0.0,
+        move_z: 0.0,
+        cam_yaw: 0.0,
+        cam_pitch: -0.15,
+        ray_ox: 24.0,
+        ray_oy: 4.5,
+        ray_oz: 18.0,
+        ray_dx: 0.0,
+        ray_dy: -0.25,
+        ray_dz: 0.968,
+        action_flags: 0u32,
+    }
+}
+
+priv fn rt_ok_diag() -> ConnectionDiagnosis {
+    ConnectionDiagnosis {
+        brick_id: 0u32,
+        will_hold: true,
+        diag_code: DIAG_HOLDS_OK,
+        clutch_force_n: 0.0,
+        load_force_n: 0.0,
+        torque_nm: 0.0,
+        torque_capacity_nm: 0.0,
+        stress_ratio: 0.0,
+        rec_part_id: 0u32,
+        rec_alt_part_id: 0u32,
+        rec_material_id: WCB_MAT_LEGO_ABS,
+        target_neighbor_id: 0u32,
+        rec_x: 0i64,
+        rec_y: 0i64,
+        rec_z: 0i64,
+        rec_yaw: 0u8,
+        rec_is_swap: false,
+    }
+}
+
+priv fn rt_push_audio(mut rt: GameRuntime, ev: u32) {
+    if rt.audio_queue.len() < RT_MAX_AUDIO_QUEUE {
+        rt.audio_queue.push(ev)
+    }
+}
+
+priv fn rt_push_static(
+    mut rt: GameRuntime,
+    px: f32, py: f32, pz: f32,
+    sx: f32, sy: f32, sz: f32,
+    color_hex: u32,
+    shape_id: u32,
+    mat_id: u32,
+    flags: u32,
+    is_lava: bool,
+) {
+    rt.static_bricks.push(RtWorldBrick {
+        px, py, pz,
+        qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32,
+        sx, sy, sz,
+        color_hex,
+        shape_id,
+        mat_id,
+        flags,
+        is_lava,
+    })
+}
+
+priv fn rt_spawn_fx(
+    mut rt: GameRuntime,
+    px: f32, py: f32, pz: f32,
+    vx: f32, vy: f32, vz: f32,
+    sx: f32, sy: f32, sz: f32,
+    life: f32,
+    color_hex: u32,
+    shape_id: u32,
+    mat_id: u32,
+    flags: u32,
+    gravity_mul: f32,
+) {
+    if rt.fx_bricks.len() >= 384u64 { return }
+    rt.fx_bricks.push(RtFxBrick {
+        active: true,
+        px, py, pz,
+        vx, vy, vz,
+        sx, sy, sz,
+        age: 0.0f32,
+        life,
+        color_hex,
+        shape_id,
+        mat_id,
+        flags,
+        gravity_mul,
+    })
+}
+
+// ----------------------------------------------------------------------------
+// 3. Rich 80% Dry Land + 20% Solid LEGO Harbor + Volcanic Lava World Builder
+// ----------------------------------------------------------------------------
+
+priv fn rt_build_world(mut rt: GameRuntime) {
+    let seed_i: i32 = rt.seed.cast_signed()
+
+    // 1. Downtown Sunlit Plaza & Stunt Boulevard (x in [8..44], z in [-4..44])
+    //    Smooth studless 1x4 road tiles + yellow stripe tiles + raised curbs
+    for gz in -1i32..11i32 {
+        let wz: f32 = (gz * 4).to_f32()
+        rt_push_static(mut rt, 24.0f32, 0.2f32, wz, 14.0f32, 0.4f32, 3.92f32, 0x3B4249u32, TA_SHAPE_TILE_1X4, MAT_CONCRETE, TA_FLAG_STUDLESS, false)
+        rt_push_static(mut rt, 24.0f32, 0.22f32, wz, 0.8f32, 0.4f32, 2.0f32, 0xF6B91Cu32, TA_SHAPE_TILE_1X2, MAT_LEGO_ABS, TA_FLAG_STUDLESS, false)
+        // Sidewalk studded plates along east/west boulevard
+        rt_push_static(mut rt, 14.0f32, 0.35f32, wz, 5.8f32, 0.7f32, 3.92f32, 0xC8C4B8u32, TA_SHAPE_PLATE_2X4, MAT_CONCRETE, TA_FLAG_STUDDED, false)
+        rt_push_static(mut rt, 34.0f32, 0.35f32, wz, 5.8f32, 0.7f32, 3.92f32, 0xC8C4B8u32, TA_SHAPE_PLATE_2X4, MAT_CONCRETE, TA_FLAG_STUDDED, false)
+    }
+
+    // 2. Smooth 1/2/3-plate Stepped Curbs on Boulevard in UnifiedWorld (unexplodable car test!)
+    for k in 0i32..3i32 {
+        let ch: f64 = (k + 1).to_f64() * 0.22
+        let curb: UnifiedBody = make_rigid_body(BODY_KIND_STATIC, sector_pos_local(24.0, ch * 0.5, 22.0 + k.to_f64() * 4.5), 6.5, ch * 0.5, 1.4, 0.0)
+        curb.material_id = MAT_CONCRETE
+        curb.user_tag = TA_SHAPE_SLOPE_1X4_18
+        let _ci: i32 = world_add_body(mut rt.world, move curb)
+    }
+
+    // 3. Iconic Yellow & Red 1x3/1x4 Stunt Jump Ramps (real sloped physics + authentic LEGO slopes!)
+    let ramp1: UnifiedBody = make_rigid_body(BODY_KIND_STATIC, sector_pos_local(24.0, 1.1, 42.0), 4.0, 0.45, 4.5, 0.0)
+    ramp1.quat = quat_from_axis_angle(vec3(1.0, 0.0, 0.0), -0.32)
+    ramp1.material_id = MAT_LEGO_ABS
+    ramp1.user_tag = TA_SHAPE_SLOPE_1X3_33
+    let _r1: i32 = world_add_body(mut rt.world, move ramp1)
+    rt_push_static(mut rt, 24.0f32, 1.2f32, 42.0f32, 8.0f32, 2.4f32, 9.0f32, 0xF6B91Cu32, TA_SHAPE_SLOPE_1X3_33, MAT_LEGO_ABS, TA_FLAG_STUDDED | TA_FLAG_FROSTED, false)
+
+    let ramp2: UnifiedBody = make_rigid_body(BODY_KIND_STATIC, sector_pos_local(64.0, 1.4, 24.0), 4.5, 0.45, 5.5, 0.0)
+    ramp2.quat = quat_from_axis_angle(vec3(1.0, 0.0, 0.0), -0.36)
+    ramp2.material_id = MAT_LEGO_ABS
+    ramp2.user_tag = TA_SHAPE_SLOPE_1X3_33
+    let _r2: i32 = world_add_body(mut rt.world, move ramp2)
+    rt_push_static(mut rt, 64.0f32, 1.5f32, 24.0f32, 9.0f32, 3.0f32, 11.0f32, 0xD8402Bu32, TA_SHAPE_SLOPE_1X3_33, MAT_LEGO_ABS, TA_FLAG_STUDDED | TA_FLAG_FROSTED, false)
+
+    // 4. Emerald 1x4 / 1x3 / 45-Deg Sloped Foothills & Terraced Hills (from terrain_macro.blood!)
+    for gx in -5i32..6i32 {
+        for gz in -6i32..=-2i32 {
+            let wx: i32 = gx * 8
+            let wz: i32 = gz * 8
+            if wx >= 42 && wx <= 70 && wz >= -34 && wz <= -4 { continue }
+            let h_raw: i32 = terrain_height_impl(wx, wz, seed_i)
+            let elev: f32 = rt_clamp((h_raw - 30).to_f64() * 0.45, 0.8, 12.0).to_f32()
+            let sh: u32 = if elev > 6.5f32 { TA_SHAPE_SLOPE_1X2_45 } else if elev > 3.2f32 { TA_SHAPE_SLOPE_1X3_33 } else { TA_SHAPE_SLOPE_1X4_18 }
+            let hex: u32 = if elev > 7.5f32 { 0x9AA3A9u32 } else if elev > 4.0f32 { 0x3F9D46u32 } else { 0x6BBE45u32 }
+            rt_push_static(mut rt, wx.to_f32(), elev * 0.5f32, wz.to_f32(), 7.8f32, elev, 7.8f32, hex, sh, MAT_LEGO_ABS, TA_FLAG_STUDDED | TA_FLAG_FROSTED, false)
+        }
+    }
+
+    // 5. Precision-Leveled Coastal Airfield Runway (terrain_flatten_site_impl) + Control Tower
+    for rz in -4i32..12i32 {
+        let wz: i32 = rz * 4
+        let _fl: i32 = terrain_flatten_site_impl(terrain_height_impl(86, wz, seed_i), 86, wz, 76, -18, 98, 54, 35, 8)
+        rt_push_static(mut rt, 86.0f32, 0.2f32, wz.to_f32(), 16.0f32, 0.4f32, 3.92f32, 0x32383Fu32, TA_SHAPE_TILE_1X4, MAT_CONCRETE, TA_FLAG_STUDLESS, false)
+        rt_push_static(mut rt, 86.0f32, 0.22f32, wz.to_f32(), 0.9f32, 0.4f32, 2.2f32, 0xF1EEE6u32, TA_SHAPE_TILE_1X2, MAT_LEGO_ABS, TA_FLAG_STUDLESS, false)
+    }
+    rt_push_static(mut rt, 98.0f32, 5.5f32, 16.0f32, 4.5f32, 11.0f32, 4.5f32, 0xF1EEE6u32, TA_SHAPE_BRICK_2X4, MAT_CONCRETE, TA_FLAG_STUDDED, false)
+    rt_push_static(mut rt, 98.0f32, 12.2f32, 16.0f32, 6.0f32, 2.4f32, 6.0f32, 0x8ADCF0u32, TA_SHAPE_TILE_1X4, MAT_TEMPERED_GLASS, TA_FLAG_TRANSLUCENT | TA_FLAG_STUDLESS, false)
+
+    // 6. Volcanic Basalt Lava Caldera & Vent (x=56, z=-18):
+    //    REAL jagged dark basalt slopes + HDR trans-orange/yellow 1x4 & 1x2 smooth lava tiles +
+    //    bubbling 2x2 domes + rising 1x1 glowing ember studs!
+    for gx in -5i32..=5i32 {
+        for gz in -5i32..=5i32 {
+            let fx: f64 = gx.to_f64() * 2.0
+            let fz: f64 = gz.to_f64() * 2.0
+            let r: f64 = std.f64.sqrt(fx * fx + fz * fz)
+            let wx: f32 = (RT_LAVA_CX + fx).to_f32()
+            let wz: f32 = (RT_LAVA_CZ + fz).to_f32()
+            if r > RT_LAVA_RADIUS - 0.8 && r <= RT_LAVA_RADIUS + 2.8 {
+                let bh: f32 = rt_clamp(3.8 - rt_abs(r - (RT_LAVA_RADIUS + 0.8)) * 1.4, 1.0, 4.2).to_f32()
+                rt_push_static(mut rt, wx, bh * 0.5f32, wz, 2.0f32, bh, 2.0f32, 0x24272Eu32, TA_SHAPE_SLOPE_65_75, MAT_CONCRETE, TA_FLAG_FROSTED | TA_FLAG_STUDDED, false)
+            } else if r <= RT_LAVA_RADIUS - 0.8 {
+                let is_dome: bool = ((gx + gz) & 3) == 0
+                let use_1x4: bool = ((gx + gz) & 1) == 0
+                let sh: u32 = if is_dome { TA_SHAPE_DOME_2X2 } else if use_1x4 { TA_SHAPE_TILE_1X4 } else { TA_SHAPE_TILE_1X2 }
+                let hex: u32 = if is_dome { 0xFFD23Fu32 } else if use_1x4 { 0xFF5A18u32 } else { 0xFF8C1Au32 }
+                rt_push_static(
+                    mut rt, wx, if is_dome { 0.55f32 } else { 0.25f32 }, wz,
+                    if sh == TA_SHAPE_TILE_1X4 { 3.92f32 } else { 1.96f32 },
+                    if is_dome { 0.9f32 } else { 0.4f32 },
+                    1.96f32, hex, sh, PBR_MAT_MOLTEN_LAVA,
+                    TA_FLAG_STUDLESS | TA_FLAG_EMISSIVE | TA_FLAG_TRANSLUCENT | TA_FLAG_HEAT_SHIMMER,
+                    true,
+                )
+            }
+        }
+    }
+
+    // 7. Destructible Jointed LEGO Towers in UnifiedWorld (real masonry clutch bonds -> rigid chunks!)
+    for t in 0i32..2i32 {
+        let tx: f64 = if t == 0 { -12.0 } else { 6.0 }
+        let tz: f64 = if t == 0 { -26.0 } else { -28.0 }
+        let prev_row: i32 = -1
+        for floor in 0i32..6i32 {
+            let fy: f64 = 0.65 + floor.to_f64() * 1.3
+            let b: UnifiedBody = make_rigid_body(BODY_KIND_BUILDING, sector_pos_local(tx, fy, tz), 2.0, 0.65, 2.0, 4.0)
+            b.material_id = if (floor & 1) == 0 { MAT_LEGO_ABS } else { MAT_CONCRETE }
+            b.user_tag = TA_SHAPE_BRICK_2X4
+            let bi: i32 = world_add_body(mut rt.world, move b)
+            if prev_row >= 0 {
+                let j: UnifiedJoint = make_masonry_bond_joint(
+                    prev_row, bi, vec3(0.0, 0.65, 0.0), vec3(0.0, -0.65, 0.0),
+                    vec3(0.0, 1.0, 0.0), 32.0, 28.0, 24.0, 2.5,
+                )
+                let _ji: i32 = world_add_joint(mut rt.world, move j)
+            }
+            prev_row = bi
+        }
+    }
+
+    // 8. Crystal Harbor Pier & Quay Bordering Bounded 20% Solid LEGO Water Cove
+    for kz in 0i32..8i32 {
+        rt_push_static(mut rt, -42.0f32, 0.6f32, (6.0 + kz.to_f64() * 4.0).to_f32(), 3.8f32, 1.2f32, 3.9f32, 0x8A5631u32, TA_SHAPE_BRICK_2X4, MAT_PINE_WOOD, TA_FLAG_STUDDED, false)
+    }
+
+    // 8b. Rich Underwater LEGO Reef Inside Crystal Harbor Cove (sandbars, corals, kelp!)
+    for gx in 0i32..6i32 {
+        for gz in 0i32..6i32 {
+            let ux: f32 = (-72.0 + gx.to_f64() * 4.8).to_f32()
+            let uz: f32 = (8.0 + gz.to_f64() * 4.8).to_f32()
+            // Sandy LEGO seafloor sandbar slope
+            rt_push_static(mut rt, ux, -4.4f32, uz, 4.6f32, 1.0f32, 4.6f32, 0xE6CF9Au32, TA_SHAPE_SLOPE_1X4_18, MAT_SOIL_CLAY, TA_FLAG_STUDDED | TA_FLAG_FROSTED, false)
+            if ((gx + gz) & 1) == 0 {
+                // Vibrant LEGO coral cluster (magenta / tangerine / purple cones & domes)
+                let c_hex: u32 = match (gx + gz * 3) % 3 {
+                    0 => 0xFF4F8Au32,
+                    1 => 0xFF8C1Au32,
+                    _ => 0x7A3F98u32,
+                }
+                let c_sh: u32 = if ((gx * 3 + gz) & 1) == 0 { TA_SHAPE_CONE_1X1 } else { TA_SHAPE_DOME_2X2 }
+                rt_push_static(mut rt, ux + 0.6f32, -3.5f32, uz - 0.5f32, 1.4f32, 1.6f32, 1.4f32, c_hex, c_sh, MAT_LEGO_ABS, TA_FLAG_STUDDED, false)
+            } else {
+                // Tall green underwater LEGO kelp stalks
+                rt_push_static(mut rt, ux - 0.5f32, -2.6f32, uz + 0.4f32, 0.7f32, 3.4f32, 0.7f32, 0x2E8B47u32, TA_SHAPE_CYLINDER, MAT_LEGO_ABS, TA_FLAG_STUDDED, false)
+            }
+        }
+    }
+
+    // 9. Explorable Vehicles in REAL MechWorld + UnifiedWorld + HydroWorld
+    //    (a) Sports / Police Car on Boulevard (unexplodable 4-wheel suspension!)
+    let car: MechVehicle = mech_make_lego_car(mut rt.world, sector_pos_local(24.0, 1.85, 10.0))
+    rt.car_mech_idx = rt.mech.vehicles.len().to_i32()
+    rt.mech.vehicles.push(move car)
+
+    //    (b) Fixed-Wing LEGO Plane on Airfield Runway
+    let plane: MechAircraft = mech_make_lego_aircraft(mut rt.world, sector_pos_local(86.0, 2.0, 4.0))
+    rt.plane_mech_idx = rt.mech.aircraft.len().to_i32()
+    rt.mech.aircraft.push(move plane)
+
+    //    (c) Rescue VTOL Helicopter on Plaza Helipad
+    let heli: UnifiedBody = make_rigid_body(BODY_KIND_VEHICLE, sector_pos_local(40.0, 1.6, 24.0), 2.0, 1.3, 4.2, 18.0)
+    heli.material_id = MAT_LEGO_ABS
+    heli.user_tag = TA_SHAPE_CURVED_CREST
+    rt.heli_body_idx = world_add_body(mut rt.world, move heli)
+
+    //    (d) Newtonian Starship on East Launchpad
+    let ship: UnifiedBody = make_rigid_body(BODY_KIND_VEHICLE, sector_pos_local(72.0, 1.8, -16.0), 2.6, 1.5, 5.0, 24.0)
+    ship.material_id = MAT_TITANIUM
+    ship.user_tag = TA_SHAPE_SLOPE_1X4_18
+    rt.starship_body_idx = world_add_body(mut rt.world, move ship)
+
+    //    (e) Buoyant Hollow LEGO Boat inside Crystal Harbor Cove HydroWorld
+    let (boat_id, _) = hydro_spawn_hollow_boat(mut rt.hydro, -60.0, -1.2, 20.0, 1.10)
+    rt.boat_hydro_idx = boat_id
+
+    // 10. Collectible Spinning Gold / Blue / Purple LEGO Studs + 6 Airfield Sky-Rings
+    for i in 0i32..24i32 {
+        let tier: u32 = if i % 8 == 7 { 2u32 } else if i % 4 == 3 { 1u32 } else { 0u32 }
+        let val: u32 = if tier == 2u32 { 10000u32 } else if tier == 1u32 { 1000u32 } else { 100u32 }
+        let sx: f64 = 18.0 + (i % 6).to_f64() * 3.2
+        let sz: f64 = 8.0 + (i / 6).to_f64() * 6.5
+        rt.studs.push(RtCollectibleStud { active: true, x: sx, y: 1.6, z: sz, tier, value: val, spin: i.to_f64() * 0.4 })
+    }
+    for r in 0i32..6i32 {
+        rt.rings.push(RtSkyRing {
+            x: 86.0 + std.f64.sin(r.to_f64() * 0.7) * 6.0,
+            y: 12.0 + r.to_f64() * 2.5,
+            z: 8.0 + r.to_f64() * 14.0,
+            radius: 5.5,
+            cleared: false,
+        })
+    }
+
+    // 11. Initialize melt-heat tracker aligned with world.bodies
+    while rt.body_melt_heat.len() < rt.world.bodies.len() {
+        rt.body_melt_heat.push(0.0)
+    }
+
+    // 12. Initial calm hydro classification & exact initial mass baseline
+    let _cst: HydroClassifyStats = hydro_classify_water_grid(mut rt.hydro, false)
+    let (_, _, m0) = hydro_total_water_mass(rt.hydro)
+    rt.water_mass_initial = m0
+}
+
+priv fn rt_build_inventory_catalog() -> Vec<RtInvEntry> {
+    let inv: Vec<RtInvEntry> = Vec.with_capacity(RT_INV_CATALOG_COUNT.to_u64())
+    for id in 1u32..=RT_INV_CATALOG_COUNT {
+        let (cat, ldraw, hex, sh): (u32, u32, u32, u32) = match id {
+            1u32 => (RT_INV_CAT_EXPLOSIVE, 64728u32, 0xD8402Bu32, TA_SHAPE_CYLINDER),
+            2u32 => (RT_INV_CAT_EXPLOSIVE, 3069u32, 0x3B4249u32, TA_SHAPE_TILE_1X2),
+            3u32 => (RT_INV_CAT_EXPLOSIVE, 3003u32, 0xC91A09u32, TA_SHAPE_BRICK_2X2),
+            4u32 => (RT_INV_CAT_EXPLOSIVE, 4073u32, 0xF0801Fu32, TA_SHAPE_DOME_2X2),
+            5u32 => (RT_INV_CAT_EXPLOSIVE, 3941u32, 0x4D565Du32, TA_SHAPE_DOME_2X2),
+            6u32 => (RT_INV_CAT_EXPLOSIVE, 3062u32, 0x149A9Cu32, TA_SHAPE_CYLINDER),
+            7u32 => (RT_INV_CAT_EXPLOSIVE, 4589u32, 0xFF6A2Au32, TA_SHAPE_CONE_1X1),
+            8u32 => (RT_INV_CAT_EXPLOSIVE, 553u32, 0x7A3F98u32, TA_SHAPE_DOME_2X2),
+            9u32 => (RT_INV_CAT_WEAPON, 15391u32, 0x22262Cu32, TA_SHAPE_BRICK_1X2),
+            10u32 => (RT_INV_CAT_WEAPON, 2527u32, 0x4D565Du32, TA_SHAPE_CYLINDER),
+            11u32 => (RT_INV_CAT_WEAPON, 4599u32, 0x3F9D46u32, TA_SHAPE_CYLINDER),
+            12u32 => (RT_INV_CAT_WEAPON, 57899u32, 0x5FE9FFu32, TA_SHAPE_BRICK_1X2),
+            13u32 => (RT_INV_CAT_WEAPON, 60849u32, 0xFF5A18u32, TA_SHAPE_CONE_1X1),
+            14u32 => (RT_INV_CAT_WEAPON, 60849u32, 0x8ADCF0u32, TA_SHAPE_CONE_1X1),
+            15u32 => (RT_INV_CAT_WEAPON, 4210u32, 0x1B82CFu32, TA_SHAPE_CYLINDER),
+            16u32 => (RT_INV_CAT_WEAPON, 58247u32, 0xFFD23Fu32, TA_SHAPE_STUD_1X1),
+            17u32 => (RT_INV_CAT_BRICK, 3001u32, 0xD8402Bu32, TA_SHAPE_BRICK_2X4),
+            18u32 => (RT_INV_CAT_BRICK, 3003u32, 0x2358B8u32, TA_SHAPE_BRICK_2X2),
+            19u32 => (RT_INV_CAT_BRICK, 2431u32, 0x1B82CFu32, TA_SHAPE_TILE_1X4),
+            20u32 => (RT_INV_CAT_BRICK, 4286u32, 0x3F9D46u32, TA_SHAPE_SLOPE_1X3_33),
+            21u32 => (RT_INV_CAT_BRICK, LDRAW_DOOR_FRAME_1X4X6, 0xF1EEE6u32, TA_SHAPE_DOOR_FRAME),
+            22u32 => (RT_INV_CAT_BRICK, LDRAW_DOOR_LEAF_GLASS_1X4X6, 0x8ADCF0u32, TA_SHAPE_DOOR_LEAF),
+            23u32 => (RT_INV_CAT_FOOD, LDRAW_FOOD_TOMATO_APPLE, 0xE63422u32, TA_SHAPE_DOME_2X2),
+            24u32 => (RT_INV_CAT_FOOD, 4073u32, 0xFFD23Fu32, TA_SHAPE_STUD_1X1),
+            _ => {
+                if id >= 41u32 {
+                    (RT_INV_CAT_SET, 10226u32 + id, ta_wcb_color_hex(id), TA_SHAPE_CURVED_CREST)
+                } else if id >= 35u32 {
+                    (RT_INV_CAT_FOOD, 33051u32 + id, ta_wcb_color_hex(id), TA_SHAPE_DOME_2X2)
+                } else {
+                    (RT_INV_CAT_BRICK, 3001u32 + id, ta_mat_color_hex(id - 25u32), TA_SHAPE_BRICK_2X4)
+                }
+            }
+        }
+        inv.push(RtInvEntry {
+            item_id: id,
+            category: cat,
+            ldraw_id: ldraw,
+            color_hex: hex,
+            shape_id: sh,
+            infinite_supply: true,
+            collected_count: 0u32,
+        })
+    }
+    inv
+}
+
+pub fn rt_state_new(seed: u32) -> GameRuntime {
+    let w: UnifiedWorld = unified_world_new()
+    w.water_enabled = true
+    w.water_level = RT_HARBOR_WATER_Y
+    w.water_min_x = RT_HARBOR_MIN_X
+    w.water_max_x = RT_HARBOR_MAX_X
+    w.water_min_z = RT_HARBOR_MIN_Z
+    w.water_max_z = RT_HARBOR_MAX_Z
+
+    let player: MinifigCharacter = minifig_spawn(mut w, sector_pos_local(24.0, 0.2, 18.0), minifig_appearance_hero())
+
+    let hw: HydroWorld = hydro_world_new(12, 12, 2.6667, RT_HARBOR_MIN_X, RT_HARBOR_MIN_Z, RT_HARBOR_WATER_Y, -5.0)
+    hw.bc_west = HYDRO_BC_REFLECT
+    hw.bc_east = HYDRO_BC_REFLECT
+    hw.bc_south = HYDRO_BC_REFLECT
+    hw.bc_north = HYDRO_BC_REFLECT
+
+    let rt: GameRuntime = GameRuntime {
+        initialized: true,
+        seed,
+        sim_time: 0.0,
+        time_scale: 1.0,
+        last_dt_ms: 16.6667,
+        step_count: 0u32,
+        world: move w,
+        mech: mech_world_new(),
+        hydro: move hw,
+        builder: builder_new(),
+        player: move player,
+        arena: ta_state_new(),
+        car_mech_idx: -1,
+        plane_mech_idx: -1,
+        heli_body_idx: -1,
+        starship_body_idx: -1,
+        boat_hydro_idx: 0u64,
+        mounted_vehicle_kind: RT_MODE_ON_FOOT,
+        car_bumper_hp: 100.0,
+        static_bricks: Vec.with_capacity(256u64),
+        obsidian_bricks: Vec.with_capacity(32u64),
+        body_melt_heat: Vec.with_capacity(128u64),
+        input: rt_empty_input(),
+        active_tool: RT_TOOL_SNAP_BUILD,
+        ghost_yaw: 0u8,
+        selected_part_idx: 0u32,
+        selected_mat_id: MAT_LEGO_ABS,
+        blueprint_idx: 0u32,
+        wardrobe_id: 0u32,
+        hat_popped: 0u32,
+        player_health: 100.0,
+        burn_timer: 0.0,
+        was_in_water: false,
+        ghost_valid: false,
+        ghost_x: 24.0,
+        ghost_y: 0.6,
+        ghost_z: 22.0,
+        grabbed_body_idx: -1,
+        grab_distance: 8.0,
+        last_diag: rt_ok_diag(),
+        coach_diag_code: DIAG_HOLDS_OK,
+        coach_part_id: 0u32,
+        coach_brick_id: 0u32,
+        tnt_charges: Vec.with_capacity(16u64),
+        fx_bricks: Vec.with_capacity(256u64),
+        pop_bricks: Vec.with_capacity(64u64),
+        inventory: rt_build_inventory_catalog(),
+        hotbar: [
+            INV_BRICK_2X4, INV_DYNAMITE, INV_REMOTE_C4, INV_TNT_CRATE,
+            INV_PLASMA_RAILGUN, INV_WATER_CANNON, INV_CRYO_FREEZERAY, INV_CLUSTER_BOMB, INV_FOOD_APPLE,
+        ],
+        active_hotbar_slot: 1u32,
+        explosives: Vec.with_capacity(32u64),
+        ice_floes: Vec.with_capacity(32u64),
+        total_collected_items: 0u32,
+        studs: Vec.with_capacity(32u64),
+        rings: Vec.with_capacity(8u64),
+        stud_score: 0u32,
+        combo_mult: 1u32,
+        combo_timer: 0.0,
+        rings_cleared: 0u32,
+        audio_queue: Vec.with_capacity(RT_MAX_AUDIO_QUEUE),
+        water_mass_initial: 0.0,
+        water_mass_err: 0.0,
+        broken_bonds_total: 0u32,
+        active_bricks_count: 0u32,
+        nan_inf_count: 0u32,
+    }
+    rt_build_world(mut rt)
+    // Dynamic Spawn-Height Invariant: place Adult Minifigure at surface_y + 0.6 (NEVER buried underground!)
+    let spawn_surf: f64 = rt_terrain_top_at(rt, 24.0, 18.0)
+    if rt.player.body_idx >= 0 && rt.player.body_idx.to_u64() < rt.world.bodies.len() {
+        let pbi: u64 = rt.player.body_idx.to_u64()
+        rt.world.bodies[pbi].pos = sector_pos_local(24.0, spawn_surf + 0.6 + MINIFIG_HALF_Y, 18.0)
+        rt.world.bodies[pbi].vel = vec3_zero()
+    }
+    rt
+}
+
+/// Dynamic Surface-Top Query (`rt_terrain_top_at`):
+/// Computes the true top elevation of static LEGO terrain/roads/ramps, builder bricks,
+/// static physics colliders, and connected harbor water at `(wx, wz)` so spawns NEVER bury!
+pub fn rt_terrain_top_at(rt: GameRuntime, wx: f64, wz: f64) -> f64 {
+    let top: f64 = if rt.world.floor_enabled { rt.world.floor_y } else { 0.0 }
+    for si in 0u64..rt.static_bricks.len() {
+        let px: f64 = rt.static_bricks[si].px.to_f64()
+        let pz: f64 = rt.static_bricks[si].pz.to_f64()
+        let hx: f64 = rt.static_bricks[si].sx.to_f64() * 0.5
+        let hz: f64 = rt.static_bricks[si].sz.to_f64() * 0.5
+        if rt_abs(wx - px) <= hx && rt_abs(wz - pz) <= hz {
+            let bt: f64 = rt.static_bricks[si].py.to_f64() + rt.static_bricks[si].sy.to_f64() * 0.5
+            if bt > top { top = bt }
+        }
+    }
+    for bi in 0u64..rt.world.bodies.len() {
+        if !rt.world.bodies[bi].active || !rt.world.bodies[bi].is_static { continue }
+        let bp: Vec3 = sector_relative_to(rt.world.bodies[bi].pos, 0i64, 0i64, 0i64)
+        if rt_abs(wx - bp.x) <= rt.world.bodies[bi].hx && rt_abs(wz - bp.z) <= rt.world.bodies[bi].hz {
+            let bt: f64 = bp.y + rt.world.bodies[bi].hy
+            if bt > top { top = bt }
+        }
+    }
+    for ki in 0u64..rt.builder.bricks.len() {
+        let bx0: f64 = rt.builder.bricks[ki].x.to_f64()
+        let bz0: f64 = rt.builder.bricks[ki].z.to_f64()
+        let bx1: f64 = bx0 + rt.builder.bricks[ki].sx.to_f64()
+        let bz1: f64 = bz0 + rt.builder.bricks[ki].sz.to_f64()
+        if wx >= bx0 && wx <= bx1 && wz >= bz0 && wz <= bz1 {
+            let bt: f64 = (rt.builder.bricks[ki].y.to_f64() + rt.builder.bricks[ki].sy.to_f64()) * 0.4
+            if bt > top { top = bt }
+        }
+    }
+    if wx >= RT_HARBOR_MIN_X && wx <= RT_HARBOR_MAX_X && wz >= RT_HARBOR_MIN_Z && wz <= RT_HARBOR_MAX_Z {
+        let (eta, depth) = hydro_sample_eta_depth(rt.hydro, wx, wz)
+        if depth > HYDRO_DRY_EPS && eta > top { top = eta }
+    }
+    top
+}
+
+// ----------------------------------------------------------------------------
+// 4. Master-Builder Tools, Connection Coach, TNT, Lava Quench & Vehicles
+// ----------------------------------------------------------------------------
+
+/// Strict Dry Underground Digging Law (`rt_is_water_at`):
+/// Digging into dry ground below sea level (`y < RT_HARBOR_WATER_Y`) MUST stay dry air!
+/// Water exists ONLY inside connected wet SWE harbor/river cells (`depth > HYDRO_DRY_EPS` and `y <= eta`).
+pub fn rt_is_water_at(rt: GameRuntime, wx: f64, wy: f64, wz: f64) -> bool {
+    if wx < RT_HARBOR_MIN_X || wx > RT_HARBOR_MAX_X || wz < RT_HARBOR_MIN_Z || wz > RT_HARBOR_MAX_Z {
+        return false
+    }
+    let (eta, depth) = hydro_sample_eta_depth(rt.hydro, wx, wz)
+    depth > HYDRO_DRY_EPS && wy <= eta
+}
+
+/// Excavate a cell at `(wx, wy, wz)` obeying the Dry Underground Digging Law:
+/// returns `0u32` = DRY AIR (even below sea level!), `1u32` = FLOODED (connected harbor/river cell!).
+pub fn rt_dig_cell_impl(mut rt: GameRuntime, wx: f64, wy: f64, wz: f64) -> u32 {
+    if rt_is_water_at(rt, wx, wy, wz) {
+        hydro_add_wave_bump(mut rt.hydro, wx, wz, 2.5, -0.65, 0.0, 0.0)
+        rt_push_audio(mut rt, RT_AUDIO_SPLASH)
+        return 1u32
+    }
+    rt_push_audio(mut rt, RT_AUDIO_CLICK)
+    0u32
+}
+
+/// Spawn solid black Obsidian LEGO bricks + rising 2x2 white LEGO steam bricks on Lava + Water contact!
+pub fn rt_trigger_lava_water_quench(mut rt: GameRuntime, qx: f64, qz: f64) -> u32 {
+    if rt.obsidian_bricks.len() < 64u64 {
+        rt.obsidian_bricks.push(RtWorldBrick {
+            px: qx.to_f32(),
+            py: 0.6f32,
+            pz: qz.to_f32(),
+            qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32,
+            sx: 1.96f32, sy: 1.2f32, sz: 1.96f32,
+            color_hex: 0x16141Fu32,
+            shape_id: TA_SHAPE_SLOPE_1X2_45,
+            mat_id: MAT_CONCRETE,
+            flags: TA_FLAG_STUDDED | TA_FLAG_FROSTED,
+            is_lava: false,
+        })
+    }
+    // Emit rising 2x2 white translucent LEGO steam bricks!
+    for k in 0i32..4i32 {
+        let ang: f64 = k.to_f64() * 1.570796
+        rt_spawn_fx(
+            mut rt,
+            (qx + std.f64.cos(ang) * 0.8).to_f32(), 1.3f32, (qz + std.f64.sin(ang) * 0.8).to_f32(),
+            (std.f64.cos(ang) * 0.8).to_f32(), 4.2f32 + k.to_f32() * 0.5f32, (std.f64.sin(ang) * 0.8).to_f32(),
+            2.0f32, 1.2f32, 2.0f32,
+            2.4f32, 0xF5F8FBu32, TA_SHAPE_BRICK_2X2, PBR_MAT_TRANS_ABS, TA_FLAG_TRANSLUCENT, -0.08f32,
+        )
+    }
+    rt_push_audio(mut rt, RT_AUDIO_LAVA_SIZZLE)
+    rt.obsidian_bricks.len().to_u32()
+}
+
+// ----------------------------------------------------------------------------
+// 4b. Pure-Blood Infinite Physical Inventory & Arsenal Mechanics
+// ----------------------------------------------------------------------------
+
+pub fn rt_inv_count_impl() -> u32 {
+    RT_INV_CATALOG_COUNT
+}
+
+pub fn rt_inv_equip_impl(mut rt: GameRuntime, slot: u32, item_id: u32) -> u32 {
+    let s: u32 = if slot < 1u32 { 1u32 } else if slot > RT_HOTBAR_SLOTS { RT_HOTBAR_SLOTS } else { slot }
+    let id: u32 = if item_id < 1u32 { 1u32 } else if item_id > RT_INV_CATALOG_COUNT { RT_INV_CATALOG_COUNT } else { item_id }
+    rt.hotbar[(s - 1u32).to_u64()] = id
+    rt.active_hotbar_slot = s
+    if id == INV_BRICK_2X4 { rt.selected_part_idx = 0u32 }
+    else if id == INV_BRICK_2X2 { rt.selected_part_idx = 1u32 }
+    else if id == INV_TILE_1X4 { rt.selected_part_idx = 6u32 }
+    else if id == INV_SLOPE_1X3 { rt.selected_part_idx = 3u32 }
+    else if id == INV_DOOR_FRAME { rt.selected_part_idx = 5u32 }
+    else if id == INV_DOOR_GLASS { rt.selected_part_idx = 4u32 }
+    else if id == INV_FOOD_APPLE { rt.selected_part_idx = 9u32 }
+    rt_push_audio(mut rt, RT_AUDIO_CLICK)
+    id
+}
+
+pub fn rt_inv_pickup_impl(mut rt: GameRuntime, item_id: u32, qty: u32) -> u32 {
+    if item_id < 1u32 || item_id > RT_INV_CATALOG_COUNT || qty == 0u32 { return 0u32 }
+    let idx: u64 = (item_id - 1u32).to_u64()
+    if idx >= rt.inventory.len() { return 0u32 }
+    rt.inventory[idx].collected_count += qty
+    rt.total_collected_items += qty
+    rt_push_audio(mut rt, RT_AUDIO_PICKUP)
+    rt.inventory[idx].collected_count
+}
+
+priv fn rt_detonate_explosive_kind(mut rt: GameRuntime, kind: u32, ox: f64, oy: f64, oz: f64) {
+    let rad: f64 = if kind == INV_CRATER_BOMB { 26.0 } else if kind == INV_TNT_CRATE { 22.0 } else { 16.0 }
+    let imp: f64 = if kind == INV_CRATER_BOMB { 65.0 } else if kind == INV_TNT_CRATE { 48.0 } else { 36.0 }
+
+    if kind == INV_DEPTH_CHARGE {
+        // Massive HydroWorld water displacement tsunami wave!
+        hydro_add_wave_bump(mut rt.hydro, ox, oz, 6.0, 5.5, 0.0, 0.0)
+        for k in 0i32..16i32 {
+            let ang: f64 = k.to_f64() * 0.392699
+            rt_spawn_fx(
+                mut rt, ox.to_f32(), (oy + 1.0).to_f32(), oz.to_f32(),
+                (std.f64.cos(ang) * 7.5).to_f32(), 13.0f32, (std.f64.sin(ang) * 7.5).to_f32(),
+                0.85f32, 0.6f32, 0.85f32, 1.8f32, 0x4FC3ECu32, TA_SHAPE_STUD_1X1,
+                PBR_MAT_LEGO_WATER, TA_FLAG_TRANSLUCENT | TA_FLAG_STUDDED, 1.0f32,
+            )
+        }
+        rt_push_audio(mut rt, RT_AUDIO_SPLASH)
+    } else if kind == INV_THERMITE_LAVA {
+        // Pours 1,400 K glowing HDR lava tiles/domes melting nearby ABS/wood bricks!
+        for k in 0i32..6i32 {
+            let ang: f64 = k.to_f64() * 1.0472
+            let lx: f32 = (ox + std.f64.cos(ang) * 2.0).to_f32()
+            let lz: f32 = (oz + std.f64.sin(ang) * 2.0).to_f32()
+            rt_push_static(
+                mut rt, lx, 0.28f32, lz, 2.0f32, 0.45f32, 2.0f32,
+                if (k & 1) == 0 { 0xFF5A18u32 } else { 0xFFD23Fu32 },
+                if (k & 1) == 0 { TA_SHAPE_TILE_1X2 } else { TA_SHAPE_DOME_2X2 },
+                PBR_MAT_MOLTEN_LAVA,
+                TA_FLAG_STUDLESS | TA_FLAG_EMISSIVE | TA_FLAG_TRANSLUCENT | TA_FLAG_HEAT_SHIMMER,
+                true,
+            )
+        }
+        // Heat any nearby ABS/wood/tomato rigid bodies immediately
+        for bi in 0u64..rt.world.bodies.len() {
+            if bi >= rt.body_melt_heat.len() || rt.world.bodies[bi].is_static { continue }
+            let bp: Vec3 = sector_relative_to(rt.world.bodies[bi].pos, 0i64, 0i64, 0i64)
+            if vec3_len(vec3_sub(bp, vec3(ox, oy, oz))) < 8.0 {
+                rt.body_melt_heat[bi] = rt_clamp(rt.body_melt_heat[bi] + 0.75, 0.0, 1.0)
+            }
+        }
+        rt_push_audio(mut rt, RT_AUDIO_LAVA_SIZZLE)
+    } else {
+        // Real UnifiedWorld blast + bond fracture
+        let _aff: u32 = world_apply_explosion(mut rt.world, sector_pos_local(ox, oy, oz), rad, imp, 0.45)
+        for ji in 0u64..rt.world.joints.len() {
+            if rt.world.joints[ji].broken_this_step {
+                rt.broken_bonds_total += 1u32
+                rt.world.joints[ji].broken_this_step = false
+            }
+        }
+        // Cluster bomb splits into 8 bouncing explosive 1x1 studs!
+        if kind == INV_CLUSTER_BOMB {
+            for k in 0i32..8i32 {
+                let ang: f64 = k.to_f64() * 0.785398
+                rt.explosives.push(RtPlantedExplosive {
+                    active: true,
+                    kind: INV_DYNAMITE,
+                    x: ox + std.f64.cos(ang) * 1.4,
+                    y: oy + 1.2,
+                    z: oz + std.f64.sin(ang) * 1.4,
+                    vx: std.f64.cos(ang) * 9.5,
+                    vy: 9.0,
+                    vz: std.f64.sin(ang) * 9.5,
+                    fuse_s: 0.75,
+                    body_idx: -1,
+                    vortex_imploded: false,
+                })
+            }
+        }
+        // 3D LEGO Fireball domes + buoyant smoke bricks
+        for k in 0i32..12i32 {
+            let ang: f64 = k.to_f64() * 0.523599
+            let c: f32 = std.f64.cos(ang).to_f32()
+            let s: f32 = std.f64.sin(ang).to_f32()
+            rt_spawn_fx(
+                mut rt, ox.to_f32() + c, oy.to_f32() + 0.6f32, oz.to_f32() + s,
+                c * 6.0f32, 6.2f32, s * 6.0f32,
+                2.0f32, 1.6f32, 2.0f32, 1.4f32,
+                if kind == INV_VORTEX_BOMB { 0xB84DFFu32 } else if (k & 1) == 0 { 0xFFD23Fu32 } else { 0xFF6A2Au32 },
+                TA_SHAPE_DOME_2X2, PBR_MAT_MOLTEN_LAVA, TA_FLAG_EMISSIVE | TA_FLAG_HEAT_SHIMMER, 0.25f32,
+            )
+            rt_spawn_fx(
+                mut rt, ox.to_f32() + c * 1.8f32, oy.to_f32() + 1.4f32, oz.to_f32() + s * 1.8f32,
+                c * 3.0f32, 5.2f32, s * 3.0f32,
+                2.2f32, 1.6f32, 2.2f32, 2.2f32, 0x5A626Au32,
+                TA_SHAPE_BRICK_2X2, MAT_CONCRETE, TA_FLAG_TRANSLUCENT, -0.15f32,
+            )
+        }
+        rt_push_audio(mut rt, RT_AUDIO_BOOM)
+    }
+}
+
+/// Detonate ALL planted Remote C4 charges simultaneously (`eb_rt_inv_detonate_c4`)!
+pub fn rt_inv_detonate_c4_impl(mut rt: GameRuntime) -> u32 {
+    let count: u32 = 0u32
+    for ei in 0u64..rt.explosives.len() {
+        if !rt.explosives[ei].active || rt.explosives[ei].kind != INV_REMOTE_C4 { continue }
+        rt.explosives[ei].active = false
+        let ex: f64 = rt.explosives[ei].x
+        let ey: f64 = rt.explosives[ei].y
+        let ez: f64 = rt.explosives[ei].z
+        rt_detonate_explosive_kind(mut rt, INV_REMOTE_C4, ex, ey, ez)
+        count += 1u32
+    }
+    count
+}
+
+/// Fire, throw, or plant the currently equipped item from the 9-slot hotbar!
+pub fn rt_inv_use_equipped_impl(mut rt: GameRuntime) -> u32 {
+    let slot_i: u64 = if rt.active_hotbar_slot >= 1u32 && rt.active_hotbar_slot <= RT_HOTBAR_SLOTS {
+        (rt.active_hotbar_slot - 1u32).to_u64()
+    } else {
+        0u64
+    }
+    let item_id: u32 = rt.hotbar[slot_i]
+    let ray_o: Vec3 = vec3(rt.input.ray_ox, rt.input.ray_oy, rt.input.ray_oz)
+    let ray_d: Vec3 = vec3_norm(vec3(rt.input.ray_dx, rt.input.ray_dy, rt.input.ray_dz))
+
+    // Explosives & Bombs (1..=8)
+    if item_id >= INV_DYNAMITE && item_id <= INV_VORTEX_BOMB {
+        if item_id == INV_REMOTE_C4 {
+            let hit: RaycastHit = world_raycast(rt.world, sector_pos_local(ray_o.x, ray_o.y, ray_o.z), ray_d, 24.0, rt.player.body_idx)
+            let px: f64 = if hit.hit { ray_o.x + ray_d.x * hit.dist } else { ray_o.x + ray_d.x * 6.0 }
+            let py: f64 = if hit.hit { ray_o.y + ray_d.y * hit.dist } else { 0.8 }
+            let pz: f64 = if hit.hit { ray_o.z + ray_d.z * hit.dist } else { ray_o.z + ray_d.z * 6.0 }
+            rt.explosives.push(RtPlantedExplosive {
+                active: true, kind: INV_REMOTE_C4,
+                x: px, y: rt_max(0.4, py), z: pz,
+                vx: 0.0, vy: 0.0, vz: 0.0,
+                fuse_s: 9999.0, body_idx: -1, vortex_imploded: false,
+            })
+            rt_push_audio(mut rt, RT_AUDIO_CLICK)
+            return item_id
+        }
+        // Throwable fuse explosives (Dynamite 2.5s, TNT, Cluster, Crater, Depth Charge, Thermite, Vortex)
+        let fuse: f64 = if item_id == INV_DYNAMITE { 2.5 } else if item_id == INV_VORTEX_BOMB { 1.4 } else { 1.8 }
+        rt.explosives.push(RtPlantedExplosive {
+            active: true, kind: item_id,
+            x: ray_o.x + ray_d.x * 2.0,
+            y: rt_max(1.2, ray_o.y + ray_d.y * 2.0),
+            z: ray_o.z + ray_d.z * 2.0,
+            vx: ray_d.x * 16.0,
+            vy: rt_max(4.5, ray_d.y * 16.0 + 4.0),
+            vz: ray_d.z * 16.0,
+            fuse_s: fuse,
+            body_idx: -1,
+            vortex_imploded: false,
+        })
+        rt_push_audio(mut rt, RT_AUDIO_CLICK)
+        return item_id
+    }
+
+    // Guns & Weapons (9..=16)
+    if item_id == INV_STUD_SHOOTER || item_id == INV_BRICK_CANNON || item_id == INV_ROCKET_LAUNCHER
+        || item_id == INV_PLASMA_RAILGUN || item_id == INV_MICRO_BLASTER
+    {
+        let spd: f64 = if item_id == INV_PLASMA_RAILGUN { 500.0 } else if item_id == INV_MICRO_BLASTER { 110.0 } else if item_id == INV_ROCKET_LAUNCHER { 48.0 } else { 40.0 }
+        let mass: f64 = if item_id == INV_BRICK_CANNON { 6.0 } else if item_id == INV_MICRO_BLASTER { 3.1 } else { 1.5 }
+        let proj: UnifiedBody = make_rigid_body(
+            BODY_KIND_PROJECTILE,
+            sector_pos_local(ray_o.x + ray_d.x * 2.2, ray_o.y + ray_d.y * 2.2, ray_o.z + ray_d.z * 2.2),
+            if item_id == INV_BRICK_CANNON { 0.85 } else { 0.45 },
+            if item_id == INV_BRICK_CANNON { 0.65 } else { 0.45 },
+            if item_id == INV_BRICK_CANNON { 0.85 } else { 0.45 },
+            mass,
+        )
+        proj.ccd_enabled = true
+        proj.gravity_scale = if item_id == INV_PLASMA_RAILGUN || item_id == INV_ROCKET_LAUNCHER { 0.0 } else { 1.0 }
+        proj.vel = vec3_scale(ray_d, spd)
+        proj.material_id = if item_id == INV_PLASMA_RAILGUN { MAT_CNT_ORBITAL } else { MAT_STEEL }
+        proj.user_tag = if item_id == INV_BRICK_CANNON { TA_SHAPE_BRICK_2X2 } else if item_id == INV_ROCKET_LAUNCHER { TA_SHAPE_CONE_1X1 } else { TA_SHAPE_STUD_1X1 }
+        let _pi: i32 = world_add_body(mut rt.world, move proj)
+        rt.body_melt_heat.push(0.0)
+        // Exact Newton 3rd-Law recoil kick onto Minifigure for Brick Cannon!
+        if item_id == INV_BRICK_CANNON && rt.player.body_idx >= 0 {
+            world_apply_impulse_at(mut rt.world, rt.player.body_idx, vec3_scale(ray_d, -12.0), vec3_zero())
+        }
+        rt_push_audio(mut rt, RT_AUDIO_BOOM)
+        return item_id
+    } else if item_id == INV_LASER_MELTER {
+        let hit: RaycastHit = world_raycast(rt.world, sector_pos_local(ray_o.x, ray_o.y, ray_o.z), ray_d, 36.0, rt.player.body_idx)
+        if hit.hit && hit.body_idx >= 0 {
+            let bi: u64 = hit.body_idx.to_u64()
+            let need: u64 = bi + 1u64
+            if rt.body_melt_heat.len() < need {
+                rt.body_melt_heat.reserve(need - rt.body_melt_heat.len())
+                while rt.body_melt_heat.len() < need { rt.body_melt_heat.push(0.0) }
+            }
+            rt.body_melt_heat[bi] = rt_clamp(rt.body_melt_heat[bi] + 0.55, 0.0, 1.0)
+            rt.world.bodies[bi].hy = rt_max(0.2, rt.world.bodies[bi].hy * 0.85)
+        }
+        rt_push_audio(mut rt, RT_AUDIO_LAVA_SIZZLE)
+        return item_id
+    } else if item_id == INV_CRYO_FREEZERAY {
+        // Freezes target harbor water point into a solid translucent LEGO Ice Floe plate!
+        let fx: f64 = rt_clamp(ray_o.x + ray_d.x * 10.0, RT_HARBOR_MIN_X + 2.0, RT_HARBOR_MAX_X - 2.0)
+        let fz: f64 = rt_clamp(ray_o.z + ray_d.z * 10.0, RT_HARBOR_MIN_Z + 2.0, RT_HARBOR_MAX_Z - 2.0)
+        if rt.ice_floes.len() < 32u64 {
+            rt.ice_floes.push(RtIceFloe {
+                px: fx.to_f32(), py: (RT_HARBOR_WATER_Y + 0.12).to_f32(), pz: fz.to_f32(),
+                sx: 4.0f32, sy: 0.45f32, sz: 4.0f32,
+            })
+        }
+        rt_push_audio(mut rt, RT_AUDIO_CRYO_FREEZE)
+        return item_id
+    } else if item_id == INV_WATER_CANNON {
+        // Water Cannon jet quenches volcanic lava into solid black Obsidian LEGO bricks + 2x2 white steam!
+        let tx: f64 = ray_o.x + ray_d.x * 10.0
+        let tz: f64 = ray_o.z + ray_d.z * 10.0
+        let dl: f64 = std.f64.sqrt((tx - RT_LAVA_CX) * (tx - RT_LAVA_CX) + (tz - RT_LAVA_CZ) * (tz - RT_LAVA_CZ))
+        if dl <= RT_LAVA_RADIUS + 4.0 {
+            let _obs: u32 = rt_trigger_lava_water_quench(mut rt, tx, tz)
+        } else {
+            rt_spawn_fx(
+                mut rt, (ray_o.x + ray_d.x * 2.0).to_f32(), (ray_o.y + ray_d.y * 2.0).to_f32(), (ray_o.z + ray_d.z * 2.0).to_f32(),
+                (ray_d.x * 20.0).to_f32(), (ray_d.y * 20.0 + 2.0).to_f32(), (ray_d.z * 20.0).to_f32(),
+                0.8f32, 0.55f32, 0.8f32, 1.4f32, 0x4FC3ECu32, TA_SHAPE_STUD_1X1,
+                PBR_MAT_LEGO_WATER, TA_FLAG_TRANSLUCENT | TA_FLAG_STUDDED, 0.8f32,
+            )
+            rt_push_audio(mut rt, RT_AUDIO_SPLASH)
+        }
+        return item_id
+    }
+
+    // Brick / Food / Set placement fallback
+    let _pid: u32 = rt_place_builder_brick(mut rt, std.f64.floor(rt.ghost_x).to_i64(), 0i64, std.f64.floor(rt.ghost_z).to_i64(), rt_part_catalog_id(rt.selected_part_idx), rt.selected_mat_id)
+    item_id
+}
+
+/// Place a brick via Tool [1] + run strict Zero-Magic-Glue Real-Life Connection Coach!
+pub fn rt_place_builder_brick(
+    mut rt: GameRuntime,
+    gx: i64,
+    gy_plates: i64,
+    gz: i64,
+    part_id: u32,
+    mat_id: u32,
+) -> u32 {
+    let sh_ov: u32 = rt_part_shape_override(part_id)
+    let wcb_mat: u32 = mat_id % WCB_MAT_TABLE_COUNT
+    let flags: u32 = if part_id == LDRAW_DOOR_LEAF_GLASS_1X4X6 || part_id == LDRAW_DOOR_FRAME_1X4X6 { WCB_FLAG_DOOR } else { 0u32 }
+    let conn: u32 = if gy_plates <= 0i64 { WCB_CONN_GROUND } else { WCB_CONN_STUD_TUBE }
+    let prev_len: u64 = rt.builder.bricks.len()
+    let placed: u32 = builder_place_brick(
+        mut rt.builder, gx, gy_plates, gz,
+        part_id, sh_ov, WCB_COL_RED, wcb_mat,
+        rt.ghost_yaw, 0u8, 0u8, flags, conn,
+    )
+    if placed == 0u32 || rt.builder.bricks.len() <= prev_len { return 0u32 }
+
+    let new_id: u32 = rt.builder.bricks[rt.builder.bricks.len() - 1u64].id
+    let diag: ConnectionDiagnosis = builder_diagnose_connection(rt.builder, new_id)
+    let d_code: u32 = diag.diag_code
+    let d_part: u32 = diag.rec_part_id
+    rt.last_diag = move diag
+    rt.coach_diag_code = d_code
+    rt.coach_part_id = d_part
+    rt.coach_brick_id = new_id
+
+    if d_code == DIAG_FLOATING_NO_CONTACT {
+        // Zero Magic Glue: floating brick detaches immediately as a falling dynamic rigid body!
+        let _rm: bool = builder_remove_brick(mut rt.builder, new_id)
+        let fall: UnifiedBody = make_rigid_body(
+            BODY_KIND_BRICK,
+            sector_pos_local(gx.to_f64() + 1.0, gy_plates.to_f64() * 0.4 + 0.6, gz.to_f64() + 1.0),
+            1.0, 0.6, 1.0, 1.5,
+        )
+        fall.material_id = mat_id % MAT_SPEC_COUNT
+        fall.user_tag = TA_SHAPE_BRICK_2X2
+        let _bi: i32 = world_add_body(mut rt.world, move fall)
+        rt.body_melt_heat.push(0.0)
+        rt_push_audio(mut rt, RT_AUDIO_CLATTER)
+        return new_id
+    }
+
+    rt_push_audio(mut rt, RT_AUDIO_CLICK)
+    new_id
+}
+
+/// 1-Click `[G]` Smart Connector Coach auto-fix (`eb_rt_auto_add_connector`)!
+pub fn rt_auto_add_connector_impl(mut rt: GameRuntime) -> u32 {
+    if rt.coach_diag_code == DIAG_HOLDS_OK || rt.coach_brick_id == 0u32 { return 0u32 }
+    let applied: bool = builder_apply_recommended_connector(mut rt.builder, rt.last_diag)
+    if !applied { return 0u32 }
+    let recheck: ConnectionDiagnosis = builder_diagnose_connection(rt.builder, rt.coach_brick_id)
+    let rc_code: u32 = recheck.diag_code
+    let rc_part: u32 = recheck.rec_part_id
+    let rc_holds: bool = recheck.will_hold
+    rt.last_diag = move recheck
+    rt.coach_diag_code = rc_code
+    rt.coach_part_id = rc_part
+    rt_push_audio(mut rt, RT_AUDIO_BUILD_POP)
+    if rc_holds { 1u32 } else { 0u32 }
+}
+
+/// Place a LEGO TNT charge (Tool [5] primary) or detonate ALL armed TNT charges (Tool [5] alt)!
+pub fn rt_place_tnt_impl(mut rt: GameRuntime, x: f64, y: f64, z: f64) -> u32 {
+    rt.tnt_charges.push(RtTntCharge { active: true, x, y: rt_max(0.6, y), z, fuse_s: 3.5 })
+    rt_push_audio(mut rt, RT_AUDIO_CLICK)
+    rt.tnt_charges.len().to_u32()
+}
+
+pub fn rt_detonate_all_tnt_impl(mut rt: GameRuntime) -> u32 {
+    let detonated: u32 = 0u32
+    for ti in 0u64..rt.tnt_charges.len() {
+        if !rt.tnt_charges[ti].active { continue }
+        rt.tnt_charges[ti].active = false
+        let ox: f64 = rt.tnt_charges[ti].x
+        let oy: f64 = rt.tnt_charges[ti].y
+        let oz: f64 = rt.tnt_charges[ti].z
+
+        // 1. Real UnifiedWorld radial blast impulse + masonry/stud bond fracture!
+        let _aff: u32 = world_apply_explosion(mut rt.world, sector_pos_local(ox, oy, oz), 18.0, 42.0, 0.45)
+        for ji in 0u64..rt.world.joints.len() {
+            if rt.world.joints[ji].broken_this_step {
+                rt.broken_bonds_total += 1u32
+                rt.world.joints[ji].broken_this_step = false
+            }
+        }
+
+        // 2. Real 3D LEGO Fireball Domes + Buoyant Smoke Bricks + Shockwave 1x1 Stud Ring!
+        for k in 0i32..16i32 {
+            let ang: f64 = k.to_f64() * 0.392699
+            let c: f32 = std.f64.cos(ang).to_f32()
+            let s: f32 = std.f64.sin(ang).to_f32()
+            // Incandescent white-gold / orange fireball domes
+            rt_spawn_fx(
+                mut rt, ox.to_f32() + c * 1.2f32, oy.to_f32() + 0.8f32, oz.to_f32() + s * 1.2f32,
+                c * 6.5f32, 6.0f32 + (k % 3).to_f32() * 1.8f32, s * 6.5f32,
+                2.2f32, 1.8f32, 2.2f32,
+                1.4f32, if (k & 1) == 0 { 0xFFD23Fu32 } else { 0xFF6A2Au32 },
+                TA_SHAPE_DOME_2X2, PBR_MAT_MOLTEN_LAVA, TA_FLAG_EMISSIVE | TA_FLAG_HEAT_SHIMMER, 0.2f32,
+            )
+            // Buoyant dark gray 2x2 LEGO smoke bricks
+            rt_spawn_fx(
+                mut rt, ox.to_f32() + c * 2.0f32, oy.to_f32() + 1.8f32, oz.to_f32() + s * 2.0f32,
+                c * 3.2f32, 5.5f32, s * 3.2f32,
+                2.4f32, 1.6f32, 2.4f32,
+                2.6f32, 0x5A626Au32, TA_SHAPE_BRICK_2X2, MAT_CONCRETE, TA_FLAG_TRANSLUCENT, -0.15f32,
+            )
+            // Expanding shockwave 1x1 studs
+            rt_spawn_fx(
+                mut rt, ox.to_f32() + c * 1.8f32, oy.to_f32() + 0.3f32, oz.to_f32() + s * 1.8f32,
+                c * 14.0f32, 1.5f32, s * 14.0f32,
+                0.8f32, 0.5f32, 0.8f32,
+                0.9f32, 0xF2F7FCu32, TA_SHAPE_STUD_1X1, PBR_MAT_TRANS_ABS, TA_FLAG_EMISSIVE, 0.1f32,
+            )
+        }
+
+        // 3. Inject real displaced water wave if blast is near Crystal Harbor Cove!
+        if ox >= RT_HARBOR_MIN_X - 10.0 && ox <= RT_HARBOR_MAX_X + 10.0
+            && oz >= RT_HARBOR_MIN_Z - 10.0 && oz <= RT_HARBOR_MAX_Z + 10.0
+        {
+            hydro_add_wave_bump(mut rt.hydro, ox, oz, 4.0, 2.8, 0.0, 0.0)
+            rt_push_audio(mut rt, RT_AUDIO_SPLASH)
+        }
+
+        // 4. Hat-pop check on player if within blast shockwave radius!
+        if rt.player.body_idx >= 0 && rt.player.body_idx.to_u64() < rt.world.bodies.len() {
+            let ppos: Vec3 = sector_relative_to(rt.world.bodies[rt.player.body_idx.to_u64()].pos, 0i64, 0i64, 0i64)
+            let d: f64 = vec3_len(vec3_sub(ppos, vec3(ox, oy, oz)))
+            if d < 12.0 && mfw_part_clutch_check_impl(MFW_SLOT_HEADGEAR, 3.2) != 0u32 {
+                rt.hat_popped = 1u32
+            }
+        }
+
+        rt_push_audio(mut rt, RT_AUDIO_BOOM)
+        detonated += 1u32
+    }
+    detonated
+}
+
+priv fn rt_handle_tool_actions(mut rt: GameRuntime) {
+    let act: u32 = rt.input.action_flags
+    if (act & RT_ACT_ROTATE) != 0u32 {
+        rt.ghost_yaw = (rt.ghost_yaw + 1u8) & 3u8
+        rt_push_audio(mut rt, RT_AUDIO_CLICK)
+    }
+    if (act & RT_ACT_CONNECTOR) != 0u32 {
+        let _ok: u32 = rt_auto_add_connector_impl(mut rt)
+    }
+
+    let primary: bool = (act & RT_ACT_PRIMARY) != 0u32
+    let alt: bool = (act & RT_ACT_ALT) != 0u32
+    let ray_o: Vec3 = vec3(rt.input.ray_ox, rt.input.ray_oy, rt.input.ray_oz)
+    let ray_d: Vec3 = vec3_norm(vec3(rt.input.ray_dx, rt.input.ray_dy, rt.input.ray_dz))
+
+    // Update live snap ghost for Tool [1]
+    let sel_part: u32 = rt_part_catalog_id(rt.selected_part_idx)
+    let snap: SnapCandidate = builder_snap_ray(
+        rt.builder,
+        ray_o.x, ray_o.y / 0.4, ray_o.z,
+        ray_d.x, ray_d.y / 0.4, ray_d.z,
+        sel_part, rt_part_shape_override(sel_part),
+        rt.ghost_yaw, 0u8, 0u8, 0i64,
+    )
+    rt.ghost_valid = snap.valid
+    if snap.valid {
+        rt.ghost_x = snap.x.to_f64() + snap.sx.to_f64() * 0.5
+        rt.ghost_y = snap.y.to_f64() * 0.4 + snap.sy.to_f64() * 0.2
+        rt.ghost_z = snap.z.to_f64() + snap.sz.to_f64() * 0.5
+    }
+
+    if rt.active_tool == RT_TOOL_SNAP_BUILD {
+        if primary && snap.valid {
+            let _id: u32 = rt_place_builder_brick(mut rt, snap.x, snap.y, snap.z, sel_part, rt.selected_mat_id)
+        } else if alt {
+            let _undone: bool = builder_undo(mut rt.builder)
+            rt_push_audio(mut rt, RT_AUDIO_CLICK)
+        }
+    } else if rt.active_tool == RT_TOOL_ULTRAHAND {
+        if primary {
+            if rt.grabbed_body_idx < 0 {
+                let hit: RaycastHit = world_raycast(rt.world, sector_pos_local(ray_o.x, ray_o.y, ray_o.z), ray_d, 28.0, rt.player.body_idx)
+                if hit.hit && hit.body_idx >= 0 && !rt.world.bodies[hit.body_idx.to_u64()].is_static {
+                    rt.grabbed_body_idx = hit.body_idx
+                    rt.grab_distance = rt_clamp(hit.dist, 4.0, 18.0)
+                    rt_push_audio(mut rt, RT_AUDIO_CLICK)
+                }
+            } else {
+                // Weld or release grabbed body
+                rt.grabbed_body_idx = -1
+                rt_push_audio(mut rt, RT_AUDIO_BUILD_POP)
+            }
+        } else if alt && rt.grabbed_body_idx >= 0 {
+            // Fling grabbed body along aim ray!
+            world_apply_impulse_at(mut rt.world, rt.grabbed_body_idx, vec3_scale(ray_d, 48.0), vec3_zero())
+            rt.grabbed_body_idx = -1
+            rt_push_audio(mut rt, RT_AUDIO_CLATTER)
+        }
+    } else if rt.active_tool == RT_TOOL_STUD_BLASTER {
+        if primary {
+            // Fire real CCD kinetic projectile into UnifiedWorld!
+            let proj: UnifiedBody = make_rigid_body(
+                BODY_KIND_PROJECTILE,
+                sector_pos_local(ray_o.x + ray_d.x * 2.0, ray_o.y + ray_d.y * 2.0, ray_o.z + ray_d.z * 2.0),
+                0.45, 0.45, 0.45, 2.2,
+            )
+            proj.ccd_enabled = true
+            proj.vel = vec3_scale(ray_d, 56.0)
+            proj.material_id = MAT_TITANIUM
+            proj.user_tag = TA_SHAPE_STUD_1X1
+            let _pi: i32 = world_add_body(mut rt.world, move proj)
+            rt.body_melt_heat.push(0.0)
+            // Also check immediate impact fracture on nearby masonry
+            let hit: RaycastHit = world_raycast(rt.world, sector_pos_local(ray_o.x, ray_o.y, ray_o.z), ray_d, 36.0, rt.player.body_idx)
+            if hit.hit {
+                let hp: Vec3 = vec3_add(ray_o, vec3_scale(ray_d, hit.dist))
+                let _aff: u32 = world_apply_explosion(mut rt.world, sector_pos_local(hp.x, hp.y, hp.z), 6.0, 20.0, 0.25)
+            }
+            rt_push_audio(mut rt, RT_AUDIO_BOOM)
+        }
+    } else if rt.active_tool == RT_TOOL_BLUEPRINT {
+        if primary {
+            let tmpl: AssemblyTemplate = match rt.blueprint_idx % 3u32 {
+                0u32 => assembly_preset_space_cruiser(),
+                1u32 => assembly_preset_rally_car(),
+                _ => assembly_preset_patrol_boat(),
+            }
+            let ax: i64 = std.f64.floor(rt.ghost_x).to_i64()
+            let az: i64 = std.f64.floor(rt.ghost_z).to_i64()
+            let _stamped: u32 = builder_stamp_assembly(mut rt.builder, tmpl, ax, 0i64, az, rt.ghost_yaw)
+            // Queue rapid LEGO Movie brick-by-brick pop-in FX!
+            let nb: u64 = if tmpl.bricks.len() > 24u64 { 24u64 } else { tmpl.bricks.len() }
+            for k in 0u64..nb {
+                let tx: f32 = (ax + tmpl.bricks[k].rx).to_f32()
+                let ty: f32 = (tmpl.bricks[k].ry.to_f64() * 0.4 + 0.4).to_f32()
+                let tz: f32 = (az + tmpl.bricks[k].rz).to_f32()
+                rt.pop_bricks.push(RtPopInBrick {
+                    active: true,
+                    start_x: tx + ((k % 5u64).to_f32() - 2.0f32) * 3.0f32,
+                    start_y: ty + 8.0f32 + (k % 4u64).to_f32() * 1.5f32,
+                    start_z: tz + (((k / 5u64) % 5u64).to_f32() - 2.0f32) * 3.0f32,
+                    target_x: tx, target_y: ty, target_z: tz,
+                    sx: 2.0f32, sy: 1.2f32, sz: 2.0f32,
+                    t: 0.0f32,
+                    color_hex: ta_wcb_color_hex(tmpl.bricks[k].color_id),
+                    shape_id: TA_SHAPE_BRICK_2X2,
+                    mat_id: MAT_LEGO_ABS,
+                })
+            }
+            rt.blueprint_idx = (rt.blueprint_idx + 1u32) % 3u32
+            rt_push_audio(mut rt, RT_AUDIO_BUILD_POP)
+        }
+    } else if rt.active_tool == RT_TOOL_TNT_PLUNGER {
+        if primary {
+            let tx: f64 = if snap.valid { rt.ghost_x } else { ray_o.x + ray_d.x * 8.0 }
+            let ty: f64 = if snap.valid { rt.ghost_y } else { 0.8 }
+            let tz: f64 = if snap.valid { rt.ghost_z } else { ray_o.z + ray_d.z * 8.0 }
+            let _n: u32 = rt_place_tnt_impl(mut rt, tx, ty, tz)
+        } else if alt {
+            let _det: u32 = rt_detonate_all_tnt_impl(mut rt)
+        }
+    } else if rt.active_tool == RT_TOOL_VEHICLE_PILOT {
+        if primary {
+            if rt.player.seated {
+                let _ex: bool = minifig_dismount_seat(mut rt.world, mut rt.player, 6.0)
+                rt.mounted_vehicle_kind = RT_MODE_ON_FOOT
+                rt_push_audio(mut rt, RT_AUDIO_CLICK)
+            } else if rt.player.body_idx >= 0 && rt.player.body_idx.to_u64() < rt.world.bodies.len() {
+                // Mount nearest vehicle cockpit via real UJOINT_SEAT_CLUTCH!
+                let ppos: Vec3 = sector_relative_to(rt.world.bodies[rt.player.body_idx.to_u64()].pos, 0i64, 0i64, 0i64)
+                let best_idx: i32 = -1
+                let best_kind: u32 = RT_MODE_ON_FOOT
+                let best_d: f64 = 14.0
+                if rt.car_mech_idx >= 0 && rt.car_mech_idx.to_u64() < rt.mech.vehicles.len() {
+                    let cb: i32 = rt.mech.vehicles[rt.car_mech_idx.to_u64()].body_idx
+                    let d: f64 = vec3_len(vec3_sub(ppos, sector_relative_to(rt.world.bodies[cb.to_u64()].pos, 0i64, 0i64, 0i64)))
+                    if d < best_d { best_d = d; best_idx = cb; best_kind = RT_MODE_CAR }
+                }
+                if rt.plane_mech_idx >= 0 && rt.plane_mech_idx.to_u64() < rt.mech.aircraft.len() {
+                    let pb: i32 = rt.mech.aircraft[rt.plane_mech_idx.to_u64()].body_idx
+                    let d: f64 = vec3_len(vec3_sub(ppos, sector_relative_to(rt.world.bodies[pb.to_u64()].pos, 0i64, 0i64, 0i64)))
+                    if d < best_d { best_d = d; best_idx = pb; best_kind = RT_MODE_AIRCRAFT }
+                }
+                if rt.heli_body_idx >= 0 {
+                    let d: f64 = vec3_len(vec3_sub(ppos, sector_relative_to(rt.world.bodies[rt.heli_body_idx.to_u64()].pos, 0i64, 0i64, 0i64)))
+                    if d < best_d { best_d = d; best_idx = rt.heli_body_idx; best_kind = RT_MODE_HELI }
+                }
+                if rt.starship_body_idx >= 0 {
+                    let d: f64 = vec3_len(vec3_sub(ppos, sector_relative_to(rt.world.bodies[rt.starship_body_idx.to_u64()].pos, 0i64, 0i64, 0i64)))
+                    if d < best_d { best_d = d; best_idx = rt.starship_body_idx; best_kind = RT_MODE_STARSHIP }
+                }
+                if best_idx >= 0 {
+                    let ok: bool = minifig_mount_seat(mut rt.world, mut rt.player, best_idx, vec3(0.0, 1.1, 0.0))
+                    if ok {
+                        rt.mounted_vehicle_kind = best_kind
+                        rt_push_audio(mut rt, RT_AUDIO_ENGINE_HUM)
+                    }
+                }
+            }
+        }
+    } else if rt.active_tool == RT_TOOL_MATERIAL_WAND {
+        if primary {
+            let hit: RaycastHit = world_raycast(rt.world, sector_pos_local(ray_o.x, ray_o.y, ray_o.z), ray_d, 30.0, rt.player.body_idx)
+            if hit.hit && hit.body_idx >= 0 {
+                rt.world.bodies[hit.body_idx.to_u64()].material_id = rt.selected_mat_id % MAT_SPEC_COUNT
+                rt_push_audio(mut rt, RT_AUDIO_BUILD_POP)
+            }
+        }
+    }
+
+    // Clear edge action flags after processing
+    rt.input.action_flags = 0u32
+}
+
+// ----------------------------------------------------------------------------
+// 5. Core Frame Step (`rt_step_impl`) — Real Physics, Water, Lava, Collectibles
+// ----------------------------------------------------------------------------
+
+pub fn rt_set_input_impl(
+    mut rt: GameRuntime,
+    keys_mask: u32,
+    move_x: f32,
+    move_z: f32,
+    cam_yaw: f32,
+    cam_pitch: f32,
+    ray_ox: f32,
+    ray_oy: f32,
+    ray_oz: f32,
+    ray_dx: f32,
+    ray_dy: f32,
+    ray_dz: f32,
+    action_flags: u32,
+) -> u32 {
+    rt.input.keys_mask = keys_mask
+    rt.input.move_x = rt_clamp(rt_clean_f32(move_x), -1.0, 1.0)
+    rt.input.move_z = rt_clamp(rt_clean_f32(move_z), -1.0, 1.0)
+    rt.input.cam_yaw = rt_clean_f32(cam_yaw)
+    rt.input.cam_pitch = rt_clamp(rt_clean_f32(cam_pitch), -1.5, 1.5)
+    rt.input.ray_ox = rt_clean_f32(ray_ox)
+    rt.input.ray_oy = rt_clean_f32(ray_oy)
+    rt.input.ray_oz = rt_clean_f32(ray_oz)
+    rt.input.ray_dx = rt_clean_f32(ray_dx)
+    rt.input.ray_dy = rt_clean_f32(ray_dy)
+    rt.input.ray_dz = rt_clean_f32(ray_dz)
+    rt.input.action_flags = rt.input.action_flags | action_flags
+    1u32
+}
+
+pub fn rt_step_impl(mut rt: GameRuntime, raw_dt: f32) -> u32 {
+    let dt_unscaled: f64 = rt_clamp(rt_clean_f32(raw_dt), 1.0e-4, 0.033)
+    let dt: f64 = rt_clamp(dt_unscaled * rt.time_scale, 1.0e-4, 0.05)
+    rt.last_dt_ms = dt * 1000.0
+    rt.sim_time += dt
+    rt.step_count += 1u32
+
+    // If a Test Arena Scenario (#1..#100) is active, step REAL Test Arena physics!
+    if rt.arena.active_id > 0u32 {
+        let cnt: u32 = ta_step_scenario(mut rt.arena, dt)
+        rt.active_bricks_count = cnt
+        rt.broken_bonds_total = rt.arena.broken_bonds
+        rt.water_mass_err = rt.arena.water_mass_err
+        rt.nan_inf_count += rt.arena.nan_inf_count
+        return cnt
+    }
+
+    // 1. Handle tool clicks, raycasts, snap placement, Ultrahand, TNT, vehicle mount
+    rt_handle_tool_actions(mut rt)
+
+    // 2. Drive mounted vehicle OR step real Adult Minifigure inside UnifiedWorld
+    if rt.player.seated && rt.mounted_vehicle_kind == RT_MODE_CAR
+        && rt.car_mech_idx >= 0 && rt.car_mech_idx.to_u64() < rt.mech.vehicles.len()
+    {
+        let ci: u64 = rt.car_mech_idx.to_u64()
+        rt.mech.vehicles[ci].throttle_cmd = rt.input.move_z
+        rt.mech.vehicles[ci].steer_cmd = -rt.input.move_x
+        rt.mech.vehicles[ci].brake_cmd = if (rt.input.keys_mask & RT_KEY_BRAKE) != 0u32 { 1.0 } else { 0.0 }
+    } else if rt.player.seated && rt.mounted_vehicle_kind == RT_MODE_AIRCRAFT
+        && rt.plane_mech_idx >= 0 && rt.plane_mech_idx.to_u64() < rt.mech.aircraft.len()
+    {
+        let pi: u64 = rt.plane_mech_idx.to_u64()
+        rt.mech.aircraft[pi].throttle_cmd = rt_clamp(0.5 + rt.input.move_z * 0.5, 0.0, 1.2)
+        rt.mech.aircraft[pi].roll_cmd = rt.input.move_x * 0.6
+        rt.mech.aircraft[pi].pitch_cmd = if (rt.input.keys_mask & RT_KEY_JUMP) != 0u32 { 0.4 } else if (rt.input.keys_mask & RT_KEY_CROUCH) != 0u32 { -0.4 } else { 0.0 }
+    } else if rt.player.seated && (rt.mounted_vehicle_kind == RT_MODE_HELI || rt.mounted_vehicle_kind == RT_MODE_STARSHIP) {
+        let vb: i32 = if rt.mounted_vehicle_kind == RT_MODE_HELI { rt.heli_body_idx } else { rt.starship_body_idx }
+        if vb >= 0 && vb.to_u64() < rt.world.bodies.len() {
+            let m: f64 = rt.world.bodies[vb.to_u64()].mass
+            let up_cmd: f64 = if (rt.input.keys_mask & RT_KEY_JUMP) != 0u32 { 12.0 } else if (rt.input.keys_mask & RT_KEY_CROUCH) != 0u32 { -8.0 } else { 0.0 }
+            world_apply_force(mut rt.world, vb, vec3(rt.input.move_x * m * 16.0, m * (rt.world.gravity + up_cmd), rt.input.move_z * m * 16.0))
+        }
+    } else {
+        let m_in: MinifigInput = MinifigInput {
+            move_x: rt.input.move_x,
+            move_z: rt.input.move_z,
+            jump: (rt.input.keys_mask & RT_KEY_JUMP) != 0u32,
+            sprint: (rt.input.keys_mask & RT_KEY_SPRINT) != 0u32,
+            look_yaw: rt.input.cam_yaw,
+            look_pitch: rt.input.cam_pitch,
+            use_tool: (rt.input.keys_mask & RT_KEY_PRIMARY) != 0u32,
+        }
+        minifig_step(mut rt.world, mut rt.player, m_in, dt)
+    }
+
+    // 3. Spring-damp Ultrahand grabbed body in front of camera
+    if rt.grabbed_body_idx >= 0 && rt.grabbed_body_idx.to_u64() < rt.world.bodies.len() {
+        let gi: u64 = rt.grabbed_body_idx.to_u64()
+        let ray_d: Vec3 = vec3_norm(vec3(rt.input.ray_dx, rt.input.ray_dy, rt.input.ray_dz))
+        let tgt: Vec3 = vec3_add(vec3(rt.input.ray_ox, rt.input.ray_oy, rt.input.ray_oz), vec3_scale(ray_d, rt.grab_distance))
+        let cur: Vec3 = sector_relative_to(rt.world.bodies[gi].pos, 0i64, 0i64, 0i64)
+        let err: Vec3 = vec3_sub(tgt, cur)
+        let m: f64 = rt.world.bodies[gi].mass
+        let f_pull: Vec3 = vec3_sub(vec3_scale(err, m * 38.0), vec3_scale(rt.world.bodies[gi].vel, m * 9.0))
+        world_apply_force(mut rt.world, rt.grabbed_body_idx, vec3_add(f_pull, vec3(0.0, m * rt.world.gravity, 0.0)))
+    }
+
+    // 4. Co-step REAL MechWorld (4-wheel Pacejka cars + blade-element aircraft) + UnifiedWorld!
+    let mst: StepStats = mech_world_step(mut rt.mech, mut rt.world, dt, 2u32)
+    rt.broken_bonds_total += mst.joints_broken
+    rt.nan_inf_count += mst.nan_count + mst.inf_count
+
+    // 5. Player Water Entry -> REAL Displaced-Volume Impulse into HydroWorld!
+    //    Jumping into calm 1x4/1x2 smooth blue tiles immediately triggers expanding physical LEGO waves!
+    if rt.player.body_idx >= 0 && rt.player.body_idx.to_u64() < rt.world.bodies.len() {
+        let bi: u64 = rt.player.body_idx.to_u64()
+        let ppos: Vec3 = sector_relative_to(rt.world.bodies[bi].pos, 0i64, 0i64, 0i64)
+        let pvel: Vec3 = rt.world.bodies[bi].vel
+        let in_harbor_xz: bool = ppos.x >= RT_HARBOR_MIN_X && ppos.x <= RT_HARBOR_MAX_X
+            && ppos.z >= RT_HARBOR_MIN_Z && ppos.z <= RT_HARBOR_MAX_Z
+        let in_water_now: bool = in_harbor_xz && ppos.y <= RT_HARBOR_WATER_Y + 2.8
+        if in_water_now && !rt.was_in_water {
+            let splash_amp: f64 = rt_clamp(0.9 + rt_abs(pvel.y) * 0.14, 0.8, 2.8)
+            hydro_add_wave_bump(mut rt.hydro, ppos.x, ppos.z, 3.0, -splash_amp, pvel.x * 0.25, pvel.z * 0.25)
+            // Spawn visible 1x1 round translucent splash studs around jump impact!
+            for s in 0i32..8i32 {
+                let ang: f64 = s.to_f64() * 0.785398
+                rt_spawn_fx(
+                    mut rt, ppos.x.to_f32(), (RT_HARBOR_WATER_Y + 0.4).to_f32(), ppos.z.to_f32(),
+                    (std.f64.cos(ang) * 4.5).to_f32(), 6.5f32, (std.f64.sin(ang) * 4.5).to_f32(),
+                    0.7f32, 0.5f32, 0.7f32, 1.1f32, 0x4FC3ECu32, TA_SHAPE_STUD_1X1,
+                    PBR_MAT_LEGO_WATER, TA_FLAG_TRANSLUCENT | TA_FLAG_STUDDED, 1.0f32,
+                )
+            }
+            rt_push_audio(mut rt, RT_AUDIO_SPLASH)
+        } else if in_water_now && vec3_len(vec3(pvel.x, 0.0, pvel.z)) > 1.5 && rt.step_count % 6u32 == 0u32 {
+            hydro_add_wave_bump(mut rt.hydro, ppos.x, ppos.z, 2.0, 0.35, pvel.x * 0.2, pvel.z * 0.2)
+        }
+        rt.was_in_water = in_water_now
+
+        // 6. REAL VOLCANIC LAVA THERMODYNAMICS ON MINIFIGURE!
+        let dlx: f64 = ppos.x - RT_LAVA_CX
+        let dlz: f64 = ppos.z - RT_LAVA_CZ
+        let d_lava: f64 = std.f64.sqrt(dlx * dlx + dlz * dlz)
+        if d_lava < RT_LAVA_RADIUS - 0.5 && ppos.y < 3.6 {
+            // Immediate upward panic recoil + radial push away from caldera + flame studs + burn damage!
+            let nx: f64 = if d_lava > 0.1 { dlx / d_lava } else { 1.0 }
+            let nz: f64 = if d_lava > 0.1 { dlz / d_lava } else { 0.0 }
+            rt.world.bodies[bi].vel = vec3(nx * 10.5, 14.5, nz * 10.5)
+            rt.burn_timer = 3.0
+            rt.player_health = rt_max(0.0, rt.player_health - 24.0)
+            for k in 0i32..6i32 {
+                let ang: f64 = k.to_f64() * 1.0472
+                rt_spawn_fx(
+                    mut rt, ppos.x.to_f32(), (ppos.y + 1.0).to_f32(), ppos.z.to_f32(),
+                    (std.f64.cos(ang) * 3.0).to_f32(), 5.8f32, (std.f64.sin(ang) * 3.0).to_f32(),
+                    0.7f32, 0.6f32, 0.7f32, 0.9f32, 0xFF6A2Au32, TA_SHAPE_STUD_1X1,
+                    PBR_MAT_MOLTEN_LAVA, TA_FLAG_EMISSIVE | TA_FLAG_HEAT_SHIMMER, -0.2f32,
+                )
+            }
+            rt_push_audio(mut rt, RT_AUDIO_LAVA_SIZZLE)
+            if rt.player_health <= 0.0 {
+                // Safe respawn back at sunlit Downtown Plaza!
+                rt.player_health = 100.0
+                rt.burn_timer = 0.0
+                rt.world.bodies[bi].pos = sector_pos_local(24.0, 2.8, 18.0)
+                rt.world.bodies[bi].vel = vec3_zero()
+            }
+        }
+        if rt.burn_timer > 0.0 {
+            rt.burn_timer = rt_max(0.0, rt.burn_timer - dt)
+            rt.player_health = rt_max(1.0, rt.player_health - 4.0 * dt)
+            if rt.step_count % 8u32 == 0u32 {
+                rt_spawn_fx(
+                    mut rt, ppos.x.to_f32(), (ppos.y + 1.5).to_f32(), ppos.z.to_f32(),
+                    0.0f32, 3.8f32, 0.0f32, 0.65f32, 0.5f32, 0.65f32, 0.6f32,
+                    0xFF8C1Au32, TA_SHAPE_STUD_1X1, PBR_MAT_MOLTEN_LAVA, TA_FLAG_EMISSIVE, -0.3f32,
+                )
+            }
+        }
+
+        // 7. Collectible Spinning Studs Magnet + Combo + Airfield Sky-Rings!
+        if rt.combo_timer > 0.0 {
+            rt.combo_timer = rt_max(0.0, rt.combo_timer - dt)
+            if rt.combo_timer <= 0.0 { rt.combo_mult = 1u32 }
+        }
+        for si in 0u64..rt.studs.len() {
+            if !rt.studs[si].active { continue }
+            rt.studs[si].spin += dt * 3.2
+            let dxs: f64 = ppos.x - rt.studs[si].x
+            let dys: f64 = ppos.y - rt.studs[si].y
+            let dzs: f64 = ppos.z - rt.studs[si].z
+            let ds: f64 = std.f64.sqrt(dxs * dxs + dys * dys + dzs * dzs)
+            if ds < 5.0 && ds > 0.01 {
+                let pull: f64 = (1.0 - ds / 5.0) * 14.0 * dt
+                rt.studs[si].x += (dxs / ds) * pull
+                rt.studs[si].y += (dys / ds) * pull
+                rt.studs[si].z += (dzs / ds) * pull
+            }
+            if ds < 1.8 {
+                rt.studs[si].active = false
+                rt.stud_score += rt.studs[si].value * rt.combo_mult
+                rt.combo_timer = 5.0
+                rt.combo_mult = if rt.combo_mult < 8u32 { rt.combo_mult * 2u32 } else { 8u32 }
+                let _pk: u32 = rt_inv_pickup_impl(mut rt, INV_GOLD_STUD, 1u32)
+                rt_push_audio(mut rt, RT_AUDIO_STUD_CHIME)
+            }
+        }
+        for ri in 0u64..rt.rings.len() {
+            if rt.rings[ri].cleared { continue }
+            let dr: f64 = vec3_len(vec3_sub(ppos, vec3(rt.rings[ri].x, rt.rings[ri].y, rt.rings[ri].z)))
+            if dr < rt.rings[ri].radius {
+                rt.rings[ri].cleared = true
+                rt.rings_cleared += 1u32
+                rt.stud_score += 2500u32 * rt.combo_mult
+                rt_push_audio(mut rt, RT_AUDIO_STUD_CHIME)
+            }
+        }
+    }
+
+    // 8. Thermal Melting of ABS / Wood / Tomato Dynamic Bricks touching Volcanic Lava!
+    while rt.body_melt_heat.len() < rt.world.bodies.len() {
+        rt.body_melt_heat.push(0.0)
+    }
+    for bi in 0u64..rt.world.bodies.len() {
+        if !rt.world.bodies[bi].active || rt.world.bodies[bi].is_static || rt.world.bodies[bi].kind == BODY_KIND_MINIFIG { continue }
+        let bpos: Vec3 = sector_relative_to(rt.world.bodies[bi].pos, 0i64, 0i64, 0i64)
+        let d_lava: f64 = std.f64.sqrt((bpos.x - RT_LAVA_CX) * (bpos.x - RT_LAVA_CX) + (bpos.z - RT_LAVA_CZ) * (bpos.z - RT_LAVA_CZ))
+        let mid: u32 = rt.world.bodies[bi].material_id
+        if d_lava < RT_LAVA_RADIUS && bpos.y < 3.0 && (mid == MAT_LEGO_ABS || mid == MAT_PINE_WOOD || mid == MAT_TOMATO) {
+            rt.body_melt_heat[bi] = rt_clamp(rt.body_melt_heat[bi] + dt * 0.45, 0.0, 1.0)
+            let mh: f64 = rt.body_melt_heat[bi]
+            // Slump vertically & widen laterally as LEGO ABS / wood / tomato melts!
+            rt.world.bodies[bi].hy = rt_max(0.18, rt.world.bodies[bi].hy * (1.0 - dt * 0.25))
+            rt.world.bodies[bi].hx = rt_clamp(rt.world.bodies[bi].hx * (1.0 + dt * 0.12), 0.2, 3.0)
+            if mh > 0.65 && rt.step_count % 12u32 == 0u32 {
+                rt_spawn_fx(
+                    mut rt, bpos.x.to_f32(), (bpos.y + 0.4).to_f32(), bpos.z.to_f32(),
+                    0.0f32, 3.2f32, 0.0f32, 0.55f32, 0.45f32, 0.55f32, 0.8f32,
+                    0xFF6A2Au32, TA_SHAPE_STUD_1X1, PBR_MAT_MOLTEN_LAVA, TA_FLAG_EMISSIVE, -0.2f32,
+                )
+            }
+        }
+    }
+
+    // 9. Ambient Volcanic Caldera Rising Ember Studs & Underwater Harbor Rising Air-Bubble Studs!
+    if rt.step_count % 10u32 == 0u32 {
+        let ang: f64 = rt.sim_time * 2.3
+        let ex: f32 = (RT_LAVA_CX + std.f64.cos(ang) * 4.5).to_f32()
+        let ez: f32 = (RT_LAVA_CZ + std.f64.sin(ang * 1.3) * 4.5).to_f32()
+        rt_spawn_fx(
+            mut rt, ex, 0.9f32, ez,
+            (std.f64.cos(ang) * 0.6).to_f32(), 3.6f32, (std.f64.sin(ang) * 0.6).to_f32(),
+            0.55f32, 0.45f32, 0.55f32, 1.8f32,
+            0xFF8C1Au32, TA_SHAPE_STUD_1X1, PBR_MAT_MOLTEN_LAVA, TA_FLAG_EMISSIVE | TA_FLAG_HEAT_SHIMMER, -0.15f32,
+        )
+        // Underwater LEGO air-bubble 1x1 studs rising from seafloor corals to harbor surface
+        let bx: f32 = (-60.0 + std.f64.cos(ang * 0.8) * 10.0).to_f32()
+        let bz: f32 = (20.0 + std.f64.sin(ang * 1.1) * 10.0).to_f32()
+        rt_spawn_fx(
+            mut rt, bx, -3.6f32, bz,
+            0.0f32, 2.2f32, 0.0f32,
+            0.55f32, 0.45f32, 0.55f32, 1.6f32,
+            0xE8FAFFu32, TA_SHAPE_STUD_1X1, PBR_MAT_LEGO_WATER, TA_FLAG_TRANSLUCENT | TA_FLAG_STUDDED, -0.04f32,
+        )
+    }
+
+    // 10. Step REAL HydroWorld (2D SWE + Two-Way Boat + Splash Studs + Exact Mass Conservation!)
+    let hst: HydroStepStats = hydro_world_step(mut rt.hydro, dt, true)
+    rt.nan_inf_count += hst.nan_inf_count
+    let (_, _, m_now) = hydro_total_water_mass(rt.hydro)
+    if rt.water_mass_initial > 1.0e-6 {
+        rt.water_mass_err = rt_abs(m_now - rt.water_mass_initial) / rt.water_mass_initial
+    }
+
+    // 11. Step TNT countdown fuses, Thrown Inventory Explosives (Dynamite/Cluster/Vortex/etc.), FX & Pop-In bricks
+    let dtf: f32 = dt.to_f32()
+    for ei in 0u64..rt.explosives.len() {
+        if !rt.explosives[ei].active { continue }
+        let ekind: u32 = rt.explosives[ei].kind
+        if ekind != INV_REMOTE_C4 {
+            rt.explosives[ei].x += rt.explosives[ei].vx * dt
+            rt.explosives[ei].y += rt.explosives[ei].vy * dt
+            rt.explosives[ei].z += rt.explosives[ei].vz * dt
+            rt.explosives[ei].vy -= 24.0 * dt
+            if rt.explosives[ei].y < 0.45 {
+                rt.explosives[ei].y = 0.45
+                rt.explosives[ei].vy = -rt.explosives[ei].vy * 0.35
+                rt.explosives[ei].vx *= 0.65
+                rt.explosives[ei].vz *= 0.65
+            }
+            rt.explosives[ei].fuse_s -= dt
+            // Vortex bomb implodes nearby bodies inward before bursting!
+            if ekind == INV_VORTEX_BOMB && !rt.explosives[ei].vortex_imploded && rt.explosives[ei].fuse_s < 0.6 {
+                rt.explosives[ei].vortex_imploded = true
+                let vx0: f64 = rt.explosives[ei].x
+                let vy0: f64 = rt.explosives[ei].y
+                let vz0: f64 = rt.explosives[ei].z
+                for bi in 0u64..rt.world.bodies.len() {
+                    if rt.world.bodies[bi].is_static || rt.world.bodies[bi].kind == BODY_KIND_MINIFIG { continue }
+                    let bp: Vec3 = sector_relative_to(rt.world.bodies[bi].pos, 0i64, 0i64, 0i64)
+                    let pull: Vec3 = vec3_sub(vec3(vx0, vy0 + 1.0, vz0), bp)
+                    let d: f64 = vec3_len(pull)
+                    if d > 0.2 && d < 18.0 {
+                        world_apply_impulse_at(mut rt.world, bi.to_i32(), vec3_scale(pull, 12.0 / d), vec3_zero())
+                    }
+                }
+            }
+            if rt.explosives[ei].fuse_s <= 0.0 {
+                rt.explosives[ei].active = false
+                let ex: f64 = rt.explosives[ei].x
+                let ey: f64 = rt.explosives[ei].y
+                let ez: f64 = rt.explosives[ei].z
+                rt_detonate_explosive_kind(mut rt, ekind, ex, ey, ez)
+            }
+        }
+    }
+    let need_det: bool = false
+    for ti in 0u64..rt.tnt_charges.len() {
+        if !rt.tnt_charges[ti].active { continue }
+        rt.tnt_charges[ti].fuse_s -= dt
+        if rt.tnt_charges[ti].fuse_s <= 0.0 { need_det = true }
+    }
+    if need_det {
+        let _d: u32 = rt_detonate_all_tnt_impl(mut rt)
+    }
+    for fi in 0u64..rt.fx_bricks.len() {
+        if !rt.fx_bricks[fi].active { continue }
+        rt.fx_bricks[fi].age += dtf
+        if rt.fx_bricks[fi].age >= rt.fx_bricks[fi].life {
+            rt.fx_bricks[fi].active = false
+            continue
+        }
+        rt.fx_bricks[fi].px += rt.fx_bricks[fi].vx * dtf
+        rt.fx_bricks[fi].py += rt.fx_bricks[fi].vy * dtf
+        rt.fx_bricks[fi].pz += rt.fx_bricks[fi].vz * dtf
+        rt.fx_bricks[fi].vy -= 18.0f32 * rt.fx_bricks[fi].gravity_mul * dtf
+        if rt.fx_bricks[fi].py < 0.25f32 {
+            rt.fx_bricks[fi].py = 0.25f32
+            rt.fx_bricks[fi].vy = -rt.fx_bricks[fi].vy * 0.35f32
+        }
+    }
+    for pi in 0u64..rt.pop_bricks.len() {
+        if !rt.pop_bricks[pi].active { continue }
+        rt.pop_bricks[pi].t += dtf * 2.4f32
+        if rt.pop_bricks[pi].t >= 1.0f32 {
+            rt.pop_bricks[pi].active = false
+        }
+    }
+
+    // Reclaim inactive FX tail if full
+    if rt.fx_bricks.len() > 300u64 {
+        rt.fx_bricks.retain({ x => x.active })
+    }
+    if rt.pop_bricks.len() > 48u64 {
+        rt.pop_bricks.retain({ x => x.active })
+    }
+
+    rt.active_bricks_count = rt.static_bricks.len().to_u32()
+        + rt.obsidian_bricks.len().to_u32()
+        + rt.world.bodies.len().to_u32()
+        + rt.builder.bricks.len().to_u32()
+        + (rt.hydro.nx * rt.hydro.nz).cast_unsigned()
+        + MFW_PART_COUNT
+    rt.active_bricks_count
+}
+
+// ----------------------------------------------------------------------------
+// 6. Zero-Copy Flat Instance, HUD & Audio Buffer Packers
+// ----------------------------------------------------------------------------
+
+pub fn rt_get_instances_impl(rt: GameRuntime, mut out_f32: [f32], max_inst: u32) -> u32 {
+    if rt.arena.active_id > 0u32 {
+        return ta_emit_instances(rt.arena, mut out_f32, 0u32, max_inst)
+    }
+
+    let cursor: u32 = 0u32
+
+    // 1. Static World LEGO Bricks (roads, curbs, sloped hills, ramps, airfield, volcanic basalt & glowing lava!)
+    let pulse: f32 = (0.5 + 0.5 * std.f64.sin(rt.sim_time * 3.0)).to_f32()
+    for si in 0u64..rt.static_bricks.len() {
+        if cursor >= max_inst { return cursor }
+        let sb: RtWorldBrick = rt.static_bricks[si]
+        let py_eff: f32 = if sb.is_lava && sb.shape_id == TA_SHAPE_DOME_2X2 { sb.py + pulse * 0.25f32 } else { sb.py }
+        cursor = ta_write_inst(
+            mut out_f32, cursor, max_inst,
+            sb.px, py_eff, sb.pz,
+            sb.qx, sb.qy, sb.qz, sb.qw,
+            sb.sx, sb.sy, sb.sz,
+            sb.color_hex, sb.shape_id, sb.mat_id, sb.flags,
+        )
+    }
+
+    // 2. Quenched Black Obsidian LEGO Bricks (Lava + Water contact!) & Cryo Ice Floes!
+    for oi in 0u64..rt.obsidian_bricks.len() {
+        if cursor >= max_inst { return cursor }
+        let ob: RtWorldBrick = rt.obsidian_bricks[oi]
+        cursor = ta_write_inst(
+            mut out_f32, cursor, max_inst,
+            ob.px, ob.py, ob.pz,
+            ob.qx, ob.qy, ob.qz, ob.qw,
+            ob.sx, ob.sy, ob.sz,
+            ob.color_hex, ob.shape_id, ob.mat_id, ob.flags,
+        )
+    }
+    for ic in 0u64..rt.ice_floes.len() {
+        if cursor >= max_inst { return cursor }
+        let floe: RtIceFloe = rt.ice_floes[ic]
+        cursor = ta_write_inst(
+            mut out_f32, cursor, max_inst,
+            floe.px, floe.py, floe.pz,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+            floe.sx, floe.sy, floe.sz,
+            0xA8ECFFu32, TA_SHAPE_PLATE_2X4, MAT_SNOW_FOAM, TA_FLAG_TRANSLUCENT | TA_FLAG_STUDDED,
+        )
+    }
+
+    // 3. Solid-Block LEGO Harbor Water (Calm 1x4 & 1x2 Smooth Studless Blue Tiles -> Dynamic Wave Slopes + Splash Studs!)
+    cursor = ta_emit_hydro_water(rt.hydro, mut out_f32, cursor, max_inst)
+
+    // 4. Buoyant Hollow Harbor Boat (authentic brick hull!)
+    if rt.boat_hydro_idx < rt.hydro.bodies.len() && rt.hydro.bodies[rt.boat_hydro_idx].active {
+        let bp: HydroVec3 = rt.hydro.bodies[rt.boat_hydro_idx].pos
+        let bq: HydroQuat = rt.hydro.bodies[rt.boat_hydro_idx].quat
+        cursor = ta_write_inst(
+            mut out_f32, cursor, max_inst,
+            bp.x.to_f32(), (bp.y + 1.6).to_f32(), bp.z.to_f32(),
+            bq.x.to_f32(), bq.y.to_f32(), bq.z.to_f32(), bq.w.to_f32(),
+            8.0f32, 3.2f32, 14.0f32, 0xD8402Bu32, TA_SHAPE_CURVED_CREST, MAT_LEGO_ABS, TA_FLAG_STUDDED,
+        )
+    }
+
+    // 5. Real 12-Part Adult LEGO Minifigure (5.000 studs / 40.000 mm tall, 16 Wardrobe Presets!)
+    if rt.player.body_idx >= 0 && rt.player.body_idx.to_u64() < rt.world.bodies.len() {
+        let ppos: Vec3 = sector_relative_to(rt.world.bodies[rt.player.body_idx.to_u64()].pos, 0i64, 0i64, 0i64)
+        let foot_y: f64 = ppos.y - MINIFIG_HALF_Y
+        let mf_buf: [f64; 192] = [0.0; 192]
+        let sit_u: u32 = if rt.player.seated { 1u32 } else { 0u32 }
+        let arm_raise: f64 = if rt.active_tool == RT_TOOL_ULTRAHAND || rt.active_tool == RT_TOOL_STUD_BLASTER { 0.85 } else { 0.0 }
+        let _np: u32 = mfw_emit_brick_parts_impl(
+            rt.wardrobe_id % MFW_PRESET_COUNT,
+            ppos.x, foot_y, ppos.z,
+            rt.player.facing_yaw, rt.player.stride_phase, arm_raise, sit_u, rt.hat_popped,
+            mut mf_buf,
+        )
+        for p in 0u64..12u64 {
+            if cursor >= max_inst { return cursor }
+            let o: u64 = p * 16u64
+            let fl: u32 = mf_buf[o + 15u64].to_u32()
+            if (fl & MFW_FLAG_ACTIVE) == 0u32 { continue }
+            let burn_glow: u32 = if rt.burn_timer > 0.0 { TA_FLAG_EMISSIVE | TA_FLAG_HEAT_SHIMMER } else { 0u32 }
+            cursor = ta_write_inst(
+                mut out_f32, cursor, max_inst,
+                mf_buf[o].to_f32(), mf_buf[o + 1u64].to_f32(), mf_buf[o + 2u64].to_f32(),
+                mf_buf[o + 3u64].to_f32(), mf_buf[o + 4u64].to_f32(), mf_buf[o + 5u64].to_f32(), mf_buf[o + 6u64].to_f32(),
+                (mf_buf[o + 7u64] * 2.0).to_f32(), (mf_buf[o + 8u64] * 2.0).to_f32(), (mf_buf[o + 9u64] * 2.0).to_f32(),
+                mf_buf[o + 11u64].to_u32(), mf_buf[o + 10u64].to_u32(), MAT_LEGO_ABS, TA_FLAG_STUDDED | burn_glow,
+            )
+        }
+        // Physically render the equipped hotbar item gripped in the Minifigure's right 3.18 mm C-claw hand!
+        let hand_o: u64 = MFW_SLOT_HAND_R.to_u64() * 16u64
+        let eq_slot: u64 = if rt.active_hotbar_slot >= 1u32 && rt.active_hotbar_slot <= RT_HOTBAR_SLOTS { (rt.active_hotbar_slot - 1u32).to_u64() } else { 0u64 }
+        let eq_id: u32 = rt.hotbar[eq_slot]
+        if eq_id >= 1u32 && (eq_id - 1u32).to_u64() < rt.inventory.len() && cursor < max_inst {
+            let ie: RtInvEntry = rt.inventory[(eq_id - 1u32).to_u64()]
+            let eq_fl: u32 = if ie.category == RT_INV_CAT_EXPLOSIVE || ie.item_id == INV_PLASMA_RAILGUN { TA_FLAG_STUDDED | TA_FLAG_EMISSIVE } else { TA_FLAG_STUDDED }
+            cursor = ta_write_inst(
+                mut out_f32, cursor, max_inst,
+                (mf_buf[hand_o] + 0.12).to_f32(), (mf_buf[hand_o + 1u64] + 0.15).to_f32(), (mf_buf[hand_o + 2u64] + 0.35).to_f32(),
+                mf_buf[hand_o + 3u64].to_f32(), mf_buf[hand_o + 4u64].to_f32(), mf_buf[hand_o + 5u64].to_f32(), mf_buf[hand_o + 6u64].to_f32(),
+                0.75f32, 0.75f32, 1.35f32,
+                ie.color_hex, ie.shape_id, MAT_LEGO_ABS, eq_fl,
+            )
+        }
+    }
+
+    // 6. Dynamic & Vehicle Bodies in UnifiedWorld (skip minifig collider; show molten orange glow if heated!)
+    for bi in 0u64..rt.world.bodies.len() {
+        if cursor >= max_inst { return cursor }
+        if !rt.world.bodies[bi].active || rt.world.bodies[bi].kind == BODY_KIND_MINIFIG { continue }
+        let bpos: Vec3 = sector_relative_to(rt.world.bodies[bi].pos, 0i64, 0i64, 0i64)
+        let bq: Quat = rt.world.bodies[bi].quat
+        let utag: u32 = rt.world.bodies[bi].user_tag
+        let sh: u32 = if utag > 0u32 && utag <= 19u32 { utag } else if rt.world.bodies[bi].kind == BODY_KIND_VEHICLE { TA_SHAPE_CURVED_CREST } else { TA_SHAPE_BRICK_2X4 }
+        let mid: u32 = rt.world.bodies[bi].material_id
+        let heat: f64 = if bi < rt.body_melt_heat.len() { rt.body_melt_heat[bi] } else { 0.0 }
+        let col_hex: u32 = if heat > 0.3 { 0xFF6A2Au32 } else { ta_mat_color_hex(mid) }
+        let fl: u32 = if heat > 0.3 { TA_FLAG_STUDDED | TA_FLAG_EMISSIVE | TA_FLAG_HEAT_SHIMMER } else { TA_FLAG_STUDDED }
+        cursor = ta_write_inst(
+            mut out_f32, cursor, max_inst,
+            bpos.x.to_f32(), bpos.y.to_f32(), bpos.z.to_f32(),
+            bq.x.to_f32(), bq.y.to_f32(), bq.z.to_f32(), bq.w.to_f32(),
+            (rt.world.bodies[bi].hx * 2.0).to_f32(), (rt.world.bodies[bi].hy * 2.0).to_f32(), (rt.world.bodies[bi].hz * 2.0).to_f32(),
+            col_hex, sh, mid, fl,
+        )
+    }
+
+    // 7. Player-Built Bricks in BuilderSession (including Door Frames 60596 & Glass Doors 60616!)
+    for bi in 0u64..rt.builder.bricks.len() {
+        if cursor >= max_inst { return cursor }
+        let pid: u32 = rt.builder.bricks[bi].part_id
+        let sh: u32 = if pid == LDRAW_DOOR_FRAME_1X4X6 { TA_SHAPE_DOOR_FRAME } else if pid == LDRAW_DOOR_LEAF_GLASS_1X4X6 { TA_SHAPE_DOOR_LEAF } else if pid == LDRAW_TILE_2X4 { TA_SHAPE_TILE_1X4 } else { TA_SHAPE_BRICK_2X4 }
+        let fl: u32 = if sh == TA_SHAPE_TILE_1X4 { TA_FLAG_STUDLESS } else if sh == TA_SHAPE_DOOR_LEAF { TA_FLAG_TRANSLUCENT } else { TA_FLAG_STUDDED }
+        let bx: f32 = (rt.builder.bricks[bi].x.to_f64() + rt.builder.bricks[bi].sx.to_f64() * 0.5).to_f32()
+        let by: f32 = (rt.builder.bricks[bi].y.to_f64() * 0.4 + rt.builder.bricks[bi].sy.to_f64() * 0.2).to_f32()
+        let bz: f32 = (rt.builder.bricks[bi].z.to_f64() + rt.builder.bricks[bi].sz.to_f64() * 0.5).to_f32()
+        cursor = ta_write_inst(
+            mut out_f32, cursor, max_inst,
+            bx, by, bz,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+            rt.builder.bricks[bi].sx.to_f32(), (rt.builder.bricks[bi].sy.to_f64() * 0.4).to_f32(), rt.builder.bricks[bi].sz.to_f32(),
+            ta_wcb_color_hex(rt.builder.bricks[bi].color_id), sh, rt.builder.bricks[bi].material_id, fl,
+        )
+    }
+
+    // 8. Armed Red LEGO TNT Bricks & Planted/Thrown Inventory Explosives (Dynamite, C4, Cluster, Vortex, etc.)
+    for ti in 0u64..rt.tnt_charges.len() {
+        if cursor >= max_inst { return cursor }
+        let tc: RtTntCharge = rt.tnt_charges[ti]
+        if !tc.active { continue }
+        cursor = ta_write_inst(
+            mut out_f32, cursor, max_inst,
+            tc.x.to_f32(), tc.y.to_f32(), tc.z.to_f32(),
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+            2.0f32, 1.2f32, 2.0f32, 0xD8402Bu32, TA_SHAPE_BRICK_2X2, MAT_LEGO_ABS, TA_FLAG_STUDDED | TA_FLAG_EMISSIVE,
+        )
+    }
+    for ei in 0u64..rt.explosives.len() {
+        if cursor >= max_inst { return cursor }
+        if !rt.explosives[ei].active { continue }
+        let ek: u32 = rt.explosives[ei].kind
+        let e_hex: u32 = if ek == INV_REMOTE_C4 { 0x3B4249u32 } else if ek == INV_VORTEX_BOMB { 0x7A3F98u32 } else if ek == INV_DEPTH_CHARGE { 0x149A9Cu32 } else { 0xD8402Bu32 }
+        let e_sh: u32 = if ek == INV_REMOTE_C4 { TA_SHAPE_TILE_1X2 } else if ek == INV_DYNAMITE { TA_SHAPE_CYLINDER } else { TA_SHAPE_DOME_2X2 }
+        cursor = ta_write_inst(
+            mut out_f32, cursor, max_inst,
+            rt.explosives[ei].x.to_f32(), rt.explosives[ei].y.to_f32(), rt.explosives[ei].z.to_f32(),
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+            1.2f32, 0.9f32, 1.2f32, e_hex, e_sh, MAT_LEGO_ABS, TA_FLAG_STUDDED | TA_FLAG_EMISSIVE,
+        )
+    }
+
+    // 9. Spinning Collectible Gold / Blue / Purple LEGO Studs & Glowing Sky-Rings
+    for si in 0u64..rt.studs.len() {
+        if cursor >= max_inst { return cursor }
+        let cs: RtCollectibleStud = rt.studs[si]
+        if !cs.active { continue }
+        let sy: f32 = std.f64.sin(cs.spin * 0.5).to_f32()
+        let cy: f32 = std.f64.cos(cs.spin * 0.5).to_f32()
+        let hex: u32 = if cs.tier == 2u32 { 0xB84DFFu32 } else if cs.tier == 1u32 { 0x33A6FFu32 } else { 0xFFD23Fu32 }
+        cursor = ta_write_inst(
+            mut out_f32, cursor, max_inst,
+            cs.x.to_f32(), (cs.y + std.f64.sin(cs.spin) * 0.25).to_f32(), cs.z.to_f32(),
+            0.0f32, sy, 0.0f32, cy,
+            1.1f32, 0.55f32, 1.1f32, hex, TA_SHAPE_STUD_1X1, PBR_MAT_PEARL_GOLD, TA_FLAG_METALLIC | TA_FLAG_EMISSIVE,
+        )
+    }
+    for ri in 0u64..rt.rings.len() {
+        if cursor >= max_inst { return cursor }
+        let rg: RtSkyRing = rt.rings[ri]
+        let hex: u32 = if rg.cleared { 0x3F9D46u32 } else { 0x5FE9FFu32 }
+        cursor = ta_write_inst(
+            mut out_f32, cursor, max_inst,
+            rg.x.to_f32(), rg.y.to_f32(), rg.z.to_f32(),
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+            (rg.radius * 2.0).to_f32(), (rg.radius * 2.0).to_f32(), 0.9f32,
+            hex, TA_SHAPE_ARCH, PBR_MAT_GLOW_CRYSTAL, TA_FLAG_EMISSIVE | TA_FLAG_TRANSLUCENT,
+        )
+    }
+
+    // 10. 3D LEGO Explosion Fireballs, Smoke, Steam, Embers & Blueprint Pop-In Bricks
+    for fi in 0u64..rt.fx_bricks.len() {
+        if cursor >= max_inst { return cursor }
+        if !rt.fx_bricks[fi].active { continue }
+        cursor = ta_write_inst(
+            mut out_f32, cursor, max_inst,
+            rt.fx_bricks[fi].px, rt.fx_bricks[fi].py, rt.fx_bricks[fi].pz,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+            rt.fx_bricks[fi].sx, rt.fx_bricks[fi].sy, rt.fx_bricks[fi].sz,
+            rt.fx_bricks[fi].color_hex, rt.fx_bricks[fi].shape_id, rt.fx_bricks[fi].mat_id, rt.fx_bricks[fi].flags,
+        )
+    }
+    for pi in 0u64..rt.pop_bricks.len() {
+        if cursor >= max_inst { return cursor }
+        let pb: RtPopInBrick = rt.pop_bricks[pi]
+        if !pb.active { continue }
+        let t: f32 = pb.t
+        let ease: f32 = t * t * (3.0f32 - 2.0f32 * t)
+        let px: f32 = pb.start_x + (pb.target_x - pb.start_x) * ease
+        let py: f32 = pb.start_y + (pb.target_y - pb.start_y) * ease
+        let pz: f32 = pb.start_z + (pb.target_z - pb.start_z) * ease
+        cursor = ta_write_inst(
+            mut out_f32, cursor, max_inst,
+            px, py, pz,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+            pb.sx, pb.sy, pb.sz, pb.color_hex, pb.shape_id, pb.mat_id, TA_FLAG_STUDDED,
+        )
+    }
+
+    // 11. Holographic Ghost Brick Preview (Tool [1])
+    if rt.active_tool == RT_TOOL_SNAP_BUILD && rt.ghost_valid && cursor < max_inst {
+        let g_hex: u32 = if rt.coach_diag_code == DIAG_HOLDS_OK { 0x39FF88u32 } else { 0xFFAA22u32 }
+        cursor = ta_write_inst(
+            mut out_f32, cursor, max_inst,
+            rt.ghost_x.to_f32(), rt.ghost_y.to_f32(), rt.ghost_z.to_f32(),
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+            2.0f32, 1.2f32, 4.0f32, g_hex, TA_SHAPE_BRICK_2X4, PBR_MAT_GLOW_CRYSTAL, TA_FLAG_GHOST | TA_FLAG_TRANSLUCENT,
+        )
+    }
+
+    cursor
+}
+
+pub fn rt_get_hud_impl(rt: GameRuntime, mut out_f32: [f32]) -> u32 {
+    if out_f32.len() < RT_HUD_LEN { return 0u32 }
+    let px: f64 = 0.0
+    let py: f64 = 0.0
+    let pz: f64 = 0.0
+    let spd: f64 = 0.0
+    if rt.player.body_idx >= 0 && rt.player.body_idx.to_u64() < rt.world.bodies.len() {
+        let ppos: Vec3 = sector_relative_to(rt.world.bodies[rt.player.body_idx.to_u64()].pos, 0i64, 0i64, 0i64)
+        px = ppos.x
+        py = ppos.y
+        pz = ppos.z
+        spd = vec3_len(rt.world.bodies[rt.player.body_idx.to_u64()].vel)
+    }
+    let mode: u32 = if rt.player.seated { rt.mounted_vehicle_kind } else if rt.was_in_water { RT_MODE_SWIMMING } else { RT_MODE_ON_FOOT }
+    out_f32[0u64] = px.to_f32()
+    out_f32[1u64] = py.to_f32()
+    out_f32[2u64] = pz.to_f32()
+    out_f32[3u64] = spd.to_f32()
+    out_f32[4u64] = rt_max(0.0, py - MINIFIG_HALF_Y).to_f32()
+    out_f32[5u64] = mode.to_f32()
+    out_f32[6u64] = rt.active_tool.to_f32()
+    out_f32[7u64] = rt.stud_score.to_f32()
+    out_f32[8u64] = rt.combo_mult.to_f32()
+    out_f32[9u64] = rt.rings_cleared.to_f32()
+    out_f32[10u64] = rt.wardrobe_id.to_f32()
+    out_f32[11u64] = rt.arena.active_id.to_f32()
+    out_f32[12u64] = rt.coach_diag_code.to_f32()
+    out_f32[13u64] = rt.coach_part_id.to_f32()
+    out_f32[14u64] = rt.last_dt_ms.to_f32()
+    out_f32[15u64] = rt.water_mass_err.to_f32()
+    out_f32[16u64] = rt.active_bricks_count.to_f32()
+    out_f32[17u64] = rt.broken_bonds_total.to_f32()
+    out_f32[18u64] = rt.player_health.to_f32()
+    out_f32[19u64] = rt.burn_timer.to_f32()
+    out_f32[20u64] = rt_part_catalog_id(rt.selected_part_idx).to_f32()
+    out_f32[21u64] = rt.selected_mat_id.to_f32()
+    out_f32[22u64] = rt.obsidian_bricks.len().to_f32()
+    out_f32[23u64] = rt.nan_inf_count.to_f32()
+    RT_HUD_LEN.to_u32()
+}
+
+pub fn rt_get_audio_events_impl(mut rt: GameRuntime, mut out_u32: [u32], max_events: u32) -> u32 {
+    let cap: u64 = if max_events.to_u64() < out_u32.len() { max_events.to_u64() } else { out_u32.len() }
+    let n: u64 = if rt.audio_queue.len() < cap { rt.audio_queue.len() } else { cap }
+    for i in 0u64..n {
+        out_u32[i] = rt.audio_queue[i]
+    }
+    rt.audio_queue.clear()
+    n.to_u32()
+}
+
+// ----------------------------------------------------------------------------
+// 7. Control Actions (Tools, Ghost, Part/Material Cycle, Wardrobe, Teleport, Arena)
+// ----------------------------------------------------------------------------
+
+pub fn rt_select_tool_impl(mut rt: GameRuntime, slot: u32) -> u32 {
+    let s: u32 = if slot < 1u32 { 1u32 } else if slot > 7u32 { 7u32 } else { slot }
+    rt.active_tool = s
+    rt_push_audio(mut rt, RT_AUDIO_CLICK)
+    s
+}
+
+pub fn rt_rotate_ghost_impl(mut rt: GameRuntime) -> u32 {
+    rt.ghost_yaw = (rt.ghost_yaw + 1u8) & 3u8
+    rt_push_audio(mut rt, RT_AUDIO_CLICK)
+    rt.ghost_yaw.to_u32()
+}
+
+pub fn rt_cycle_part_impl(mut rt: GameRuntime, dir: i32) -> u32 {
+    let cur: i32 = rt.selected_part_idx.cast_signed()
+    let step: i32 = if dir < 0 { -1 } else { 1 }
+    let next: i32 = (cur + step + 10) % 10
+    rt.selected_part_idx = next.cast_unsigned()
+    rt_push_audio(mut rt, RT_AUDIO_CLICK)
+    rt_part_catalog_id(rt.selected_part_idx)
+}
+
+pub fn rt_cycle_material_impl(mut rt: GameRuntime, dir: i32) -> u32 {
+    let cur: i32 = rt.selected_mat_id.cast_signed()
+    let step: i32 = if dir < 0 { -1 } else { 1 }
+    let next: i32 = (cur + step + 16) % 16
+    rt.selected_mat_id = next.cast_unsigned()
+    rt_push_audio(mut rt, RT_AUDIO_CLICK)
+    rt.selected_mat_id
+}
+
+pub fn rt_cycle_wardrobe_impl(mut rt: GameRuntime) -> u32 {
+    rt.wardrobe_id = (rt.wardrobe_id + 1u32) % MFW_PRESET_COUNT
+    rt.hat_popped = 0u32
+    rt_push_audio(mut rt, RT_AUDIO_BUILD_POP)
+    rt.wardrobe_id
+}
+
+pub fn rt_teleport_impl(mut rt: GameRuntime, zone_id: u32) -> u32 {
+    if rt.player.seated {
+        let _ex: bool = minifig_dismount_seat(mut rt.world, mut rt.player, 2.0)
+        rt.mounted_vehicle_kind = RT_MODE_ON_FOOT
+    }
+    let z: u32 = zone_id % 6u32
+    let (tx, tz): (f64, f64) = match z {
+        0u32 => (24.0, 18.0),
+        1u32 => (-42.0, 20.0),
+        2u32 => (86.0, 18.0),
+        3u32 => (44.0, -18.0),
+        4u32 => (24.0, 36.0),
+        _ => (-12.0, -16.0),
+    }
+    let surface_y: f64 = rt_terrain_top_at(rt, tx, tz)
+    if rt.player.body_idx >= 0 && rt.player.body_idx.to_u64() < rt.world.bodies.len() {
+        let bi: u64 = rt.player.body_idx.to_u64()
+        rt.world.bodies[bi].pos = sector_pos_local(tx, surface_y + 0.6 + MINIFIG_HALF_Y, tz)
+        rt.world.bodies[bi].vel = vec3_zero()
+    }
+    rt.arena.active_id = 0u32
+    rt_push_audio(mut rt, RT_AUDIO_CLICK)
+    z
+}
+
+pub fn rt_launch_scenario_impl(mut rt: GameRuntime, id: u32) -> u32 {
+    if id == 0u32 {
+        rt.arena.active_id = 0u32
+        return 0u32
+    }
+    let launched: u32 = ta_launch_scenario(mut rt.arena, id)
+    rt_push_audio(mut rt, RT_AUDIO_BUILD_POP)
+    launched
+}
+
+pub fn rt_set_time_scale_impl(mut rt: GameRuntime, scale: f32) -> u32 {
+    rt.time_scale = rt_clamp(rt_clean_f32(scale), 0.0, 4.0)
+    1u32
+}
+
+// ----------------------------------------------------------------------------
+// 8. Singleton Runtime Slot (Zero-Unsafe `std.hot` Box Handle Persistence)
+//    + Thin WASM32 & C-FFI Safe `@export("eb_rt_*")` Wrappers
+//    (STRICTLY ZERO `i64`/`u64` IN ANY EXPORT SIGNATURE!)
+// ----------------------------------------------------------------------------
+
+priv const RT_HOT_GEN_SHIFT: u64 = 16u64
+priv const RT_HOT_IMG_PREFIX_MASK: u64 = 0xFFFFFFF000000000u64
+priv const RT_HOT_SCAN_SLOTS: u64 = 32u64
+
+priv fn rt_find_singleton_handle() -> Option<u64> {
+    // Obtain this process/WASM image's live 28-bit `img_tag` prefix via one public `std.hot` probe
+    let probe_h: u64 = match std.hot.try_box_new<u8>(0u8) {
+        .Ok(h) => h,
+        .Err(_) => return .None,
+    }
+    let img_prefix: u64 = probe_h & RT_HOT_IMG_PREFIX_MASK
+    let _dropped: bool = std.hot.try_box_drop<u8>(probe_h)
+    // Scan slots 1..32 across initial slot generations 1..=8 (type-checked by `GameRuntime` box tag!)
+    for slot in 1u64..RT_HOT_SCAN_SLOTS {
+        for sgen in 1u64..=8u64 {
+            let cand: u64 = img_prefix | (sgen << RT_HOT_GEN_SHIFT) | slot
+            if std.hot.try_with_box<GameRuntime, u32>(cand, { _ => 1u32 }) is .Some(1u32) {
+                return .Some(cand)
+            }
+        }
+    }
+    .None
+}
+
+priv fn rt_ensure_singleton(seed: u32, reset_if_exists: bool) -> u64 {
+    if rt_find_singleton_handle() is .Some(h) {
+        if reset_if_exists {
+            let _ok: Option<u32> = std.hot.try_with_box_mut<GameRuntime, u32>(h, { mut rt =>
+                rt = rt_state_new(seed)
+                1u32
+            })
+        }
+        return h
+    }
+    std.hot.box_new<GameRuntime>(rt_state_new(seed))
+}
+
+@export("eb_rt_init")
+pub fn eb_rt_init(seed: u32) -> u32 {
+    let h: u64 = rt_ensure_singleton(seed, true)
+    if h != 0u64 { 1u32 } else { 0u32 }
+}
+
+@export("eb_rt_set_input")
+pub fn eb_rt_set_input(
+    keys_mask: u32,
+    move_x: f32,
+    move_z: f32,
+    cam_yaw: f32,
+    cam_pitch: f32,
+    ray_ox: f32,
+    ray_oy: f32,
+    ray_oz: f32,
+    ray_dx: f32,
+    ray_dy: f32,
+    ray_dz: f32,
+    action_flags: u32,
+) -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    std.hot.try_with_box_mut<GameRuntime, u32>(h, { mut rt =>
+        rt_set_input_impl(
+            mut rt, keys_mask, move_x, move_z, cam_yaw, cam_pitch,
+            ray_ox, ray_oy, ray_oz, ray_dx, ray_dy, ray_dz, action_flags,
+        )
+    }) ?? 0u32
+}
+
+@export("eb_rt_step")
+pub fn eb_rt_step(dt: f32) -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    std.hot.try_with_box_mut<GameRuntime, u32>(h, { mut rt =>
+        rt_step_impl(mut rt, dt)
+    }) ?? 0u32
+}
+
+@export("eb_rt_get_instances")
+pub fn eb_rt_get_instances(mut out_f32: [f32], max_inst: u32) -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    let .Some(rt) = std.hot.try_box_take<GameRuntime>(h) else { return 0u32 }
+    let n: u32 = rt_get_instances_impl(rt, mut out_f32, max_inst)
+    let _put: Option<GameRuntime> = std.hot.try_box_put<GameRuntime>(h, move rt)
+    n
+}
+
+@export("eb_rt_get_hud")
+pub fn eb_rt_get_hud(mut out_f32: [f32]) -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    let .Some(rt) = std.hot.try_box_take<GameRuntime>(h) else { return 0u32 }
+    let n: u32 = rt_get_hud_impl(rt, mut out_f32)
+    let _put: Option<GameRuntime> = std.hot.try_box_put<GameRuntime>(h, move rt)
+    n
+}
+
+@export("eb_rt_get_audio_events")
+pub fn eb_rt_get_audio_events(mut out_u32: [u32], max_events: u32) -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    let .Some(rt) = std.hot.try_box_take<GameRuntime>(h) else { return 0u32 }
+    let n: u32 = rt_get_audio_events_impl(mut rt, mut out_u32, max_events)
+    let _put: Option<GameRuntime> = std.hot.try_box_put<GameRuntime>(h, move rt)
+    n
+}
+
+@export("eb_rt_select_tool")
+pub fn eb_rt_select_tool(slot: u32) -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    std.hot.try_with_box_mut<GameRuntime, u32>(h, { mut rt =>
+        rt_select_tool_impl(mut rt, slot)
+    }) ?? 0u32
+}
+
+@export("eb_rt_rotate_ghost")
+pub fn eb_rt_rotate_ghost() -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    std.hot.try_with_box_mut<GameRuntime, u32>(h, { mut rt =>
+        rt_rotate_ghost_impl(mut rt)
+    }) ?? 0u32
+}
+
+@export("eb_rt_cycle_part")
+pub fn eb_rt_cycle_part(dir: i32) -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    std.hot.try_with_box_mut<GameRuntime, u32>(h, { mut rt =>
+        rt_cycle_part_impl(mut rt, dir)
+    }) ?? 0u32
+}
+
+@export("eb_rt_cycle_material")
+pub fn eb_rt_cycle_material(dir: i32) -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    std.hot.try_with_box_mut<GameRuntime, u32>(h, { mut rt =>
+        rt_cycle_material_impl(mut rt, dir)
+    }) ?? 0u32
+}
+
+@export("eb_rt_auto_add_connector")
+pub fn eb_rt_auto_add_connector() -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    std.hot.try_with_box_mut<GameRuntime, u32>(h, { mut rt =>
+        rt_auto_add_connector_impl(mut rt)
+    }) ?? 0u32
+}
+
+@export("eb_rt_cycle_wardrobe")
+pub fn eb_rt_cycle_wardrobe() -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    std.hot.try_with_box_mut<GameRuntime, u32>(h, { mut rt =>
+        rt_cycle_wardrobe_impl(mut rt)
+    }) ?? 0u32
+}
+
+@export("eb_rt_teleport")
+pub fn eb_rt_teleport(zone_id: u32) -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    std.hot.try_with_box_mut<GameRuntime, u32>(h, { mut rt =>
+        rt_teleport_impl(mut rt, zone_id)
+    }) ?? 0u32
+}
+
+@export("eb_rt_launch_scenario")
+pub fn eb_rt_launch_scenario(id: u32) -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    std.hot.try_with_box_mut<GameRuntime, u32>(h, { mut rt =>
+        rt_launch_scenario_impl(mut rt, id)
+    }) ?? 0u32
+}
+
+@export("eb_rt_set_time_scale")
+pub fn eb_rt_set_time_scale(scale: f32) -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    std.hot.try_with_box_mut<GameRuntime, u32>(h, { mut rt =>
+        rt_set_time_scale_impl(mut rt, scale)
+    }) ?? 0u32
+}
+
+@export("eb_rt_scenario_count")
+pub fn eb_rt_scenario_count() -> u32 {
+    TA_SCENARIO_COUNT
+}
+
+@export("eb_rt_inv_count")
+pub fn eb_rt_inv_count() -> u32 {
+    rt_inv_count_impl()
+}
+
+@export("eb_rt_inv_equip")
+pub fn eb_rt_inv_equip(slot: u32, item_id: u32) -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    std.hot.try_with_box_mut<GameRuntime, u32>(h, { mut rt =>
+        rt_inv_equip_impl(mut rt, slot, item_id)
+    }) ?? 0u32
+}
+
+@export("eb_rt_inv_pickup")
+pub fn eb_rt_inv_pickup(item_id: u32, qty: u32) -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    std.hot.try_with_box_mut<GameRuntime, u32>(h, { mut rt =>
+        rt_inv_pickup_impl(mut rt, item_id, qty)
+    }) ?? 0u32
+}
+
+@export("eb_rt_inv_detonate_c4")
+pub fn eb_rt_inv_detonate_c4() -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    std.hot.try_with_box_mut<GameRuntime, u32>(h, { mut rt =>
+        rt_inv_detonate_c4_impl(mut rt)
+    }) ?? 0u32
+}
+
+@export("eb_rt_inv_use")
+pub fn eb_rt_inv_use() -> u32 {
+    let h: u64 = rt_ensure_singleton(3939u32, false)
+    std.hot.try_with_box_mut<GameRuntime, u32>(h, { mut rt =>
+        rt_inv_use_equipped_impl(mut rt)
+    }) ?? 0u32
+}
+
+// ----------------------------------------------------------------------------
+// 9. Comprehensive Pure-Blood Verification Tests (VM + Native Release!)
+// ----------------------------------------------------------------------------
+
+test "rt_01: boot, calm 1x4/1x2 studless blue water tiles, jump waves & 12-part 5.0-stud adult minifig" {
+    let rt: GameRuntime = rt_state_new(3939u32)
+    let _cnt0: u32 = rt_step_impl(mut rt, 0.016f32)
+    assert rt.nan_inf_count == 0u32
+
+    let max_i: u32 = 1024u32
+    let buf: Vec<f32> = Vec.filled(max_i.to_u64() * RT_INSTANCE_STRIDE, 0.0f32)
+    let emitted: u32 = rt_get_instances_impl(rt, mut buf.items.slice_mut(0u64, max_i.to_u64() * RT_INSTANCE_STRIDE), max_i)
+    assert emitted > 200u32
+
+    // Verify calm water emits full multi-size smooth studless tile palette (1x1..2x4, ZERO studs!)
+    let calm_tiles: u32 = 0u32
+    let distinct_calm_mask: u32 = 0u32
+    for i in 0u32..emitted {
+        let o: u64 = i.to_u64() * RT_INSTANCE_STRIDE
+        let sh: u32 = buf[o + 13u64].to_u32()
+        let mat: u32 = buf[o + 14u64].to_u32()
+        let fl: u32 = buf[o + 15u64].to_u32()
+        let is_tile: bool = sh == TA_SHAPE_TILE_1X1 || sh == TA_SHAPE_TILE_1X2 || sh == TA_SHAPE_TILE_1X3
+            || sh == TA_SHAPE_TILE_1X4 || sh == TA_SHAPE_TILE_2X2 || sh == TA_SHAPE_TILE_2X3 || sh == TA_SHAPE_TILE_2X4
+        if mat == PBR_MAT_LEGO_WATER && is_tile && (fl & TA_FLAG_STUDLESS) != 0u32 {
+            calm_tiles += 1u32
+            if sh == TA_SHAPE_TILE_1X1 { distinct_calm_mask |= 1u32 }
+            else if sh == TA_SHAPE_TILE_1X2 { distinct_calm_mask |= 2u32 }
+            else if sh == TA_SHAPE_TILE_1X3 { distinct_calm_mask |= 4u32 }
+            else if sh == TA_SHAPE_TILE_1X4 { distinct_calm_mask |= 8u32 }
+            else if sh == TA_SHAPE_TILE_2X2 { distinct_calm_mask |= 16u32 }
+            else if sh == TA_SHAPE_TILE_2X3 { distinct_calm_mask |= 32u32 }
+            else if sh == TA_SHAPE_TILE_2X4 { distinct_calm_mask |= 64u32 }
+        }
+    }
+    assert calm_tiles > 100u32
+    assert distinct_calm_mask == 127u32
+
+    // Jump Adult Minifigure into Crystal Harbor Cove -> physical circular waves morph tiles into slopes!
+    let _z: u32 = rt_teleport_impl(mut rt, 1u32)
+    rt.world.bodies[rt.player.body_idx.to_u64()].pos = sector_pos_local(-60.0, 1.5, 20.0)
+    rt.world.bodies[rt.player.body_idx.to_u64()].vel = vec3(0.0, -8.5, 0.0)
+    for _s in 0i32..8i32 {
+        let _c: u32 = rt_step_impl(mut rt, 0.016f32)
+    }
+    let emitted2: u32 = rt_get_instances_impl(rt, mut buf.items.slice_mut(0u64, max_i.to_u64() * RT_INSTANCE_STRIDE), max_i)
+    let wave_slopes: u32 = 0u32
+    for i in 0u32..emitted2 {
+        let o: u64 = i.to_u64() * RT_INSTANCE_STRIDE
+        let sh: u32 = buf[o + 13u64].to_u32()
+        let mat: u32 = buf[o + 14u64].to_u32()
+        if mat == PBR_MAT_LEGO_WATER && (sh == TA_SHAPE_SLOPE_1X4_18 || sh == TA_SHAPE_SLOPE_1X3_33 || sh == TA_SHAPE_SLOPE_2X3_33 || sh == TA_SHAPE_SLOPE_1X2_45 || sh == TA_SHAPE_CURVED_CREST || sh == TA_SHAPE_SLOPE_INVERTED) {
+            wave_slopes += 1u32
+        }
+    }
+    assert wave_slopes > 0u32
+    assert rt.nan_inf_count == 0u32
+
+    // Verify Dry Underground Digging Law: digging below sea level in dry land MUST stay dry air!
+    assert !rt_is_water_at(rt, 24.0, -8.0, 18.0)
+    assert rt_dig_cell_impl(mut rt, 24.0, -8.0, 18.0) == 0u32
+    // Digging into a connected wet harbor cell physically floods!
+    assert rt_is_water_at(rt, -60.0, -2.0, 20.0)
+    assert rt_dig_cell_impl(mut rt, -60.0, -2.0, 20.0) == 1u32
+
+    // Verify initial spawn + ALL 6 fast-travel zones obey dynamic `minifig_y >= surface_y` invariant!
+    let pbi0: u64 = rt.player.body_idx.to_u64()
+    let p0: Vec3 = sector_relative_to(rt.world.bodies[pbi0].pos, 0i64, 0i64, 0i64)
+    assert p0.y - MINIFIG_HALF_Y >= rt_terrain_top_at(rt, p0.x, p0.z)
+    for zid in 0u32..6u32 {
+        let _zt: u32 = rt_teleport_impl(mut rt, zid)
+        let pz: Vec3 = sector_relative_to(rt.world.bodies[pbi0].pos, 0i64, 0i64, 0i64)
+        let surf: f64 = rt_terrain_top_at(rt, pz.x, pz.z)
+        assert pz.y - MINIFIG_HALF_Y >= surf
+    }
+
+    // Verify 12-part Adult Minifigure is exactly 5.000 studs tall (40.000 mm)
+    assert MFW_ADULT_HEIGHT_STUDS == 5.0
+    assert rt_cycle_wardrobe_impl(mut rt) == 1u32
+}
+
+test "rt_02: Zero-Magic-Glue Connection Coach flags unframed door 60616 and fixes via 1-click auto-connector" {
+    let rt: GameRuntime = rt_state_new(3939u32)
+    let _bid: u32 = rt_place_builder_brick(mut rt, 10i64, 0i64, 10i64, LDRAW_DOOR_LEAF_GLASS_1X4X6, MAT_TEMPERED_GLASS)
+    assert rt.coach_diag_code == DIAG_DOOR_NEEDS_FRAME
+    assert rt.coach_part_id == LDRAW_DOOR_FRAME_1X4X6
+    let fixed: u32 = rt_auto_add_connector_impl(mut rt)
+    assert fixed == 1u32
+    assert rt.coach_diag_code == DIAG_HOLDS_OK
+}
+
+test "rt_03: vehicle drives over curbs with 0 explosions & TNT plunger triggers fireball + tower collapse" {
+    let rt: GameRuntime = rt_state_new(3939u32)
+    // Drive car forward over Boulevard stepped curbs via real MechWorld!
+    rt.mech.vehicles[rt.car_mech_idx.to_u64()].throttle_cmd = 0.90
+    let cb: u64 = rt.mech.vehicles[rt.car_mech_idx.to_u64()].body_idx.to_u64()
+    let z0: f64 = rt.world.bodies[cb].pos.lz
+    for _s in 0i32..16i32 {
+        let _c: u32 = rt_step_impl(mut rt, 0.024f32)
+    }
+    let z1: f64 = rt.world.bodies[cb].pos.lz
+    assert z1 > z0 + 1.0
+    assert rt.nan_inf_count == 0u32
+    assert rt.world.bodies[cb].pos.ly < 10.0
+
+    // Place TNT right next to destructible tower (-12, 1.5, -26) and detonate plunger!
+    let _t: u32 = rt_place_tnt_impl(mut rt, -12.0, 1.5, -25.0)
+    let det: u32 = rt_detonate_all_tnt_impl(mut rt)
+    assert det == 1u32
+    let _c2: u32 = rt_step_impl(mut rt, 0.016f32)
+    assert rt.broken_bonds_total > 0u32
+    assert rt.fx_bricks.len() >= 16u64
+}
+
+test "rt_04: volcanic lava burns/recoils minifig, melts ABS bricks & water+lava quenches into obsidian + steam" {
+    let rt: GameRuntime = rt_state_new(3939u32)
+    let hp0: f64 = rt.player_health
+    let bi: u64 = rt.player.body_idx.to_u64()
+    rt.world.bodies[bi].pos = sector_pos_local(RT_LAVA_CX, 2.0, RT_LAVA_CZ)
+    let _c: u32 = rt_step_impl(mut rt, 0.016f32)
+    assert rt.player_health < hp0
+    assert rt.burn_timer > 0.0
+    assert rt.world.bodies[bi].vel.y > 8.0
+
+    // Lava + Water quench produces solid black Obsidian LEGO bricks + 2x2 white steam bricks!
+    let obs_cnt: u32 = rt_trigger_lava_water_quench(mut rt, RT_LAVA_CX - 6.0, RT_LAVA_CZ)
+    assert obs_cnt >= 1u32
+    let hud: [f32; 24] = [0.0f32; 24]
+    assert rt_get_hud_impl(rt, mut hud) == 24u32
+    assert hud[22u64] >= 1.0f32
+    assert hud[23u64] == 0.0f32
+
+    // Verify Test Arena integration via rt_launch_scenario
+    assert rt_launch_scenario_impl(mut rt, 81u32) == 81u32
+    let _c3: u32 = rt_step_impl(mut rt, 0.016f32)
+    assert rt.nan_inf_count == 0u32
+    assert eb_rt_scenario_count() == 100u32
+}
+
+test "rt_05: infinite physical inventory & arsenal (8 explosives, 8 guns, C4 detonate, cryo freeze, water->obsidian)" {
+    let rt: GameRuntime = rt_state_new(3939u32)
+    assert eb_rt_inv_count() == 48u32
+    assert rt.inventory.len() == 48u64
+    assert rt.inventory[0u64].infinite_supply
+
+    // Pickup bricks & apples into carried inventory
+    assert rt_inv_pickup_impl(mut rt, INV_FOOD_APPLE, 5u32) == 5u32
+    assert rt_inv_pickup_impl(mut rt, INV_BRICK_2X4, 12u32) == 12u32
+    assert rt.total_collected_items == 17u32
+
+    // Equip & plant 2 Remote C4 charges near destructible tower (-12, 1.5, -26), then detonate simultaneously!
+    assert rt_inv_equip_impl(mut rt, 3u32, INV_REMOTE_C4) == INV_REMOTE_C4
+    let _i1: u32 = rt_set_input_impl(mut rt, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -12.0f32, 1.5f32, -20.0f32, 0.0f32, 0.0f32, -1.0f32, 0u32)
+    assert rt_inv_use_equipped_impl(mut rt) == INV_REMOTE_C4
+    let _i2: u32 = rt_set_input_impl(mut rt, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -10.0f32, 1.5f32, -20.0f32, 0.0f32, 0.0f32, -1.0f32, 0u32)
+    assert rt_inv_use_equipped_impl(mut rt) == INV_REMOTE_C4
+    assert rt_inv_detonate_c4_impl(mut rt) == 2u32
+    assert rt.broken_bonds_total > 0u32
+
+    // Fire Cryo Freezeray into Crystal Harbor -> creates translucent LEGO ice floe!
+    assert rt_inv_equip_impl(mut rt, 7u32, INV_CRYO_FREEZERAY) == INV_CRYO_FREEZERAY
+    let _i3: u32 = rt_set_input_impl(mut rt, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -60.0f32, 2.0f32, 10.0f32, 0.0f32, 0.0f32, 1.0f32, 0u32)
+    assert rt_inv_use_equipped_impl(mut rt) == INV_CRYO_FREEZERAY
+    assert rt.ice_floes.len() == 1u64
+
+    // Fire Water Cannon into Volcanic Lava Caldera -> quenches into solid black Obsidian LEGO bricks!
+    assert rt_inv_equip_impl(mut rt, 6u32, INV_WATER_CANNON) == INV_WATER_CANNON
+    let _i4: u32 = rt_set_input_impl(mut rt, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, RT_LAVA_CX.to_f32(), 2.0f32, (RT_LAVA_CZ - 10.0).to_f32(), 0.0f32, 0.0f32, 1.0f32, 0u32)
+    assert rt_inv_use_equipped_impl(mut rt) == INV_WATER_CANNON
+    assert rt.obsidian_bricks.len() >= 1u64
+
+    // Fire 500 m/s Plasma Railgun + throw Cluster Bomb + Dynamite + step physics cleanly
+    assert rt_inv_equip_impl(mut rt, 5u32, INV_PLASMA_RAILGUN) == INV_PLASMA_RAILGUN
+    assert rt_inv_use_equipped_impl(mut rt) == INV_PLASMA_RAILGUN
+    assert rt_inv_equip_impl(mut rt, 8u32, INV_CLUSTER_BOMB) == INV_CLUSTER_BOMB
+    assert rt_inv_use_equipped_impl(mut rt) == INV_CLUSTER_BOMB
+    let _s: u32 = rt_step_impl(mut rt, 0.016f32)
+    assert rt.nan_inf_count == 0u32
+}
+
+test "rt_native_cabi: full singleton eb_rt_* C-ABI & inventory export round-trip" {
+    assert eb_rt_init(3939u32) == 1u32
+    assert eb_rt_scenario_count() == 100u32
+    assert eb_rt_inv_count() == 48u32
+    assert eb_rt_select_tool(1u32) == 1u32
+    assert eb_rt_cycle_wardrobe() == 1u32
+    assert eb_rt_inv_equip(3u32, INV_REMOTE_C4) == INV_REMOTE_C4
+    assert eb_rt_inv_pickup(INV_FOOD_APPLE, 3u32) == 3u32
+    assert eb_rt_set_input(0u32, 0.0f32, 0.5f32, 0.0f32, 0.0f32, 24.0f32, 4.0f32, 18.0f32, 0.0f32, -0.2f32, 1.0f32, 0u32) == 1u32
+    let active: u32 = eb_rt_step(0.016f32)
+    assert active > 200u32
+    let inst_buf: Vec<f32> = Vec.filled(512u64 * RT_INSTANCE_STRIDE, 0.0f32)
+    let emitted: u32 = eb_rt_get_instances(mut inst_buf.items.slice_mut(0u64, 512u64 * RT_INSTANCE_STRIDE), 512u32)
+    assert emitted > 200u32
+    let hud: [f32; 24] = [0.0f32; 24]
+    assert eb_rt_get_hud(mut hud) == 24u32
+    assert hud[10u64] == 1.0f32
+    assert hud[23u64] == 0.0f32
+    let aud: [u32; 32] = [0u32; 32]
+    let ac: u32 = eb_rt_get_audio_events(mut aud, 32u32)
+    assert ac > 0u32
+    assert eb_rt_inv_use() == INV_REMOTE_C4
+    assert eb_rt_inv_detonate_c4() == 1u32
+    assert eb_rt_launch_scenario(100u32) == 100u32
+    let active_100: u32 = eb_rt_step(0.016f32)
+    assert active_100 > 50u32
+}

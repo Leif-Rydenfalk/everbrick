@@ -1,0 +1,29 @@
+Package {
+    name: "everbrick_gpu"
+    version: "0.1.0"
+    entry: "everbrick_gpu.main"
+    ffi: Ffi {
+        symbols: [
+            "vk*",
+            "memmove",
+            "memcpy",
+            "memset",
+            "popen",
+            "pclose",
+            "fwrite",
+            "fflush",
+            "fopen",
+            "fclose",
+            "eb_mw_*",
+            "eb_bd_*",
+            "eb_sl_*",
+            "eb_omr_*",
+            "eb_nc_*",
+            "eb_urb_*",
+            "eb_gp_*"
+        ]
+        linux: Link {
+            libs: ["vulkan", "m"]
+        }
+    }
+}

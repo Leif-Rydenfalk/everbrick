@@ -1,0 +1,3230 @@
+namespace everbrick
+
+// ============================================================================
+// Everbrick Exact Contact Mechanics & Compound Rigid-Chunk Physics Solver
+// ============================================================================
+//
+// Studio-grade, zero-dependency Pure Blood 0.0.23 (`caps: []`) rigid-body
+// narrowphase, compound-chunk inertia, and tactile contact solver:
+//   1. Exact 15-Axis 3D OBB-vs-OBB SAT (3 face A + 3 face B + 9 edge-edge
+//      cross products with parallel-edge epsilon guard & face-axis bias)
+//   2. Sutherland-Hodgman 4-Point Face Clipping with topological feature IDs
+//      + optimal 4-point max-area quad manifold reduction + exact 3D clamped
+//      segment-segment closest points for edge-edge contacts
+//   3. Exact Compound Rigid-Body Mass, COM & Full Symmetric 3x3 Inertia Tensor
+//      via Parallel Axis Theorem + Exact Analytical 3x3 Cofactor Inverse
+//      (I_world^-1 = R * I_body^-1 * R^T) + Local Binary BVH Compound Collision
+//   4. High-Realism Tactile Contact Solver:
+//      - Warm-started alternating SSOR Projected Gauss-Seidel (PGS)
+//      - Two-phase Amontons-Coulomb static (mu_s = 0.58) / kinetic (mu_k = 0.45)
+//        coupled 2D friction cone
+//      - ABS restitution (e = 0.18) with resting velocity threshold (0.8 m/s)
+//      - Contact twist & rolling resistance friction
+//      - Exact angular-momentum-preserving midpoint RK2 quaternion integration
+//      - Split-impulse Nonlinear Gauss-Seidel (NGS) positional correction
+//      - Connected island sleep hysteresis (Union-Find)
+
+// ----------------------------------------------------------------------------
+// Physical Constants & ABS Plastic Material Defaults
+// ----------------------------------------------------------------------------
+
+pub const EC_VERSION: u32 = 100u32
+pub const EC_DEFAULT_GRAVITY: f64 = 9.81
+
+// Authentic LEGO ABS plastic contact parameters
+pub const EC_ABS_MU_STATIC: f64 = 0.58
+pub const EC_ABS_MU_KINETIC: f64 = 0.45
+pub const EC_ABS_RESTITUTION: f64 = 0.18
+pub const EC_ABS_RESTITUTION_THRESH: f64 = 0.8
+pub const EC_ABS_MU_TWIST: f64 = 0.12
+pub const EC_ABS_MU_ROLL: f64 = 0.01
+
+// SAT numerical guards & temporal coherence biases
+pub const EC_AABB_PAD: f64 = 1.0e-4
+pub const EC_SAT_TOUCH_EPS: f64 = 1.0e-5
+pub const EC_SAT_PARALLEL_EPS: f64 = 1.0e-6
+pub const EC_SAT_FACE_B_REL_BIAS: f64 = 0.995
+pub const EC_SAT_FACE_B_ABS_BIAS: f64 = 1.0e-5
+pub const EC_SAT_EDGE_REL_BIAS: f64 = 0.95
+pub const EC_SAT_EDGE_ABS_BIAS: f64 = 1.0e-4
+
+// Split-impulse NGS positional correction defaults (40 um LEGO precision slop)
+pub const EC_POS_SLOP: f64 = 0.00004
+pub const EC_POS_BETA: f64 = 0.25
+pub const EC_POS_MAX_CORR: f64 = 0.08
+pub const EC_SLIP_BREAK_THRESH: f64 = 1.0e-4
+
+// Sleep island hysteresis thresholds
+pub const EC_SLEEP_LIN_THRESH: f64 = 0.03
+pub const EC_SLEEP_ANG_THRESH: f64 = 0.04
+pub const EC_SLEEP_TIME_THRESH: f64 = 0.45
+
+// Contact classification kinds
+pub const EC_CONTACT_NONE: u32 = 0u32
+pub const EC_CONTACT_FACE_A: u32 = 1u32
+pub const EC_CONTACT_FACE_B: u32 = 2u32
+pub const EC_CONTACT_EDGE_EDGE: u32 = 3u32
+
+// ----------------------------------------------------------------------------
+// Scalar Helpers
+// ----------------------------------------------------------------------------
+
+@inline(always)
+priv fn ec_abs(v: f64) -> f64 {
+    std.f64.abs(v)
+}
+
+@inline(always)
+priv fn ec_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn ec_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn ec_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// ----------------------------------------------------------------------------
+// Exact Linear Algebra Primitives (Vec3, Quat, Mat3, Symmetric 3x3 Tensor)
+// ----------------------------------------------------------------------------
+
+/// 3D vector in double precision.
+@derive(Copy)
+pub struct EcVec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// Unit quaternion `(x, y, z, w)`.
+@derive(Copy)
+pub struct EcQuat {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub w: f64
+}
+
+/// Orthonormal 3x3 rotation matrix stored as three column basis vectors.
+pub struct EcMat3 {
+    pub c0: EcVec3
+    pub c1: EcVec3
+    pub c2: EcVec3
+}
+
+/// Full symmetric 3x3 tensor (exact inertia `I` and inverse inertia `I^-1`).
+@derive(Copy)
+pub struct EcSymMat3 {
+    pub xx: f64
+    pub yy: f64
+    pub zz: f64
+    pub xy: f64
+    pub xz: f64
+    pub yz: f64
+}
+
+/// Axis-aligned bounding box.
+@derive(Copy)
+pub struct EcAabb {
+    pub min_p: EcVec3
+    pub max_p: EcVec3
+}
+
+@inline(always)
+pub fn ec_vec3(x: f64, y: f64, z: f64) -> EcVec3 {
+    EcVec3 { x, y, z }
+}
+
+@inline(always)
+pub fn ec_v3_zero() -> EcVec3 {
+    EcVec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+@inline(always)
+pub fn ec_v3_add(a: EcVec3, b: EcVec3) -> EcVec3 {
+    EcVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@inline(always)
+pub fn ec_v3_sub(a: EcVec3, b: EcVec3) -> EcVec3 {
+    EcVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@inline(always)
+pub fn ec_v3_scale(a: EcVec3, s: f64) -> EcVec3 {
+    EcVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+@inline(always)
+pub fn ec_v3_neg(a: EcVec3) -> EcVec3 {
+    EcVec3 { x: -a.x, y: -a.y, z: -a.z }
+}
+
+@inline(always)
+pub fn ec_v3_dot(a: EcVec3, b: EcVec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@inline(always)
+pub fn ec_v3_cross(a: EcVec3, b: EcVec3) -> EcVec3 {
+    EcVec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+@inline(always)
+pub fn ec_v3_len_sq(a: EcVec3) -> f64 {
+    a.x * a.x + a.y * a.y + a.z * a.z
+}
+
+@inline(always)
+pub fn ec_v3_len(a: EcVec3) -> f64 {
+    std.f64.sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+}
+
+@inline(always)
+pub fn ec_v3_norm(a: EcVec3) -> EcVec3 {
+    let l: f64 = ec_v3_len(a)
+    if l > 1.0e-15 {
+        let inv: f64 = 1.0 / l
+        EcVec3 { x: a.x * inv, y: a.y * inv, z: a.z * inv }
+    } else {
+        EcVec3 { x: 0.0, y: 1.0, z: 0.0 }
+    }
+}
+
+@inline(always)
+pub fn ec_v3_abs(a: EcVec3) -> EcVec3 {
+    EcVec3 { x: ec_abs(a.x), y: ec_abs(a.y), z: ec_abs(a.z) }
+}
+
+@inline(always)
+pub fn ec_v3_min(a: EcVec3, b: EcVec3) -> EcVec3 {
+    EcVec3 { x: ec_min(a.x, b.x), y: ec_min(a.y, b.y), z: ec_min(a.z, b.z) }
+}
+
+@inline(always)
+pub fn ec_v3_max(a: EcVec3, b: EcVec3) -> EcVec3 {
+    EcVec3 { x: ec_max(a.x, b.x), y: ec_max(a.y, b.y), z: ec_max(a.z, b.z) }
+}
+
+@inline(always)
+pub fn ec_v3_is_finite(a: EcVec3) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z)
+}
+
+@inline(always)
+pub fn ec_quat_id() -> EcQuat {
+    EcQuat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+@inline(always)
+pub fn ec_quat_is_finite(q: EcQuat) -> bool {
+    std.f64.is_finite(q.x) && std.f64.is_finite(q.y)
+        && std.f64.is_finite(q.z) && std.f64.is_finite(q.w)
+}
+
+@inline(always)
+pub fn ec_quat_norm(q: EcQuat) -> EcQuat {
+    let l: f64 = std.f64.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if l > 1.0e-15 && std.f64.is_finite(l) {
+        let inv: f64 = 1.0 / l
+        EcQuat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+    } else {
+        ec_quat_id()
+    }
+}
+
+@inline(always)
+pub fn ec_quat_conj(q: EcQuat) -> EcQuat {
+    EcQuat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+}
+
+@inline(always)
+pub fn ec_quat_mul(a: EcQuat, b: EcQuat) -> EcQuat {
+    EcQuat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+@inline(always)
+pub fn ec_quat_rotate(q: EcQuat, v: EcVec3) -> EcVec3 {
+    let tx: f64 = 2.0 * (q.y * v.z - q.z * v.y)
+    let ty: f64 = 2.0 * (q.z * v.x - q.x * v.z)
+    let tz: f64 = 2.0 * (q.x * v.y - q.y * v.x)
+    EcVec3 {
+        x: v.x + q.w * tx + (q.y * tz - q.z * ty),
+        y: v.y + q.w * ty + (q.z * tx - q.x * tz),
+        z: v.z + q.w * tz + (q.x * ty - q.y * tx),
+    }
+}
+
+@inline(always)
+pub fn ec_quat_rotate_inv(q: EcQuat, v: EcVec3) -> EcVec3 {
+    ec_quat_rotate(ec_quat_conj(q), v)
+}
+
+pub fn ec_quat_from_axis_angle(axis: EcVec3, angle: f64) -> EcQuat {
+    let u: EcVec3 = ec_v3_norm(axis)
+    let half: f64 = angle * 0.5
+    let s: f64 = std.f64.sin(half)
+    let c: f64 = std.f64.cos(half)
+    ec_quat_norm(EcQuat { x: u.x * s, y: u.y * s, z: u.z * s, w: c })
+}
+
+/// Exact exponential-map quaternion integration over angular displacement `w * dt`.
+@inline(always)
+pub fn ec_quat_integrate(q: EcQuat, w: EcVec3, dt: f64) -> EcQuat {
+    let mag: f64 = ec_v3_len(w)
+    let theta: f64 = mag * dt
+    if theta < 1.0e-9 {
+        let h: f64 = 0.5 * dt
+        let dq: EcQuat = EcQuat { x: w.x * h, y: w.y * h, z: w.z * h, w: 1.0 }
+        return ec_quat_norm(ec_quat_mul(dq, q))
+    }
+    let half: f64 = 0.5 * theta
+    let s: f64 = std.f64.sin(half) / mag
+    let c: f64 = std.f64.cos(half)
+    let dq: EcQuat = EcQuat { x: w.x * s, y: w.y * s, z: w.z * s, w: c }
+    ec_quat_norm(ec_quat_mul(dq, q))
+}
+
+@inline(always)
+pub fn ec_mat3_id() -> EcMat3 {
+    EcMat3 {
+        c0: ec_vec3(1.0, 0.0, 0.0),
+        c1: ec_vec3(0.0, 1.0, 0.0),
+        c2: ec_vec3(0.0, 0.0, 1.0),
+    }
+}
+
+@inline(always)
+pub fn ec_mat3_clone(m: EcMat3) -> EcMat3 {
+    EcMat3 { c0: m.c0, c1: m.c1, c2: m.c2 }
+}
+
+@inline(always)
+pub fn ec_mat3_from_quat(q: EcQuat) -> EcMat3 {
+    let xx: f64 = q.x * q.x
+    let yy: f64 = q.y * q.y
+    let zz: f64 = q.z * q.z
+    let xy: f64 = q.x * q.y
+    let xz: f64 = q.x * q.z
+    let yz: f64 = q.y * q.z
+    let wx: f64 = q.w * q.x
+    let wy: f64 = q.w * q.y
+    let wz: f64 = q.w * q.z
+    EcMat3 {
+        c0: EcVec3 { x: 1.0 - 2.0 * (yy + zz), y: 2.0 * (xy + wz), z: 2.0 * (xz - wy) },
+        c1: EcVec3 { x: 2.0 * (xy - wz), y: 1.0 - 2.0 * (xx + zz), z: 2.0 * (yz + wx) },
+        c2: EcVec3 { x: 2.0 * (xz + wy), y: 2.0 * (yz - wx), z: 1.0 - 2.0 * (xx + yy) },
+    }
+}
+
+@inline(always)
+pub fn ec_mat3_abs(m: EcMat3) -> EcMat3 {
+    EcMat3 {
+        c0: ec_v3_abs(m.c0),
+        c1: ec_v3_abs(m.c1),
+        c2: ec_v3_abs(m.c2),
+    }
+}
+
+@inline(always)
+pub fn ec_mat3_mul_v3(m: EcMat3, v: EcVec3) -> EcVec3 {
+    EcVec3 {
+        x: m.c0.x * v.x + m.c1.x * v.y + m.c2.x * v.z,
+        y: m.c0.y * v.x + m.c1.y * v.y + m.c2.y * v.z,
+        z: m.c0.z * v.x + m.c1.z * v.y + m.c2.z * v.z,
+    }
+}
+
+@inline(always)
+pub fn ec_mat3_t_mul_v3(m: EcMat3, v: EcVec3) -> EcVec3 {
+    EcVec3 {
+        x: ec_v3_dot(m.c0, v),
+        y: ec_v3_dot(m.c1, v),
+        z: ec_v3_dot(m.c2, v),
+    }
+}
+
+@inline(always)
+pub fn ec_mat3_mul(a: EcMat3, b: EcMat3) -> EcMat3 {
+    EcMat3 {
+        c0: ec_mat3_mul_v3(a, b.c0),
+        c1: ec_mat3_mul_v3(a, b.c1),
+        c2: ec_mat3_mul_v3(a, b.c2),
+    }
+}
+
+@inline(always)
+pub fn ec_mat3_col(m: EcMat3, idx: u64) -> EcVec3 {
+    if idx == 0u64 { m.c0 } else if idx == 1u64 { m.c1 } else { m.c2 }
+}
+
+@inline(always)
+pub fn ec_sym3_zero() -> EcSymMat3 {
+    EcSymMat3 { xx: 0.0, yy: 0.0, zz: 0.0, xy: 0.0, xz: 0.0, yz: 0.0 }
+}
+
+@inline(always)
+pub fn ec_sym3_diag(xx: f64, yy: f64, zz: f64) -> EcSymMat3 {
+    EcSymMat3 { xx, yy, zz, xy: 0.0, xz: 0.0, yz: 0.0 }
+}
+
+@inline(always)
+pub fn ec_sym3_add(a: EcSymMat3, b: EcSymMat3) -> EcSymMat3 {
+    EcSymMat3 {
+        xx: a.xx + b.xx,
+        yy: a.yy + b.yy,
+        zz: a.zz + b.zz,
+        xy: a.xy + b.xy,
+        xz: a.xz + b.xz,
+        yz: a.yz + b.yz,
+    }
+}
+
+@inline(always)
+pub fn ec_sym3_mul_v3(s: EcSymMat3, v: EcVec3) -> EcVec3 {
+    EcVec3 {
+        x: s.xx * v.x + s.xy * v.y + s.xz * v.z,
+        y: s.xy * v.x + s.yy * v.y + s.yz * v.z,
+        z: s.xz * v.x + s.yz * v.y + s.zz * v.z,
+    }
+}
+
+/// Exact similarity transform `R * S * R^T` preserving full 3x3 symmetry.
+@inline(always)
+pub fn ec_sym3_congruence(r: EcMat3, s: EcSymMat3) -> EcSymMat3 {
+    // Rows of R: r0 = (c0.x, c1.x, c2.x), r1 = (c0.y, c1.y, c2.y), r2 = (c0.z, c1.z, c2.z)
+    let r0: EcVec3 = EcVec3 { x: r.c0.x, y: r.c1.x, z: r.c2.x }
+    let r1: EcVec3 = EcVec3 { x: r.c0.y, y: r.c1.y, z: r.c2.y }
+    let r2: EcVec3 = EcVec3 { x: r.c0.z, y: r.c1.z, z: r.c2.z }
+    let sr0: EcVec3 = ec_sym3_mul_v3(s, r0)
+    let sr1: EcVec3 = ec_sym3_mul_v3(s, r1)
+    let sr2: EcVec3 = ec_sym3_mul_v3(s, r2)
+    EcSymMat3 {
+        xx: ec_v3_dot(r0, sr0),
+        yy: ec_v3_dot(r1, sr1),
+        zz: ec_v3_dot(r2, sr2),
+        xy: ec_v3_dot(r0, sr1),
+        xz: ec_v3_dot(r0, sr2),
+        yz: ec_v3_dot(r1, sr2),
+    }
+}
+
+/// Exact analytical 3x3 cofactor inverse of a symmetric positive-definite tensor.
+pub fn ec_sym3_invert(s: EcSymMat3) -> EcSymMat3 {
+    let cxx: f64 = s.yy * s.zz - s.yz * s.yz
+    let cyy: f64 = s.xx * s.zz - s.xz * s.xz
+    let czz: f64 = s.xx * s.yy - s.xy * s.xy
+    let cxy: f64 = s.xz * s.yz - s.xy * s.zz
+    let cxz: f64 = s.xy * s.yz - s.xz * s.yy
+    let cyz: f64 = s.xy * s.xz - s.xx * s.yz
+    let det: f64 = s.xx * cxx + s.xy * cxy + s.xz * cxz
+    if det > 1.0e-18 && std.f64.is_finite(det) {
+        let inv_det: f64 = 1.0 / det
+        return EcSymMat3 {
+            xx: cxx * inv_det,
+            yy: cyy * inv_det,
+            zz: czz * inv_det,
+            xy: cxy * inv_det,
+            xz: cxz * inv_det,
+            yz: cyz * inv_det,
+        }
+    }
+    ec_sym3_zero()
+}
+
+@inline(always)
+pub fn ec_sym3_is_finite(s: EcSymMat3) -> bool {
+    std.f64.is_finite(s.xx) && std.f64.is_finite(s.yy) && std.f64.is_finite(s.zz)
+        && std.f64.is_finite(s.xy) && std.f64.is_finite(s.xz) && std.f64.is_finite(s.yz)
+}
+
+/// Compute max elementwise error `||A * B - I_3||_inf` for two symmetric 3x3 tensors.
+pub fn ec_sym3_inv_residual(a: EcSymMat3, b: EcSymMat3) -> f64 {
+    let p00: f64 = a.xx * b.xx + a.xy * b.xy + a.xz * b.xz - 1.0
+    let p01: f64 = a.xx * b.xy + a.xy * b.yy + a.xz * b.yz
+    let p02: f64 = a.xx * b.xz + a.xy * b.yz + a.xz * b.zz
+    let p10: f64 = a.xy * b.xx + a.yy * b.xy + a.yz * b.xz
+    let p11: f64 = a.xy * b.xy + a.yy * b.yy + a.yz * b.yz - 1.0
+    let p12: f64 = a.xy * b.xz + a.yy * b.yz + a.yz * b.zz
+    let p20: f64 = a.xz * b.xx + a.yz * b.xy + a.zz * b.xz
+    let p21: f64 = a.xz * b.xy + a.yz * b.yy + a.zz * b.yz
+    let p22: f64 = a.xz * b.xz + a.yz * b.yz + a.zz * b.zz - 1.0
+    let m0: f64 = ec_max(ec_abs(p00), ec_max(ec_abs(p01), ec_abs(p02)))
+    let m1: f64 = ec_max(ec_abs(p10), ec_max(ec_abs(p11), ec_abs(p12)))
+    let m2: f64 = ec_max(ec_abs(p20), ec_max(ec_abs(p21), ec_abs(p22)))
+    ec_max(m0, ec_max(m1, m2))
+}
+
+@inline(always)
+priv fn ec_build_tangent_basis(n: EcVec3) -> (EcVec3, EcVec3) {
+    let ref_v: EcVec3 = if ec_abs(n.y) < 0.9 {
+        ec_vec3(0.0, 1.0, 0.0)
+    } else {
+        ec_vec3(1.0, 0.0, 0.0)
+    }
+    let t1: EcVec3 = ec_v3_norm(ec_v3_cross(ref_v, n))
+    let t2: EcVec3 = ec_v3_cross(n, t1)
+    (t1, t2)
+}
+
+// ----------------------------------------------------------------------------
+// Oriented Bounding Box & Exact 15-Axis SAT + 4-Point Clipping Manifold
+// ----------------------------------------------------------------------------
+
+/// Oriented Bounding Box in world space.
+pub struct EcObb {
+    pub center: EcVec3
+    pub rot: EcMat3
+    pub hx: f64
+    pub hy: f64
+    pub hz: f64
+}
+
+/// Single contact point within a 4-point contact manifold.
+pub struct EcManifoldPoint {
+    pub point: EcVec3
+    pub point_a: EcVec3
+    pub point_b: EcVec3
+    pub penetration: f64
+    pub feat_id: u32
+}
+
+/// Up to 4 reduced contact points from a single OBB-vs-OBB SAT query.
+pub struct EcManifold {
+    pub count: u32
+    pub axis_idx: i32
+    pub kind: u32
+    pub normal: EcVec3
+    pub max_pen: f64
+    pub patch_radius: f64
+    pub pts: [EcManifoldPoint; 4]
+}
+
+@derive(Copy)
+priv struct EcClipVert {
+    pub pt: EcVec3
+    pub feat: u32
+}
+
+@inline(always)
+pub fn ec_obb_from_pose(center: EcVec3, q: EcQuat, hx: f64, hy: f64, hz: f64) -> EcObb {
+    EcObb { center, rot: ec_mat3_from_quat(q), hx, hy, hz }
+}
+
+@inline(always)
+pub fn ec_manifold_point_empty() -> EcManifoldPoint {
+    EcManifoldPoint {
+        point: ec_v3_zero(),
+        point_a: ec_v3_zero(),
+        point_b: ec_v3_zero(),
+        penetration: 0.0,
+        feat_id: 0u32,
+    }
+}
+
+pub fn ec_manifold_empty() -> EcManifold {
+    EcManifold {
+        count: 0u32,
+        axis_idx: -1,
+        kind: EC_CONTACT_NONE,
+        normal: ec_vec3(0.0, 1.0, 0.0),
+        max_pen: 0.0,
+        patch_radius: 0.0,
+        pts: [
+            ec_manifold_point_empty(),
+            ec_manifold_point_empty(),
+            ec_manifold_point_empty(),
+            ec_manifold_point_empty(),
+        ],
+    }
+}
+
+@inline(always)
+priv fn ec_obb_ext(obb: EcObb, idx: u64) -> f64 {
+    if idx == 0u64 { obb.hx } else if idx == 1u64 { obb.hy } else { obb.hz }
+}
+
+@inline(always)
+priv fn ec_obb_proj_radius(obb: EcObb, axis: EcVec3) -> f64 {
+    ec_abs(ec_v3_dot(obb.rot.c0, axis)) * obb.hx
+        + ec_abs(ec_v3_dot(obb.rot.c1, axis)) * obb.hy
+        + ec_abs(ec_v3_dot(obb.rot.c2, axis)) * obb.hz
+}
+
+/// Exact clamped closest points between 3D segments:
+///   `S_a(s) = mid_a + s * dir_a` (`|s| <= ha`, unit `dir_a`)
+///   `S_b(t) = mid_b + t * dir_b` (`|t| <= hb`, unit `dir_b`)
+pub fn ec_closest_pts_segments(
+    mid_a: EcVec3,
+    dir_a: EcVec3,
+    ha: f64,
+    mid_b: EcVec3,
+    dir_b: EcVec3,
+    hb: f64,
+) -> (EcVec3, EcVec3) {
+    let r: EcVec3 = ec_v3_sub(mid_a, mid_b)
+    let b: f64 = ec_v3_dot(dir_a, dir_b)
+    let c: f64 = ec_v3_dot(dir_a, r)
+    let f: f64 = ec_v3_dot(dir_b, r)
+    let denom: f64 = 1.0 - b * b
+
+    let s: f64 = if denom > 1.0e-12 {
+        ec_clamp((b * f - c) / denom, -ha, ha)
+    } else {
+        0.0
+    }
+    let t_raw: f64 = b * s + f
+    let t: f64 = t_raw
+    if t_raw < -hb {
+        t = -hb
+        s = ec_clamp((-b * hb - c), -ha, ha)
+    } else if t_raw > hb {
+        t = hb
+        s = ec_clamp((b * hb - c), -ha, ha)
+    }
+    let pa: EcVec3 = ec_v3_add(mid_a, ec_v3_scale(dir_a, s))
+    let pb: EcVec3 = ec_v3_add(mid_b, ec_v3_scale(dir_b, t))
+    (pa, pb)
+}
+
+/// Sutherland-Hodgman polygon clipping against half-space `dot(p, plane_n) <= plane_d`.
+/// Preserves topological vertex/edge feature IDs for frame-to-frame warm-start coherence.
+priv fn ec_clip_poly_plane(
+    src: [EcClipVert; 8],
+    n: u64,
+    plane_n: EcVec3,
+    plane_d: f64,
+    plane_tag: u32,
+    mut dst: [EcClipVert; 8],
+) -> u64 {
+    if n == 0u64 { return 0u64 }
+    let out_n: u64 = 0u64
+    let a: EcClipVert = src[n - 1u64]
+    let da: f64 = ec_v3_dot(a.pt, plane_n) - plane_d
+    for i in 0u64..n {
+        let b: EcClipVert = src[i]
+        let db: f64 = ec_v3_dot(b.pt, plane_n) - plane_d
+        let a_in: bool = da <= 1.0e-5
+        let b_in: bool = db <= 1.0e-5
+        if a_in && b_in {
+            if out_n < 8u64 {
+                dst[out_n] = b
+                out_n += 1u64
+            }
+        } else if a_in && !b_in {
+            let denom: f64 = da - db
+            let t: f64 = if ec_abs(denom) > 1.0e-15 { ec_clamp(da / denom, 0.0, 1.0) } else { 0.0 }
+            if out_n < 8u64 {
+                dst[out_n] = EcClipVert {
+                    pt: ec_v3_add(a.pt, ec_v3_scale(ec_v3_sub(b.pt, a.pt), t)),
+                    feat: ((plane_tag & 0xFu32) << 12u32) | ((a.feat & 0x3Fu32) << 6u32) | (b.feat & 0x3Fu32),
+                }
+                out_n += 1u64
+            }
+        } else if !a_in && b_in {
+            let denom: f64 = da - db
+            let t: f64 = if ec_abs(denom) > 1.0e-15 { ec_clamp(da / denom, 0.0, 1.0) } else { 0.0 }
+            if out_n < 8u64 {
+                dst[out_n] = EcClipVert {
+                    pt: ec_v3_add(a.pt, ec_v3_scale(ec_v3_sub(b.pt, a.pt), t)),
+                    feat: ((plane_tag & 0xFu32) << 12u32) | ((b.feat & 0x3Fu32) << 6u32) | (a.feat & 0x3Fu32),
+                }
+                out_n += 1u64
+            }
+            if out_n < 8u64 {
+                dst[out_n] = b
+                out_n += 1u64
+            }
+        }
+        a = b
+        da = db
+    }
+    out_n
+}
+
+/// Optimal 4-point manifold reduction:
+///   0: Deepest penetrating point
+///   1: Farthest point from #0
+///   2: Point maximizing triangle area with (#0, #1)
+///   3: Point maximizing convex quadrilateral area extension around (#0, #1, #2)
+priv fn ec_select_4_manifold_indices(
+    pts: [EcVec3; 8],
+    pens: [f64; 8],
+    n_kept: u64,
+    ref_normal: EcVec3,
+) -> [u64; 4] {
+    // 1. Deepest point
+    let i0: u64 = 0u64
+    for k in 1u64..n_kept {
+        if pens[k] > pens[i0] + 1.0e-12 {
+            i0 = k
+        }
+    }
+
+    // 2. Farthest from i0
+    let i1: u64 = i0
+    let best_d1: f64 = -1.0
+    for k in 0u64..n_kept {
+        if k == i0 { continue }
+        let d2: f64 = ec_v3_len_sq(ec_v3_sub(pts[k], pts[i0]))
+        if d2 > best_d1 {
+            best_d1 = d2
+            i1 = k
+        }
+    }
+
+    // 3. Max-area triangle (i0, i1, i2)
+    let i2: u64 = i0
+    let best_a2: f64 = -1.0
+    let e01: EcVec3 = ec_v3_sub(pts[i1], pts[i0])
+    for k in 0u64..n_kept {
+        if k == i0 || k == i1 { continue }
+        let a2: f64 = ec_abs(ec_v3_dot(ec_v3_cross(e01, ec_v3_sub(pts[k], pts[i0])), ref_normal))
+        if a2 > best_a2 {
+            best_a2 = a2
+            i2 = k
+        }
+    }
+
+    // Ensure (t0, t1, t2) is oriented positively around ref_normal for exterior area check
+    let t0: u64 = i0
+    let t1: u64 = i1
+    let t2: u64 = i2
+    let tri_signed: f64 = ec_v3_dot(
+        ec_v3_cross(ec_v3_sub(pts[t1], pts[t0]), ec_v3_sub(pts[t2], pts[t0])),
+        ref_normal,
+    )
+    if tri_signed < 0.0 {
+        let tmp: u64 = t1
+        t1 = t2
+        t2 = tmp
+    }
+
+    // 4. Max convex quadrilateral exterior area addition
+    let p0: EcVec3 = pts[t0]
+    let p1: EcVec3 = pts[t1]
+    let p2: EcVec3 = pts[t2]
+    let i3: u64 = t0
+    let best_ext_area: f64 = -1.0
+    for k in 0u64..n_kept {
+        if k == t0 || k == t1 || k == t2 { continue }
+        let pk: EcVec3 = pts[k]
+        // Exterior triangle areas on each directed edge of CCW triangle (p0, p1, p2)
+        let a01: f64 = ec_v3_dot(ec_v3_cross(ec_v3_sub(pk, p0), ec_v3_sub(p1, p0)), ref_normal)
+        let a12: f64 = ec_v3_dot(ec_v3_cross(ec_v3_sub(pk, p1), ec_v3_sub(p2, p1)), ref_normal)
+        let a20: f64 = ec_v3_dot(ec_v3_cross(ec_v3_sub(pk, p2), ec_v3_sub(p0, p2)), ref_normal)
+        let ext_a: f64 = ec_max(a01, ec_max(a12, a20))
+        if ext_a > best_ext_area {
+            best_ext_area = ext_a
+            i3 = k
+        }
+    }
+
+    // Fallback if degenerate collinear configuration
+    if best_ext_area <= 0.0 {
+        let best_dsum: f64 = -1.0
+        for k in 0u64..n_kept {
+            if k == t0 || k == t1 || k == t2 { continue }
+            let ds: f64 = ec_v3_len_sq(ec_v3_sub(pts[k], p0))
+                + ec_v3_len_sq(ec_v3_sub(pts[k], p1))
+                + ec_v3_len_sq(ec_v3_sub(pts[k], p2))
+            if ds > best_dsum {
+                best_dsum = ds
+                i3 = k
+            }
+        }
+    }
+
+    [t0, t1, t2, i3]
+}
+
+/// Compute effective contact patch radius from the active manifold points.
+priv fn ec_manifold_patch_radius(m: EcManifold) -> f64 {
+    if m.count <= 1u32 {
+        return 0.05
+    }
+    let c: EcVec3 = ec_v3_zero()
+    let n_f: f64 = m.count.to_f64()
+    for i in 0u32..m.count {
+        c = ec_v3_add(c, m.pts[i.to_u64()].point)
+    }
+    c = ec_v3_scale(c, 1.0 / n_f)
+    let r_sum: f64 = 0.0
+    for i in 0u32..m.count {
+        r_sum += ec_v3_len(ec_v3_sub(m.pts[i.to_u64()].point, c))
+    }
+    ec_max(0.05, r_sum / n_f)
+}
+
+/// Exact 15-axis 3D OBB-vs-OBB SAT + 4-point Sutherland-Hodgman face clipping
+/// + exact 3D edge-edge closest points. Zero heap allocations.
+/// Normal always points from OBB `a` toward OBB `b`.
+pub fn ec_sat_obb_obb_into(a: EcObb, b: EcObb, mut out: EcManifold) -> bool {
+    out.count = 0u32
+    out.axis_idx = -1
+    out.kind = EC_CONTACT_NONE
+    out.max_pen = 0.0
+    out.patch_radius = 0.0
+
+    let d: EcVec3 = ec_v3_sub(b.center, a.center)
+
+    // Precompute relative rotation R[i][j] = dot(A_i, B_j) and |R[i][j]|
+    let r00: f64 = ec_v3_dot(a.rot.c0, b.rot.c0)
+    let r01: f64 = ec_v3_dot(a.rot.c0, b.rot.c1)
+    let r02: f64 = ec_v3_dot(a.rot.c0, b.rot.c2)
+    let r10: f64 = ec_v3_dot(a.rot.c1, b.rot.c0)
+    let r11: f64 = ec_v3_dot(a.rot.c1, b.rot.c1)
+    let r12: f64 = ec_v3_dot(a.rot.c1, b.rot.c2)
+    let r20: f64 = ec_v3_dot(a.rot.c2, b.rot.c0)
+    let r21: f64 = ec_v3_dot(a.rot.c2, b.rot.c1)
+    let r22: f64 = ec_v3_dot(a.rot.c2, b.rot.c2)
+
+    let a00: f64 = ec_abs(r00)
+    let a01: f64 = ec_abs(r01)
+    let a02: f64 = ec_abs(r02)
+    let a10: f64 = ec_abs(r10)
+    let a11: f64 = ec_abs(r11)
+    let a12: f64 = ec_abs(r12)
+    let a20: f64 = ec_abs(r20)
+    let a21: f64 = ec_abs(r21)
+    let a22: f64 = ec_abs(r22)
+
+    let ta0: f64 = ec_v3_dot(d, a.rot.c0)
+    let ta1: f64 = ec_v3_dot(d, a.rot.c1)
+    let ta2: f64 = ec_v3_dot(d, a.rot.c2)
+
+    let best_face_pen: f64 = 1.0e30
+    let best_face_axis: i32 = -1
+    let best_face_n: EcVec3 = ec_vec3(0.0, 1.0, 0.0)
+
+    // --- Axes 0..2: Face normals of A ---
+    let pen_a0: f64 = (a.hx + b.hx * a00 + b.hy * a01 + b.hz * a02) - ec_abs(ta0)
+    if pen_a0 < -EC_SAT_TOUCH_EPS { return false }
+    let p_a0: f64 = ec_max(0.0, pen_a0)
+    if p_a0 < best_face_pen {
+        best_face_pen = p_a0
+        best_face_axis = 0
+        best_face_n = if ta0 < 0.0 { ec_v3_neg(a.rot.c0) } else { a.rot.c0 }
+    }
+
+    let pen_a1: f64 = (a.hy + b.hx * a10 + b.hy * a11 + b.hz * a12) - ec_abs(ta1)
+    if pen_a1 < -EC_SAT_TOUCH_EPS { return false }
+    let p_a1: f64 = ec_max(0.0, pen_a1)
+    if p_a1 < best_face_pen {
+        best_face_pen = p_a1
+        best_face_axis = 1
+        best_face_n = if ta1 < 0.0 { ec_v3_neg(a.rot.c1) } else { a.rot.c1 }
+    }
+
+    let pen_a2: f64 = (a.hz + b.hx * a20 + b.hy * a21 + b.hz * a22) - ec_abs(ta2)
+    if pen_a2 < -EC_SAT_TOUCH_EPS { return false }
+    let p_a2: f64 = ec_max(0.0, pen_a2)
+    if p_a2 < best_face_pen {
+        best_face_pen = p_a2
+        best_face_axis = 2
+        best_face_n = if ta2 < 0.0 { ec_v3_neg(a.rot.c2) } else { a.rot.c2 }
+    }
+
+    // --- Axes 3..5: Face normals of B (with tie-breaking coherence bias) ---
+    let tb0: f64 = ec_v3_dot(d, b.rot.c0)
+    let pen_b0: f64 = (a.hx * a00 + a.hy * a10 + a.hz * a20 + b.hx) - ec_abs(tb0)
+    if pen_b0 < -EC_SAT_TOUCH_EPS { return false }
+    let p_b0: f64 = ec_max(0.0, pen_b0)
+    if p_b0 < best_face_pen * EC_SAT_FACE_B_REL_BIAS - EC_SAT_FACE_B_ABS_BIAS {
+        best_face_pen = p_b0
+        best_face_axis = 3
+        best_face_n = if tb0 < 0.0 { ec_v3_neg(b.rot.c0) } else { b.rot.c0 }
+    }
+
+    let tb1: f64 = ec_v3_dot(d, b.rot.c1)
+    let pen_b1: f64 = (a.hx * a01 + a.hy * a11 + a.hz * a21 + b.hy) - ec_abs(tb1)
+    if pen_b1 < -EC_SAT_TOUCH_EPS { return false }
+    let p_b1: f64 = ec_max(0.0, pen_b1)
+    if p_b1 < best_face_pen * EC_SAT_FACE_B_REL_BIAS - EC_SAT_FACE_B_ABS_BIAS {
+        best_face_pen = p_b1
+        best_face_axis = 4
+        best_face_n = if tb1 < 0.0 { ec_v3_neg(b.rot.c1) } else { b.rot.c1 }
+    }
+
+    let tb2: f64 = ec_v3_dot(d, b.rot.c2)
+    let pen_b2: f64 = (a.hx * a02 + a.hy * a12 + a.hz * a22 + b.hz) - ec_abs(tb2)
+    if pen_b2 < -EC_SAT_TOUCH_EPS { return false }
+    let p_b2: f64 = ec_max(0.0, pen_b2)
+    if p_b2 < best_face_pen * EC_SAT_FACE_B_REL_BIAS - EC_SAT_FACE_B_ABS_BIAS {
+        best_face_pen = p_b2
+        best_face_axis = 5
+        best_face_n = if tb2 < 0.0 { ec_v3_neg(b.rot.c2) } else { b.rot.c2 }
+    }
+
+    // --- Axes 6..14: 9 Edge-Edge Cross Products (A_i x B_j) ---
+    let best_edge_pen: f64 = 1.0e30
+    let best_edge_axis: i32 = -1
+    let best_edge_n: EcVec3 = ec_vec3(0.0, 1.0, 0.0)
+
+    for i in 0u64..3u64 {
+        let ax_a: EcVec3 = ec_mat3_col(a.rot, i)
+        for j in 0u64..3u64 {
+            let ax_b: EcVec3 = ec_mat3_col(b.rot, j)
+            let raw: EcVec3 = ec_v3_cross(ax_a, ax_b)
+            let len_sq: f64 = ec_v3_len_sq(raw)
+            // Parallel-edge epsilon guard (eliminates degenerate cross-product axes)
+            if len_sq < EC_SAT_PARALLEL_EPS { continue }
+            let inv_len: f64 = 1.0 / std.f64.sqrt(len_sq)
+            let axis: EcVec3 = ec_v3_scale(raw, inv_len)
+            let dist_proj: f64 = ec_v3_dot(d, axis)
+            let ra: f64 = ec_obb_proj_radius(a, axis)
+            let rb: f64 = ec_obb_proj_radius(b, axis)
+            let pen: f64 = (ra + rb) - ec_abs(dist_proj)
+            if pen < -EC_SAT_TOUCH_EPS { return false }
+            let p_e: f64 = ec_max(0.0, pen)
+            if p_e < best_edge_pen {
+                best_edge_pen = p_e
+                best_edge_axis = (6u64 + i * 3u64 + j).to_i32()
+                best_edge_n = if dist_proj < 0.0 { ec_v3_neg(axis) } else { axis }
+            }
+        }
+    }
+
+    // Face-axis bias eliminates edge-catch flicker on flat/stacked sliding surfaces
+    let use_edge: bool = best_edge_axis >= 6
+        && best_edge_pen < best_face_pen * EC_SAT_EDGE_REL_BIAS - EC_SAT_EDGE_ABS_BIAS
+
+    if use_edge {
+        let e_idx: u64 = (best_edge_axis - 6).to_u64()
+        let ia: u64 = e_idx / 3u64
+        let jb: u64 = e_idx % 3u64
+        let n: EcVec3 = best_edge_n
+
+        // Supporting edge on A furthest in direction +n
+        let mid_a: EcVec3 = a.center
+        let bits_a: u32 = 0u32
+        for k in 0u64..3u64 {
+            if k == ia { continue }
+            let col_a: EcVec3 = ec_mat3_col(a.rot, k)
+            let s: f64 = if ec_v3_dot(col_a, n) >= 0.0 {
+                bits_a = bits_a | (1u32 << k.to_u32())
+                1.0
+            } else {
+                -1.0
+            }
+            mid_a = ec_v3_add(mid_a, ec_v3_scale(col_a, s * ec_obb_ext(a, k)))
+        }
+
+        // Supporting edge on B furthest in direction -n
+        let mid_b: EcVec3 = b.center
+        let bits_b: u32 = 0u32
+        for k in 0u64..3u64 {
+            if k == jb { continue }
+            let col_b: EcVec3 = ec_mat3_col(b.rot, k)
+            let s: f64 = if ec_v3_dot(col_b, n) >= 0.0 {
+                -1.0
+            } else {
+                bits_b = bits_b | (1u32 << k.to_u32())
+                1.0
+            }
+            mid_b = ec_v3_add(mid_b, ec_v3_scale(col_b, s * ec_obb_ext(b, k)))
+        }
+
+        let (pa, pb): (EcVec3, EcVec3) = ec_closest_pts_segments(
+            mid_a,
+            ec_mat3_col(a.rot, ia),
+            ec_obb_ext(a, ia),
+            mid_b,
+            ec_mat3_col(b.rot, jb),
+            ec_obb_ext(b, jb),
+        )
+        let p_mid: EcVec3 = ec_v3_scale(ec_v3_add(pa, pb), 0.5)
+        let half_pen: f64 = 0.5 * best_edge_pen
+
+        out.count = 1u32
+        out.axis_idx = best_edge_axis
+        out.kind = EC_CONTACT_EDGE_EDGE
+        out.normal = n
+        out.max_pen = best_edge_pen
+        out.pts[0] = EcManifoldPoint {
+            point: p_mid,
+            point_a: ec_v3_add(p_mid, ec_v3_scale(n, half_pen)),
+            point_b: ec_v3_sub(p_mid, ec_v3_scale(n, half_pen)),
+            penetration: best_edge_pen,
+            feat_id: 0x8000u32 | (ia.to_u32() << 10u32) | (jb.to_u32() << 8u32)
+                | (bits_a << 4u32) | bits_b,
+        }
+        out.patch_radius = 0.05
+        return true
+    }
+
+    // --- Face-Face / Face-Vertex Sutherland-Hodgman 4-Point Clipping ---
+    let ref_is_a: bool = best_face_axis < 3
+    let ref_ax: u64 = if ref_is_a { best_face_axis.to_u64() } else { (best_face_axis - 3).to_u64() }
+    if ref_is_a {
+        ec_sat_clip_faces(a, b, true, ref_ax, best_face_axis, best_face_n, best_face_pen, d, mut out)
+    } else {
+        ec_sat_clip_faces(b, a, false, ref_ax, best_face_axis, best_face_n, best_face_pen, d, mut out)
+    }
+    true
+}
+
+/// Perform Sutherland-Hodgman 4-point face clipping given borrowed reference and incident OBBs.
+priv fn ec_sat_clip_faces(
+    ref_obb: EcObb,
+    inc_obb: EcObb,
+    ref_is_a: bool,
+    ref_ax: u64,
+    best_face_axis: i32,
+    n_ab: EcVec3,
+    best_face_pen: f64,
+    d: EcVec3,
+    mut out: EcManifold,
+) {
+    let n_ref: EcVec3 = if ref_is_a { n_ab } else { ec_v3_neg(n_ab) }
+
+    let u_idx: u64 = (ref_ax + 1u64) % 3u64
+    let v_idx: u64 = (ref_ax + 2u64) % 3u64
+    let u_ref: EcVec3 = ec_mat3_col(ref_obb.rot, u_idx)
+    let v_ref: EcVec3 = ec_mat3_col(ref_obb.rot, v_idx)
+    let eu_ref: f64 = ec_obb_ext(ref_obb, u_idx)
+    let ev_ref: f64 = ec_obb_ext(ref_obb, v_idx)
+    let ref_face_c: EcVec3 = ec_v3_add(ref_obb.center, ec_v3_scale(n_ref, ec_obb_ext(ref_obb, ref_ax)))
+
+    // Select most anti-parallel incident face
+    let inc_ax: u64 = 0u64
+    let inc_sign: f64 = 1.0
+    let min_dot: f64 = 1.0e30
+    for k in 0u64..3u64 {
+        let col_i: EcVec3 = ec_mat3_col(inc_obb.rot, k)
+        let dk: f64 = ec_v3_dot(col_i, n_ref)
+        if dk < min_dot {
+            min_dot = dk
+            inc_ax = k
+            inc_sign = 1.0
+        }
+        if -dk < min_dot {
+            min_dot = -dk
+            inc_ax = k
+            inc_sign = -1.0
+        }
+    }
+
+    let iu_idx: u64 = (inc_ax + 1u64) % 3u64
+    let iv_idx: u64 = (inc_ax + 2u64) % 3u64
+    let inc_face_c: EcVec3 = ec_v3_add(
+        inc_obb.center,
+        ec_v3_scale(ec_mat3_col(inc_obb.rot, inc_ax), inc_sign * ec_obb_ext(inc_obb, inc_ax)),
+    )
+    let iu_vec: EcVec3 = ec_v3_scale(ec_mat3_col(inc_obb.rot, iu_idx), ec_obb_ext(inc_obb, iu_idx))
+    let iv_vec: EcVec3 = ec_v3_scale(ec_mat3_col(inc_obb.rot, iv_idx), ec_obb_ext(inc_obb, iv_idx))
+    let inc_face_tag: u32 = (inc_ax.to_u32() << 1u32) | (if inc_sign > 0.0 { 1u32 } else { 0u32 })
+
+    let zero_cv: EcClipVert = EcClipVert { pt: ec_v3_zero(), feat: 0u32 }
+    let poly_a: [EcClipVert; 8] = [zero_cv; 8]
+    let poly_b: [EcClipVert; 8] = [zero_cv; 8]
+    poly_a[0] = EcClipVert {
+        pt: ec_v3_add(ec_v3_add(inc_face_c, iu_vec), iv_vec),
+        feat: (inc_face_tag << 2u32) | 0u32,
+    }
+    poly_a[1] = EcClipVert {
+        pt: ec_v3_add(ec_v3_sub(inc_face_c, iu_vec), iv_vec),
+        feat: (inc_face_tag << 2u32) | 1u32,
+    }
+    poly_a[2] = EcClipVert {
+        pt: ec_v3_sub(ec_v3_sub(inc_face_c, iu_vec), iv_vec),
+        feat: (inc_face_tag << 2u32) | 2u32,
+    }
+    poly_a[3] = EcClipVert {
+        pt: ec_v3_sub(ec_v3_add(inc_face_c, iu_vec), iv_vec),
+        feat: (inc_face_tag << 2u32) | 3u32,
+    }
+
+    // Clip incident quad against the 4 side planes of the reference face
+    let cu: f64 = ec_v3_dot(ref_face_c, u_ref)
+    let cv: f64 = ec_v3_dot(ref_face_c, v_ref)
+    let n1: u64 = ec_clip_poly_plane(poly_a, 4u64, u_ref, cu + eu_ref, 1u32, mut poly_b)
+    let n2: u64 = ec_clip_poly_plane(poly_b, n1, ec_v3_neg(u_ref), -cu + eu_ref, 2u32, mut poly_a)
+    let n3: u64 = ec_clip_poly_plane(poly_a, n2, v_ref, cv + ev_ref, 3u32, mut poly_b)
+    let n4: u64 = ec_clip_poly_plane(poly_b, n3, ec_v3_neg(v_ref), -cv + ev_ref, 4u32, mut poly_a)
+
+    let kept_pts: [EcVec3; 8] = [ec_v3_zero(); 8]
+    let kept_pens: [f64; 8] = [0.0; 8]
+    let kept_feats: [u32; 8] = [0u32; 8]
+    let kept_n: u64 = 0u64
+    let ref_plane_d: f64 = ec_v3_dot(ref_face_c, n_ref)
+    let axis_prefix: u32 = best_face_axis.to_u32() << 16u32
+
+    for k in 0u64..n4 {
+        let pt: EcVec3 = poly_a[k].pt
+        let pen: f64 = ref_plane_d - ec_v3_dot(pt, n_ref)
+        if pen >= -1.0e-5 {
+            let clamped_pen: f64 = ec_max(0.0, pen)
+            // Exact symmetric midpoint between reference face and incident face
+            kept_pts[kept_n] = ec_v3_add(pt, ec_v3_scale(n_ref, 0.5 * clamped_pen))
+            kept_pens[kept_n] = clamped_pen
+            kept_feats[kept_n] = axis_prefix | (poly_a[k].feat & 0xFFFFu32)
+            kept_n += 1u64
+        }
+    }
+
+    if kept_n == 0u64 {
+        // Grazing fallback when clipping tolerance misses a sub-micron corner
+        let a_center: EcVec3 = if ref_is_a { ref_obb.center } else { inc_obb.center }
+        let ra: f64 = if ref_is_a { ec_obb_proj_radius(ref_obb, n_ab) } else { ec_obb_proj_radius(inc_obb, n_ab) }
+        let rb: f64 = if ref_is_a { ec_obb_proj_radius(inc_obb, n_ab) } else { ec_obb_proj_radius(ref_obb, n_ab) }
+        let p_mid: EcVec3 = ec_v3_add(
+            a_center,
+            ec_v3_add(ec_v3_scale(d, 0.5), ec_v3_scale(n_ab, 0.5 * (ra - rb))),
+        )
+        let hp: f64 = 0.5 * best_face_pen
+        out.count = 1u32
+        out.axis_idx = best_face_axis
+        out.kind = if ref_is_a { EC_CONTACT_FACE_A } else { EC_CONTACT_FACE_B }
+        out.normal = n_ab
+        out.max_pen = best_face_pen
+        out.pts[0] = EcManifoldPoint {
+            point: p_mid,
+            point_a: ec_v3_add(p_mid, ec_v3_scale(n_ab, hp)),
+            point_b: ec_v3_sub(p_mid, ec_v3_scale(n_ab, hp)),
+            penetration: best_face_pen,
+            feat_id: axis_prefix | 0xFFFFu32,
+        }
+        out.patch_radius = 0.05
+        return
+    }
+
+    out.axis_idx = best_face_axis
+    out.kind = if ref_is_a { EC_CONTACT_FACE_A } else { EC_CONTACT_FACE_B }
+    out.normal = n_ab
+
+    let max_p: f64 = 0.0
+    if kept_n <= 4u64 {
+        out.count = kept_n.to_u32()
+        for k in 0u64..kept_n {
+            let p_mid: EcVec3 = kept_pts[k]
+            let pen: f64 = kept_pens[k]
+            let hp: f64 = 0.5 * pen
+            if pen > max_p { max_p = pen }
+            out.pts[k] = EcManifoldPoint {
+                point: p_mid,
+                point_a: ec_v3_add(p_mid, ec_v3_scale(n_ab, hp)),
+                point_b: ec_v3_sub(p_mid, ec_v3_scale(n_ab, hp)),
+                penetration: pen,
+                feat_id: kept_feats[k],
+            }
+        }
+    } else {
+        let sel: [u64; 4] = ec_select_4_manifold_indices(kept_pts, kept_pens, kept_n, n_ref)
+        out.count = 4u32
+        for s in 0u64..4u64 {
+            let idx: u64 = sel[s]
+            let p_mid: EcVec3 = kept_pts[idx]
+            let pen: f64 = kept_pens[idx]
+            let hp: f64 = 0.5 * pen
+            if pen > max_p { max_p = pen }
+            out.pts[s] = EcManifoldPoint {
+                point: p_mid,
+                point_a: ec_v3_add(p_mid, ec_v3_scale(n_ab, hp)),
+                point_b: ec_v3_sub(p_mid, ec_v3_scale(n_ab, hp)),
+                penetration: pen,
+                feat_id: kept_feats[idx],
+            }
+        }
+    }
+    out.max_pen = max_p
+    out.patch_radius = ec_manifold_patch_radius(out)
+}
+
+/// Convenience wrapper returning an owned `EcManifold`.
+pub fn ec_sat_obb_obb(a: EcObb, b: EcObb) -> EcManifold {
+    let m: EcManifold = ec_manifold_empty()
+    let _hit: bool = ec_sat_obb_obb_into(a, b, mut m)
+    m
+}
+
+// ----------------------------------------------------------------------------
+// Compound Rigid Bodies: Exact Parallel Axis Theorem + Binary Local BVH
+// ----------------------------------------------------------------------------
+
+/// A welded LEGO sub-brick inside a compound rigid body.
+pub struct EcSubBrick {
+    pub local_pos: EcVec3
+    pub local_rot: EcQuat
+    pub local_mat: EcMat3
+    pub hx: f64
+    pub hy: f64
+    pub hz: f64
+    pub mass: f64
+    pub sub_id: u32
+}
+
+/// Binary BVH node in compound body local space.
+@derive(Copy)
+pub struct EcBvhNode {
+    pub min_p: EcVec3
+    pub max_p: EcVec3
+    pub left: i32
+    pub right: i32
+}
+
+/// Exact analytical mass properties of a compound rigid body.
+pub struct EcCompoundMassProps {
+    pub total_mass: f64
+    pub com: EcVec3
+    pub inertia_body: EcSymMat3
+    pub inv_inertia_body: EcSymMat3
+    pub bound_radius: f64
+    pub local_min: EcVec3
+    pub local_max: EcVec3
+}
+
+/// Create a sub-brick descriptor before COM-centering.
+pub fn ec_sub_brick(
+    pos: EcVec3,
+    rot: EcQuat,
+    hx: f64,
+    hy: f64,
+    hz: f64,
+    mass: f64,
+    sub_id: u32,
+) -> EcSubBrick {
+    let qn: EcQuat = ec_quat_norm(rot)
+    EcSubBrick {
+        local_pos: pos,
+        local_rot: qn,
+        local_mat: ec_mat3_from_quat(qn),
+        hx,
+        hy,
+        hz,
+        mass,
+        sub_id,
+    }
+}
+
+@inline(always)
+priv fn ec_sub_brick_local_aabb(b: EcSubBrick) -> EcAabb {
+    let ar: EcMat3 = ec_mat3_abs(b.local_mat)
+    let h: EcVec3 = ec_mat3_mul_v3(ar, ec_vec3(b.hx, b.hy, b.hz))
+    EcAabb {
+        min_p: ec_v3_sub(b.local_pos, h),
+        max_p: ec_v3_add(b.local_pos, h),
+    }
+}
+
+/// Exact solid cuboid inertia tensor in its principal frame:
+/// `I_xx = (m/3)*(hy^2 + hz^2)`, etc. (since full lengths are `2*hx, 2*hy, 2*hz`).
+@inline(always)
+pub fn ec_box_inertia(mass: f64, hx: f64, hy: f64, hz: f64) -> EcSymMat3 {
+    let k: f64 = mass / 3.0
+    ec_sym3_diag(k * (hy * hy + hz * hz), k * (hx * hx + hz * hz), k * (hx * hx + hy * hy))
+}
+
+/// Computes exact `M = sum(m_i)`, `COM = sum(m_i * p_i) / M`, shifts all sub-bricks
+/// into exact COM-centered body coordinates `r_i = p_i - COM`, and computes the
+/// exact full symmetric 3x3 inertia tensor via the Parallel Axis Theorem:
+///   `I = sum( R_i * I_local_i * R_i^T + m_i * (||r_i||^2 * I_3 - r_i (x) r_i) )`
+/// plus exact analytical 3x3 inverse `I^-1`.
+pub fn ec_compute_compound_mass_props(mut bricks: Vec<EcSubBrick>) -> EcCompoundMassProps {
+    let n: u64 = bricks.len()
+    if n == 0u64 {
+        return EcCompoundMassProps {
+            total_mass: 0.0,
+            com: ec_v3_zero(),
+            inertia_body: ec_sym3_zero(),
+            inv_inertia_body: ec_sym3_zero(),
+            bound_radius: 0.0,
+            local_min: ec_v3_zero(),
+            local_max: ec_v3_zero(),
+        }
+    }
+
+    let total_mass: f64 = 0.0
+    let weighted_pos: EcVec3 = ec_v3_zero()
+    for i in 0u64..n {
+        let m: f64 = ec_max(1.0e-9, bricks[i].mass)
+        total_mass += m
+        weighted_pos = ec_v3_add(weighted_pos, ec_v3_scale(bricks[i].local_pos, m))
+    }
+    let com: EcVec3 = ec_v3_scale(weighted_pos, 1.0 / total_mass)
+
+    let inertia: EcSymMat3 = ec_sym3_zero()
+    let lmin: EcVec3 = ec_vec3(1.0e30, 1.0e30, 1.0e30)
+    let lmax: EcVec3 = ec_vec3(-1.0e30, -1.0e30, -1.0e30)
+    let max_rad: f64 = 0.0
+
+    for i in 0u64..n {
+        let r: EcVec3 = ec_v3_sub(bricks[i].local_pos, com)
+        bricks[i].local_pos = r
+        let m: f64 = ec_max(1.0e-9, bricks[i].mass)
+        let hx: f64 = bricks[i].hx
+        let hy: f64 = bricks[i].hy
+        let hz: f64 = bricks[i].hz
+
+        // 1. Sub-brick local principal inertia rotated into compound body frame
+        let i_loc: EcSymMat3 = ec_box_inertia(m, hx, hy, hz)
+        let i_rot: EcSymMat3 = ec_sym3_congruence(bricks[i].local_mat, i_loc)
+
+        // 2. Parallel Axis Theorem: m * (||r||^2 I_3 - r (x) r)
+        let i_pat: EcSymMat3 = EcSymMat3 {
+            xx: m * (r.y * r.y + r.z * r.z),
+            yy: m * (r.x * r.x + r.z * r.z),
+            zz: m * (r.x * r.x + r.y * r.y),
+            xy: -m * (r.x * r.y),
+            xz: -m * (r.x * r.z),
+            yz: -m * (r.y * r.z),
+        }
+        inertia = ec_sym3_add(inertia, ec_sym3_add(i_rot, i_pat))
+
+        let ab: EcAabb = ec_sub_brick_local_aabb(bricks[i])
+        lmin = ec_v3_min(lmin, ab.min_p)
+        lmax = ec_v3_max(lmax, ab.max_p)
+        let rad: f64 = ec_v3_len(r) + std.f64.sqrt(hx * hx + hy * hy + hz * hz)
+        if rad > max_rad { max_rad = rad }
+    }
+
+    let inv_inertia: EcSymMat3 = ec_sym3_invert(inertia)
+    EcCompoundMassProps {
+        total_mass,
+        com,
+        inertia_body: inertia,
+        inv_inertia_body: inv_inertia,
+        bound_radius: max_rad,
+        local_min: lmin,
+        local_max: lmax,
+    }
+}
+
+priv fn ec_bvh_build_rec(
+    bricks: Vec<EcSubBrick>,
+    mut indices: Vec<u32>,
+    start: u64,
+    count: u64,
+    mut nodes: Vec<EcBvhNode>,
+) -> i32 {
+    let node_idx: i32 = nodes.len().to_i32()
+    let bmin: EcVec3 = ec_vec3(1.0e30, 1.0e30, 1.0e30)
+    let bmax: EcVec3 = ec_vec3(-1.0e30, -1.0e30, -1.0e30)
+    let cmin: EcVec3 = ec_vec3(1.0e30, 1.0e30, 1.0e30)
+    let cmax: EcVec3 = ec_vec3(-1.0e30, -1.0e30, -1.0e30)
+
+    for k in start..(start + count) {
+        let bi: u64 = indices[k].to_u64()
+        let ab: EcAabb = ec_sub_brick_local_aabb(bricks[bi])
+        bmin = ec_v3_min(bmin, ab.min_p)
+        bmax = ec_v3_max(bmax, ab.max_p)
+        cmin = ec_v3_min(cmin, bricks[bi].local_pos)
+        cmax = ec_v3_max(cmax, bricks[bi].local_pos)
+    }
+
+    if count <= 2u64 {
+        nodes.push(EcBvhNode {
+            min_p: bmin,
+            max_p: bmax,
+            left: -(start.to_i32() + 1),
+            right: count.to_i32(),
+        })
+        return node_idx
+    }
+
+    let ext: EcVec3 = ec_v3_sub(cmax, cmin)
+    let split_axis: u32 = if ext.x >= ext.y && ext.x >= ext.z {
+        0u32
+    } else if ext.y >= ext.z {
+        1u32
+    } else {
+        2u32
+    }
+    let mid_val: f64 = if split_axis == 0u32 {
+        0.5 * (cmin.x + cmax.x)
+    } else if split_axis == 1u32 {
+        0.5 * (cmin.y + cmax.y)
+    } else {
+        0.5 * (cmin.z + cmax.z)
+    }
+
+    let left_end: u64 = start
+    for k in start..(start + count) {
+        let p: EcVec3 = bricks[indices[k].to_u64()].local_pos
+        let coord: f64 = if split_axis == 0u32 { p.x } else if split_axis == 1u32 { p.y } else { p.z }
+        if coord < mid_val {
+            let tmp: u32 = indices[left_end]
+            indices[left_end] = indices[k]
+            indices[k] = tmp
+            left_end += 1u64
+        }
+    }
+
+    let left_count: u64 = left_end - start
+    if left_count == 0u64 || left_count == count {
+        left_count = count / 2u64
+    }
+
+    nodes.push(EcBvhNode { min_p: bmin, max_p: bmax, left: 0, right: 0 })
+    let lchild: i32 = ec_bvh_build_rec(bricks, mut indices, start, left_count, mut nodes)
+    let rchild: i32 = ec_bvh_build_rec(bricks, mut indices, start + left_count, count - left_count, mut nodes)
+    nodes[node_idx.to_u64()].left = lchild
+    nodes[node_idx.to_u64()].right = rchild
+    node_idx
+}
+
+priv fn ec_build_compound_bvh(
+    bricks: Vec<EcSubBrick>,
+    mut indices: Vec<u32>,
+    mut nodes: Vec<EcBvhNode>,
+) {
+    indices.clear()
+    nodes.clear()
+    let n: u64 = bricks.len()
+    if n == 0u64 { return }
+    for i in 0u64..n {
+        indices.push(i.to_u32())
+    }
+    let _root: i32 = ec_bvh_build_rec(bricks, mut indices, 0u64, n, mut nodes)
+}
+
+@inline(always)
+priv fn ec_transform_local_aabb(
+    pos: EcVec3,
+    rot: EcMat3,
+    abs_rot: EcMat3,
+    lmin: EcVec3,
+    lmax: EcVec3,
+) -> EcAabb {
+    let lc: EcVec3 = ec_v3_scale(ec_v3_add(lmin, lmax), 0.5)
+    let lh: EcVec3 = ec_v3_scale(ec_v3_sub(lmax, lmin), 0.5)
+    let wc: EcVec3 = ec_v3_add(pos, ec_mat3_mul_v3(rot, lc))
+    let wh: EcVec3 = ec_mat3_mul_v3(abs_rot, lh)
+    EcAabb {
+        min_p: ec_v3_sub(wc, wh),
+        max_p: ec_v3_add(wc, wh),
+    }
+}
+
+@inline(always)
+priv fn ec_aabb_overlaps(a: EcAabb, b: EcAabb) -> bool {
+    a.min_p.x <= b.max_p.x && a.max_p.x >= b.min_p.x
+        && a.min_p.y <= b.max_p.y && a.max_p.y >= b.min_p.y
+        && a.min_p.z <= b.max_p.z && a.max_p.z >= b.min_p.z
+}
+
+@inline(always)
+priv fn ec_aabb_volume_proxy(a: EcAabb) -> f64 {
+    let d: EcVec3 = ec_v3_sub(a.max_p, a.min_p)
+    d.x + d.y + d.z
+}
+
+// ----------------------------------------------------------------------------
+// Rigid Body & Contact Solver Data Structures
+// ----------------------------------------------------------------------------
+
+/// A single brick or multi-brick compound rigid body with full 3x3 inertia.
+pub struct EcRigidBody {
+    pub pos: EcVec3
+    pub quat: EcQuat
+    pub rot: EcMat3
+    pub abs_rot: EcMat3
+
+    pub vel: EcVec3
+    pub ang_vel: EcVec3
+    pub force: EcVec3
+    pub torque: EcVec3
+
+    pub mass: f64
+    pub inv_mass: f64
+    pub inertia_body: EcSymMat3
+    pub inv_inertia_body: EcSymMat3
+    pub inv_inertia_world: EcSymMat3
+    pub com_offset_raw: EcVec3
+
+    pub is_single_box: bool
+    pub hx: f64
+    pub hy: f64
+    pub hz: f64
+    pub sub_bricks: Vec<EcSubBrick>
+    pub bvh_indices: Vec<u32>
+    pub bvh_nodes: Vec<EcBvhNode>
+    pub local_min: EcVec3
+    pub local_max: EcVec3
+    pub aabb_min: EcVec3
+    pub aabb_max: EcVec3
+
+    pub mu_s: f64
+    pub mu_k: f64
+    pub restitution: f64
+    pub restitution_thresh: f64
+    pub mu_twist: f64
+    pub mu_roll: f64
+    pub lin_damping: f64
+    pub ang_damping: f64
+
+    pub active: bool
+    pub is_static: bool
+    pub asleep: bool
+    pub can_sleep: bool
+    pub sleep_timer: f64
+    pub tag: u32
+}
+
+/// Active contact constraint solved in the SSOR-PGS & NGS loops.
+pub struct EcSolverContact {
+    pub body_a: i32
+    pub body_b: i32
+    pub sub_a: u32
+    pub sub_b: u32
+    pub feat_id: u32
+    pub ref_is_a: bool
+
+    pub point: EcVec3
+    pub r_a: EcVec3
+    pub r_b: EcVec3
+    pub local_pa: EcVec3
+    pub local_pb: EcVec3
+    pub local_n_ref: EcVec3
+
+    pub normal: EcVec3
+    pub t1: EcVec3
+    pub t2: EcVec3
+    pub penetration: f64
+    pub patch_radius: f64
+
+    pub eff_mass_n: f64
+    pub mt11: f64
+    pub mt22: f64
+    pub mt12: f64
+    pub eff_mass_twist: f64
+    pub eff_mass_roll1: f64
+    pub eff_mass_roll2: f64
+
+    pub mu_s: f64
+    pub mu_k: f64
+    pub mu_twist: f64
+    pub mu_roll: f64
+    pub target_vn: f64
+
+    pub jn: f64
+    pub jt1: f64
+    pub jt2: f64
+    pub j_twist: f64
+    pub j_roll1: f64
+    pub j_roll2: f64
+    pub is_sliding: bool
+    pub vn_post: f64
+}
+
+/// Persistent warm-start cache slot (open-addressed hash table).
+priv struct EcWarmEntry {
+    pub key_lo: u64
+    pub key_hi: u64
+    pub stamp: u64
+    pub point: EcVec3
+    pub jn: f64
+    pub jt1: f64
+    pub jt2: f64
+    pub j_twist: f64
+    pub j_roll1: f64
+    pub j_roll2: f64
+    pub t1: EcVec3
+    pub t2: EcVec3
+    pub is_sliding: bool
+}
+
+/// Per-step telemetry returned by `ec_world_step`.
+@derive(Copy)
+pub struct EcStepStats {
+    pub broadphase_pairs: u32
+    pub sat_queries: u32
+    pub active_contacts: u32
+    pub warm_hits: u32
+    pub max_penetration: f64
+    pub awake_bodies: u32
+    pub sleeping_bodies: u32
+    pub nan_count: u32
+}
+
+/// Exact momentum & energy conservation snapshot.
+@derive(Copy)
+pub struct EcMomentumSnapshot {
+    pub linear_p: EcVec3
+    pub angular_l: EcVec3
+    pub kinetic_energy: f64
+    pub nan_count: u32
+}
+
+/// Complete rigid-body & compound-chunk contact physics world.
+pub struct EcContactWorld {
+    pub bodies: Vec<EcRigidBody>
+    pub gravity: EcVec3
+    pub substeps: u32
+    pub vel_iters: u32
+    pub pos_iters: u32
+    pub pos_slop: f64
+    pub pos_beta: f64
+    pub pos_max_corr: f64
+    pub warm_start_enabled: bool
+    pub sleep_enabled: bool
+    pub enable_twist_friction: bool
+    pub enable_roll_friction: bool
+    pub step_count: u64
+
+    pub contacts: Vec<EcSolverContact>
+    priv sap_order: Vec<u32>
+    priv warm_table: Vec<EcWarmEntry>
+    priv uf_parent: Vec<i32>
+    priv island_sleep_ok: Vec<bool>
+    priv island_has_dyn: Vec<bool>
+    priv ngs_span_starts: Vec<u64>
+    priv ngs_span_ends: Vec<u64>
+    priv ngs_span_y: Vec<f64>
+}
+
+priv fn ec_warm_entry_empty() -> EcWarmEntry {
+    EcWarmEntry {
+        key_lo: 0u64,
+        key_hi: 0u64,
+        stamp: 0u64,
+        point: ec_v3_zero(),
+        jn: 0.0,
+        jt1: 0.0,
+        jt2: 0.0,
+        j_twist: 0.0,
+        j_roll1: 0.0,
+        j_roll2: 0.0,
+        t1: ec_v3_zero(),
+        t2: ec_v3_zero(),
+        is_sliding: false,
+    }
+}
+
+priv fn ec_warm_table_new(cap: u64) -> Vec<EcWarmEntry> {
+    let t: Vec<EcWarmEntry> = Vec.with_capacity<EcWarmEntry>(cap)
+    for _i in 0u64..cap {
+        t.push(ec_warm_entry_empty())
+    }
+    t
+}
+
+/// Construct a new exact-contacts physics world with ABS plastic defaults
+/// and 4-substep Temporal Gauss-Seidel (TGS) integration for crisp stacks.
+pub fn ec_world_new() -> EcContactWorld {
+    let warm_cap: u64 = 4096u64
+    EcContactWorld {
+        bodies: Vec.new<EcRigidBody>(),
+        gravity: ec_vec3(0.0, -EC_DEFAULT_GRAVITY, 0.0),
+        substeps: 4u32,
+        vel_iters: 32u32,
+        pos_iters: 8u32,
+        pos_slop: EC_POS_SLOP,
+        pos_beta: EC_POS_BETA,
+        pos_max_corr: EC_POS_MAX_CORR,
+        warm_start_enabled: true,
+        sleep_enabled: true,
+        enable_twist_friction: true,
+        enable_roll_friction: true,
+        step_count: 0u64,
+        contacts: Vec.with_capacity<EcSolverContact>(512u64),
+        sap_order: Vec.new<u32>(),
+        warm_table: ec_warm_table_new(warm_cap),
+        uf_parent: Vec.new<i32>(),
+        island_sleep_ok: Vec.new<bool>(),
+        island_has_dyn: Vec.new<bool>(),
+        ngs_span_starts: Vec.with_capacity<u64>(128u64),
+        ngs_span_ends: Vec.with_capacity<u64>(128u64),
+        ngs_span_y: Vec.with_capacity<f64>(128u64),
+    }
+}
+
+@inline(always)
+priv fn ec_body_is_movable(b: EcRigidBody) -> bool {
+    b.active && !b.is_static && b.inv_mass > 0.0
+}
+
+priv fn ec_body_refresh_derived(mut b: EcRigidBody) {
+    b.quat = ec_quat_norm(b.quat)
+    b.rot = ec_mat3_from_quat(b.quat)
+    b.abs_rot = ec_mat3_abs(b.rot)
+    if ec_body_is_movable(b) {
+        b.inv_inertia_world = ec_sym3_congruence(b.rot, b.inv_inertia_body)
+    } else {
+        b.inv_inertia_world = ec_sym3_zero()
+    }
+    let ab: EcAabb = ec_transform_local_aabb(b.pos, b.rot, b.abs_rot, b.local_min, b.local_max)
+    let pad: EcVec3 = ec_vec3(EC_AABB_PAD, EC_AABB_PAD, EC_AABB_PAD)
+    b.aabb_min = ec_v3_sub(ab.min_p, pad)
+    b.aabb_max = ec_v3_add(ab.max_p, pad)
+}
+
+/// Add a single-brick OBB rigid body (`mass <= 0.0` or `is_static` makes it static).
+pub fn ec_world_add_box(
+    mut w: EcContactWorld,
+    pos: EcVec3,
+    quat: EcQuat,
+    hx: f64,
+    hy: f64,
+    hz: f64,
+    mass: f64,
+    is_static: bool,
+) -> i32 {
+    let idx: u64 = w.bodies.len()
+    let static_flag: bool = is_static || mass <= 0.0
+    let inv_m: f64 = if static_flag { 0.0 } else { 1.0 / mass }
+    let i_body: EcSymMat3 = if static_flag { ec_sym3_zero() } else { ec_box_inertia(mass, hx, hy, hz) }
+    let inv_i_body: EcSymMat3 = if static_flag { ec_sym3_zero() } else { ec_sym3_invert(i_body) }
+    let b: EcRigidBody = EcRigidBody {
+        pos,
+        quat: ec_quat_norm(quat),
+        rot: ec_mat3_id(),
+        abs_rot: ec_mat3_id(),
+        vel: ec_v3_zero(),
+        ang_vel: ec_v3_zero(),
+        force: ec_v3_zero(),
+        torque: ec_v3_zero(),
+        mass: if static_flag { 0.0 } else { mass },
+        inv_mass: inv_m,
+        inertia_body: i_body,
+        inv_inertia_body: inv_i_body,
+        inv_inertia_world: ec_sym3_zero(),
+        com_offset_raw: ec_v3_zero(),
+        is_single_box: true,
+        hx,
+        hy,
+        hz,
+        sub_bricks: Vec.new<EcSubBrick>(),
+        bvh_indices: Vec.new<u32>(),
+        bvh_nodes: Vec.new<EcBvhNode>(),
+        local_min: ec_vec3(-hx, -hy, -hz),
+        local_max: ec_vec3(hx, hy, hz),
+        aabb_min: ec_v3_zero(),
+        aabb_max: ec_v3_zero(),
+        mu_s: EC_ABS_MU_STATIC,
+        mu_k: EC_ABS_MU_KINETIC,
+        restitution: EC_ABS_RESTITUTION,
+        restitution_thresh: EC_ABS_RESTITUTION_THRESH,
+        mu_twist: EC_ABS_MU_TWIST,
+        mu_roll: EC_ABS_MU_ROLL,
+        lin_damping: 0.0,
+        ang_damping: 0.0,
+        active: true,
+        is_static: static_flag,
+        asleep: false,
+        can_sleep: !static_flag,
+        sleep_timer: 0.0,
+        tag: 0u32,
+    }
+    ec_body_refresh_derived(mut b)
+    w.bodies.push(move b)
+    w.sap_order.push(idx.to_u32())
+    idx.to_i32()
+}
+
+/// Add a multi-brick compound rigid body. Automatically computes exact total mass,
+/// exact COM (shifting sub-bricks to COM frame and placing body COM at `world_origin + R*com`),
+/// exact full symmetric 3x3 inertia tensor (Parallel Axis Theorem), exact 3x3 inverse,
+/// and a local binary BVH for fast sub-brick collision.
+pub fn ec_world_add_compound(
+    mut w: EcContactWorld,
+    world_origin: EcVec3,
+    quat: EcQuat,
+    move raw_bricks: Vec<EcSubBrick>,
+    is_static: bool,
+) -> i32 {
+    let idx: u64 = w.bodies.len()
+    let bricks: Vec<EcSubBrick> = move raw_bricks
+    let props: EcCompoundMassProps = ec_compute_compound_mass_props(mut bricks)
+    let qn: EcQuat = ec_quat_norm(quat)
+    let r_init: EcMat3 = ec_mat3_from_quat(qn)
+    // Place the rigid body's world position at the true world-space COM
+    let world_com: EcVec3 = ec_v3_add(world_origin, ec_mat3_mul_v3(r_init, props.com))
+
+    let bvh_indices: Vec<u32> = Vec.new<u32>()
+    let bvh_nodes: Vec<EcBvhNode> = Vec.new<EcBvhNode>()
+    ec_build_compound_bvh(bricks, mut bvh_indices, mut bvh_nodes)
+
+    let static_flag: bool = is_static || props.total_mass <= 0.0
+    let inv_m: f64 = if static_flag { 0.0 } else { 1.0 / props.total_mass }
+    let i_body: EcSymMat3 = if static_flag { ec_sym3_zero() } else { props.inertia_body }
+    let inv_i_body: EcSymMat3 = if static_flag { ec_sym3_zero() } else { props.inv_inertia_body }
+
+    let single_flag: bool = bricks.len() == 1u64
+        && ec_v3_len_sq(bricks[0].local_pos) < 1.0e-18
+        && ec_abs(bricks[0].local_rot.w) > 0.999999
+    let hx0: f64 = if single_flag { bricks[0].hx } else { 0.0 }
+    let hy0: f64 = if single_flag { bricks[0].hy } else { 0.0 }
+    let hz0: f64 = if single_flag { bricks[0].hz } else { 0.0 }
+
+    let b: EcRigidBody = EcRigidBody {
+        pos: world_com,
+        quat: qn,
+        rot: ec_mat3_clone(r_init),
+        abs_rot: ec_mat3_abs(r_init),
+        vel: ec_v3_zero(),
+        ang_vel: ec_v3_zero(),
+        force: ec_v3_zero(),
+        torque: ec_v3_zero(),
+        mass: if static_flag { 0.0 } else { props.total_mass },
+        inv_mass: inv_m,
+        inertia_body: i_body,
+        inv_inertia_body: inv_i_body,
+        inv_inertia_world: ec_sym3_zero(),
+        com_offset_raw: props.com,
+        is_single_box: single_flag,
+        hx: hx0,
+        hy: hy0,
+        hz: hz0,
+        sub_bricks: move bricks,
+        bvh_indices: move bvh_indices,
+        bvh_nodes: move bvh_nodes,
+        local_min: props.local_min,
+        local_max: props.local_max,
+        aabb_min: ec_v3_zero(),
+        aabb_max: ec_v3_zero(),
+        mu_s: EC_ABS_MU_STATIC,
+        mu_k: EC_ABS_MU_KINETIC,
+        restitution: EC_ABS_RESTITUTION,
+        restitution_thresh: EC_ABS_RESTITUTION_THRESH,
+        mu_twist: EC_ABS_MU_TWIST,
+        mu_roll: EC_ABS_MU_ROLL,
+        lin_damping: 0.0,
+        ang_damping: 0.0,
+        active: true,
+        is_static: static_flag,
+        asleep: false,
+        can_sleep: !static_flag,
+        sleep_timer: 0.0,
+        tag: 0u32,
+    }
+    ec_body_refresh_derived(mut b)
+    w.bodies.push(move b)
+    w.sap_order.push(idx.to_u32())
+    idx.to_i32()
+}
+
+/// Configure material friction and restitution properties on a body.
+pub fn ec_world_set_material(
+    mut w: EcContactWorld,
+    idx: i32,
+    mu_s: f64,
+    mu_k: f64,
+    restitution: f64,
+    restitution_thresh: f64,
+    mu_twist: f64,
+    mu_roll: f64,
+) {
+    if idx < 0 || idx.to_u64() >= w.bodies.len() { return }
+    let i: u64 = idx.to_u64()
+    w.bodies[i].mu_s = mu_s
+    w.bodies[i].mu_k = mu_k
+    w.bodies[i].restitution = restitution
+    w.bodies[i].restitution_thresh = restitution_thresh
+    w.bodies[i].mu_twist = mu_twist
+    w.bodies[i].mu_roll = mu_roll
+}
+
+/// Wake a sleeping dynamic body cleanly.
+pub fn ec_world_wake_body(mut w: EcContactWorld, idx: i32) {
+    if idx < 0 || idx.to_u64() >= w.bodies.len() { return }
+    let i: u64 = idx.to_u64()
+    if !w.bodies[i].active || w.bodies[i].is_static { return }
+    w.bodies[i].asleep = false
+    w.bodies[i].sleep_timer = 0.0
+}
+
+/// Apply an instantaneous impulse at world lever arm `lever_r = point - body.pos`.
+pub fn ec_world_apply_impulse(mut w: EcContactWorld, idx: i32, imp: EcVec3, lever_r: EcVec3) {
+    if idx < 0 || idx.to_u64() >= w.bodies.len() { return }
+    let i: u64 = idx.to_u64()
+    if !ec_body_is_movable(w.bodies[i]) { return }
+    let inv_m: f64 = w.bodies[i].inv_mass
+    let inv_i: EcSymMat3 = w.bodies[i].inv_inertia_world
+    let dw: EcVec3 = ec_sym3_mul_v3(inv_i, ec_v3_cross(lever_r, imp))
+    w.bodies[i].vel = ec_v3_add(w.bodies[i].vel, ec_v3_scale(imp, inv_m))
+    w.bodies[i].ang_vel = ec_v3_add(w.bodies[i].ang_vel, dw)
+    if w.bodies[i].asleep {
+        w.bodies[i].asleep = false
+        w.bodies[i].sleep_timer = 0.0
+    }
+}
+
+/// Get world-space OBB of a single-box body or specific sub-brick of a compound body.
+pub fn ec_world_body_obb(w: EcContactWorld, body_idx: u64, sub_idx: u64) -> EcObb {
+    let pos: EcVec3 = w.bodies[body_idx].pos
+    let rot: EcMat3 = ec_mat3_clone(w.bodies[body_idx].rot)
+    if w.bodies[body_idx].is_single_box || w.bodies[body_idx].sub_bricks.len() == 0u64 {
+        return EcObb {
+            center: pos,
+            rot,
+            hx: w.bodies[body_idx].hx,
+            hy: w.bodies[body_idx].hy,
+            hz: w.bodies[body_idx].hz,
+        }
+    }
+    let sb_pos: EcVec3 = w.bodies[body_idx].sub_bricks[sub_idx].local_pos
+    let sb_hx: f64 = w.bodies[body_idx].sub_bricks[sub_idx].hx
+    let sb_hy: f64 = w.bodies[body_idx].sub_bricks[sub_idx].hy
+    let sb_hz: f64 = w.bodies[body_idx].sub_bricks[sub_idx].hz
+    EcObb {
+        center: ec_v3_add(pos, ec_mat3_mul_v3(rot, sb_pos)),
+        rot: ec_mat3_mul(rot, w.bodies[body_idx].sub_bricks[sub_idx].local_mat),
+        hx: sb_hx,
+        hy: sb_hy,
+        hz: sb_hz,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Warm-Start Hash Cache (Zero Per-Step Allocation)
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@inline(always)
+priv fn ec_warm_hash(key_lo: u64, key_hi: u64) -> u64 {
+    let h: u64 = (key_lo * 0x9E3779B97F4A7C15u64) ^ (key_hi * 0xBF58476D1CE4E5B9u64)
+    h = (h ^ (h >> 30u64)) * 0x94D049BB133111EBu64
+    h ^ (h >> 31u64)
+}
+
+@inline(always)
+priv fn ec_warm_keys(ba: i32, bb: i32, sa: u32, sb: u32, feat: u32) -> (u64, u64) {
+    let klo: u64 = (ba.to_u64() << 32u64) | (bb.to_u64() & 0xFFFFFFFFu64)
+    let khi: u64 = (sa.to_u64() << 44u64) | ((sb.to_u64() & 0xFFFFFu64) << 24u64)
+        | (feat.to_u64() & 0xFFFFFFu64)
+    (klo, khi)
+}
+
+priv fn ec_warm_lookup_slot(
+    table: Vec<EcWarmEntry>,
+    cur_step: u64,
+    klo: u64,
+    khi: u64,
+) -> i64 {
+    let cap: u64 = table.len()
+    if cap == 0u64 { return -1i64 }
+    let mask: u64 = cap - 1u64
+    let slot: u64 = ec_warm_hash(klo, khi) & mask
+    for _probe in 0u64..16u64 {
+        let st: u64 = table[slot].stamp
+        if st == 0u64 { return -1i64 }
+        if table[slot].key_lo == klo && table[slot].key_hi == khi && cur_step <= st + 2u64 {
+            return slot.to_i64()
+        }
+        slot = (slot + 1u64) & mask
+    }
+    -1i64
+}
+
+priv fn ec_warm_grow(mut table: Vec<EcWarmEntry>, cur_step: u64) {
+    let old_cap: u64 = table.len()
+    let new_cap: u64 = if old_cap == 0u64 { 4096u64 } else { old_cap * 2u64 }
+    let next: Vec<EcWarmEntry> = ec_warm_table_new(new_cap)
+    let mask: u64 = new_cap - 1u64
+    for i in 0u64..old_cap {
+        let st: u64 = table[i].stamp
+        if st == 0u64 || cur_step > st + 2u64 { continue }
+        let klo: u64 = table[i].key_lo
+        let khi: u64 = table[i].key_hi
+        let slot: u64 = ec_warm_hash(klo, khi) & mask
+        for _p in 0u64..32u64 {
+            if next[slot].stamp == 0u64 {
+                next[slot] = EcWarmEntry {
+                    key_lo: klo,
+                    key_hi: khi,
+                    stamp: st,
+                    point: table[i].point,
+                    jn: table[i].jn,
+                    jt1: table[i].jt1,
+                    jt2: table[i].jt2,
+                    j_twist: table[i].j_twist,
+                    j_roll1: table[i].j_roll1,
+                    j_roll2: table[i].j_roll2,
+                    t1: table[i].t1,
+                    t2: table[i].t2,
+                    is_sliding: table[i].is_sliding,
+                }
+                break
+            }
+            slot = (slot + 1u64) & mask
+        }
+    }
+    table = move next
+}
+
+priv fn ec_warm_store(mut table: Vec<EcWarmEntry>, move entry: EcWarmEntry) {
+    let cap: u64 = table.len()
+    if cap == 0u64 { return }
+    let mask: u64 = cap - 1u64
+    let klo: u64 = entry.key_lo
+    let khi: u64 = entry.key_hi
+    let est: u64 = entry.stamp
+    let slot: u64 = ec_warm_hash(klo, khi) & mask
+    let evict_slot: u64 = slot
+    let oldest_stamp: u64 = est + 1u64
+    for _probe in 0u64..16u64 {
+        let st: u64 = table[slot].stamp
+        if st == 0u64 || (table[slot].key_lo == klo && table[slot].key_hi == khi) {
+            table[slot] = move entry
+            return
+        }
+        if st < oldest_stamp {
+            oldest_stamp = st
+            evict_slot = slot
+        }
+        slot = (slot + 1u64) & mask
+    }
+    table[evict_slot] = move entry
+}
+
+// ----------------------------------------------------------------------------
+// Narrowphase: Emit Contacts, Deduplicate Compound Seams & Traverse BVH
+// ----------------------------------------------------------------------------
+
+@inline(always)
+priv fn ec_combine_mu(a: f64, b: f64) -> f64 {
+    std.f64.sqrt(ec_max(0.0, a * b))
+}
+
+/// Emit all points of an OBB manifold into `w.contacts`, deduplicating shared
+/// compound sub-brick seams and precomputing coupled 2D friction effective mass.
+priv fn ec_emit_manifold_contacts(
+    mut w: EcContactWorld,
+    ia: u64,
+    ib: u64,
+    sub_a: u32,
+    sub_b: u32,
+    m: EcManifold,
+    pair_contact_start: u64,
+    mut warm_hits: u32,
+) {
+    if m.count == 0u32 { return }
+    let pa_pos: EcVec3 = w.bodies[ia].pos
+    let pb_pos: EcVec3 = w.bodies[ib].pos
+    let qa: EcQuat = w.bodies[ia].quat
+    let qb: EcQuat = w.bodies[ib].quat
+    let va: EcVec3 = w.bodies[ia].vel
+    let vb: EcVec3 = w.bodies[ib].vel
+    let wa: EcVec3 = w.bodies[ia].ang_vel
+    let wb: EcVec3 = w.bodies[ib].ang_vel
+    let inv_ma: f64 = w.bodies[ia].inv_mass
+    let inv_mb: f64 = w.bodies[ib].inv_mass
+    let inv_ia: EcSymMat3 = w.bodies[ia].inv_inertia_world
+    let inv_ib: EcSymMat3 = w.bodies[ib].inv_inertia_world
+
+    let mu_s: f64 = ec_combine_mu(w.bodies[ia].mu_s, w.bodies[ib].mu_s)
+    let mu_k: f64 = ec_combine_mu(w.bodies[ia].mu_k, w.bodies[ib].mu_k)
+    let rest: f64 = ec_max(w.bodies[ia].restitution, w.bodies[ib].restitution)
+    let rest_thresh: f64 = ec_min(w.bodies[ia].restitution_thresh, w.bodies[ib].restitution_thresh)
+    let mu_tw: f64 = ec_combine_mu(w.bodies[ia].mu_twist, w.bodies[ib].mu_twist)
+    let mu_rl: f64 = ec_combine_mu(w.bodies[ia].mu_roll, w.bodies[ib].mu_roll)
+
+    let n: EcVec3 = m.normal
+    let (t1, t2): (EcVec3, EcVec3) = ec_build_tangent_basis(n)
+    let ref_is_a: bool = m.kind != EC_CONTACT_FACE_B
+    let local_n_ref: EcVec3 = if ref_is_a {
+        ec_quat_rotate_inv(qa, n)
+    } else {
+        ec_quat_rotate_inv(qb, n)
+    }
+
+    // Rotational effective mass along normal and tangents for twist & rolling friction
+    let k_ang_n: f64 = ec_v3_dot(ec_sym3_mul_v3(inv_ia, n), n)
+        + ec_v3_dot(ec_sym3_mul_v3(inv_ib, n), n)
+    let eff_m_twist: f64 = if k_ang_n > 1.0e-15 { 1.0 / k_ang_n } else { 0.0 }
+    let k_ang_t1: f64 = ec_v3_dot(ec_sym3_mul_v3(inv_ia, t1), t1)
+        + ec_v3_dot(ec_sym3_mul_v3(inv_ib, t1), t1)
+    let k_ang_t2: f64 = ec_v3_dot(ec_sym3_mul_v3(inv_ia, t2), t2)
+        + ec_v3_dot(ec_sym3_mul_v3(inv_ib, t2), t2)
+    let eff_m_roll1: f64 = if k_ang_t1 > 1.0e-15 { 1.0 / k_ang_t1 } else { 0.0 }
+    let eff_m_roll2: f64 = if k_ang_t2 > 1.0e-15 { 1.0 / k_ang_t2 } else { 0.0 }
+
+    for pi in 0u32..m.count {
+        let p_idx: u64 = pi.to_u64()
+        let mp_pt: EcVec3 = m.pts[p_idx].point
+        let mp_pa: EcVec3 = m.pts[p_idx].point_a
+        let mp_pb: EcVec3 = m.pts[p_idx].point_b
+        let mp_pen: f64 = m.pts[p_idx].penetration
+        let mp_feat: u32 = m.pts[p_idx].feat_id
+
+        // Deduplicate coincident compound sub-brick seam contacts
+        let dup_idx: i32 = -1
+        for ci in pair_contact_start..w.contacts.len() {
+            let dp: EcVec3 = ec_v3_sub(w.contacts[ci].point, mp_pt)
+            if ec_v3_len_sq(dp) < 1.0e-8 && ec_v3_dot(w.contacts[ci].normal, n) > 0.999 {
+                dup_idx = ci.to_i32()
+                break
+            }
+        }
+        if dup_idx >= 0 {
+            let du: u64 = dup_idx.to_u64()
+            if mp_pen > w.contacts[du].penetration {
+                w.contacts[du].penetration = mp_pen
+                w.contacts[du].local_pa = ec_quat_rotate_inv(qa, ec_v3_sub(mp_pa, pa_pos))
+                w.contacts[du].local_pb = ec_quat_rotate_inv(qb, ec_v3_sub(mp_pb, pb_pos))
+            }
+            continue
+        }
+
+        let r_a: EcVec3 = ec_v3_sub(mp_pt, pa_pos)
+        let r_b: EcVec3 = ec_v3_sub(mp_pt, pb_pos)
+
+        // Exact normal effective mass using full 3x3 world inverse inertia
+        let ran: EcVec3 = ec_v3_cross(r_a, n)
+        let rbn: EcVec3 = ec_v3_cross(r_b, n)
+        let kn: f64 = inv_ma + inv_mb
+            + ec_v3_dot(ec_sym3_mul_v3(inv_ia, ran), ran)
+            + ec_v3_dot(ec_sym3_mul_v3(inv_ib, rbn), rbn)
+        if kn <= 1.0e-15 { continue }
+        let eff_mass_n: f64 = 1.0 / kn
+
+        // Diagonal tangent effective masses (prevents spurious cross-axis corner shear)
+        // combined with exact isotropic circular 2D Coulomb friction cone projection.
+        let rat1: EcVec3 = ec_v3_cross(r_a, t1)
+        let rbt1: EcVec3 = ec_v3_cross(r_b, t1)
+        let rat2: EcVec3 = ec_v3_cross(r_a, t2)
+        let rbt2: EcVec3 = ec_v3_cross(r_b, t2)
+        let i_rat1: EcVec3 = ec_sym3_mul_v3(inv_ia, rat1)
+        let i_rbt1: EcVec3 = ec_sym3_mul_v3(inv_ib, rbt1)
+        let i_rat2: EcVec3 = ec_sym3_mul_v3(inv_ia, rat2)
+        let i_rbt2: EcVec3 = ec_sym3_mul_v3(inv_ib, rbt2)
+
+        let k11: f64 = inv_ma + inv_mb + ec_v3_dot(i_rat1, rat1) + ec_v3_dot(i_rbt1, rbt1)
+        let k22: f64 = inv_ma + inv_mb + ec_v3_dot(i_rat2, rat2) + ec_v3_dot(i_rbt2, rbt2)
+        let mt11: f64 = if k11 > 1.0e-15 { 1.0 / k11 } else { 0.0 }
+        let mt22: f64 = if k22 > 1.0e-15 { 1.0 / k22 } else { 0.0 }
+        let mt12: f64 = 0.0
+
+        // Pre-solver incoming normal velocity -> restitution target (zero bounce below v_thresh)
+        let v_rel: EcVec3 = ec_v3_sub(
+            ec_v3_add(vb, ec_v3_cross(wb, r_b)),
+            ec_v3_add(va, ec_v3_cross(wa, r_a)),
+        )
+        let vn_init: f64 = ec_v3_dot(v_rel, n)
+        let target_vn: f64 = if vn_init < -rest_thresh { -rest * vn_init } else { 0.0 }
+
+        // Warm-start lookup with world-frame friction vector re-projection
+        let jn0: f64 = 0.0
+        let jt10: f64 = 0.0
+        let jt20: f64 = 0.0
+        let jtw0: f64 = 0.0
+        let jrl10: f64 = 0.0
+        let jrl20: f64 = 0.0
+        let sliding0: bool = false
+        if w.warm_start_enabled {
+            let (klo, khi): (u64, u64) = ec_warm_keys(
+                ia.to_i32(),
+                ib.to_i32(),
+                sub_a,
+                sub_b,
+                mp_feat,
+            )
+            let ws_slot: i64 = ec_warm_lookup_slot(w.warm_table, w.step_count, klo, khi)
+            // Spatial-proximity fallback across manifold slots 0..3 when a brick shifts
+            // microscopically across a coincident edge boundary and flips clip feat_id.
+            if ws_slot < 0i64 {
+                let best_d2: f64 = 0.0025
+                for fi in 0u32..4u32 {
+                    let (fklo, fkhi): (u64, u64) = ec_warm_keys(
+                        ia.to_i32(),
+                        ib.to_i32(),
+                        sub_a,
+                        sub_b,
+                        0xF00000u32 | fi,
+                    )
+                    let fs: i64 = ec_warm_lookup_slot(w.warm_table, w.step_count, fklo, fkhi)
+                    if fs >= 0i64 {
+                        let d2: f64 = ec_v3_len_sq(ec_v3_sub(w.warm_table[fs.to_u64()].point, mp_pt))
+                        if d2 < best_d2 {
+                            best_d2 = d2
+                            ws_slot = fs
+                        }
+                    }
+                }
+            }
+            if ws_slot >= 0i64 {
+                let ws_u: u64 = ws_slot.to_u64()
+                warm_hits += 1u32
+                jn0 = ec_max(0.0, w.warm_table[ws_u].jn)
+                let jt_world: EcVec3 = ec_v3_add(
+                    ec_v3_scale(w.warm_table[ws_u].t1, w.warm_table[ws_u].jt1),
+                    ec_v3_scale(w.warm_table[ws_u].t2, w.warm_table[ws_u].jt2),
+                )
+                jt10 = ec_v3_dot(jt_world, t1)
+                jt20 = ec_v3_dot(jt_world, t2)
+                sliding0 = w.warm_table[ws_u].is_sliding
+                let mu_cap: f64 = (if sliding0 { mu_k } else { mu_s }) * jn0
+                let jt_mag: f64 = std.f64.sqrt(jt10 * jt10 + jt20 * jt20)
+                if jt_mag > mu_cap && jt_mag > 1.0e-15 {
+                    let s: f64 = mu_cap / jt_mag
+                    jt10 *= s
+                    jt20 *= s
+                }
+                jtw0 = w.warm_table[ws_u].j_twist
+                jrl10 = w.warm_table[ws_u].j_roll1
+                jrl20 = w.warm_table[ws_u].j_roll2
+            }
+        }
+
+        w.contacts.push(EcSolverContact {
+            body_a: ia.to_i32(),
+            body_b: ib.to_i32(),
+            sub_a,
+            sub_b,
+            feat_id: mp_feat,
+            ref_is_a,
+            point: mp_pt,
+            r_a,
+            r_b,
+            local_pa: ec_quat_rotate_inv(qa, ec_v3_sub(mp_pa, pa_pos)),
+            local_pb: ec_quat_rotate_inv(qb, ec_v3_sub(mp_pb, pb_pos)),
+            local_n_ref,
+            normal: n,
+            t1,
+            t2,
+            penetration: mp_pen,
+            patch_radius: m.patch_radius,
+            eff_mass_n,
+            mt11,
+            mt22,
+            mt12,
+            eff_mass_twist: eff_m_twist,
+            eff_mass_roll1: eff_m_roll1,
+            eff_mass_roll2: eff_m_roll2,
+            mu_s,
+            mu_k,
+            mu_twist: mu_tw,
+            mu_roll: mu_rl,
+            target_vn,
+            jn: jn0,
+            jt1: jt10,
+            jt2: jt20,
+            j_twist: jtw0,
+            j_roll1: jrl10,
+            j_roll2: jrl20,
+            is_sliding: sliding0,
+            vn_post: 0.0,
+        })
+    }
+}
+
+/// Collide a single-box OBB against a compound body using its local binary BVH.
+priv fn ec_collide_box_vs_compound(
+    mut w: EcContactWorld,
+    ia: u64,
+    ib: u64,
+    box_is_a: bool,
+    mut sat_queries: u32,
+    mut warm_hits: u32,
+) {
+    let box_idx: u64 = if box_is_a { ia } else { ib }
+    let cmp_idx: u64 = if box_is_a { ib } else { ia }
+    if w.bodies[cmp_idx].bvh_nodes.len() == 0u64 { return }
+
+    let box_obb: EcObb = ec_world_body_obb(w, box_idx, 0u64)
+    let box_aabb: EcAabb = EcAabb {
+        min_p: w.bodies[box_idx].aabb_min,
+        max_p: w.bodies[box_idx].aabb_max,
+    }
+    let cmp_pos: EcVec3 = w.bodies[cmp_idx].pos
+    let cmp_rot: EcMat3 = ec_mat3_clone(w.bodies[cmp_idx].rot)
+    let cmp_abs_rot: EcMat3 = ec_mat3_clone(w.bodies[cmp_idx].abs_rot)
+
+    let pair_start: u64 = w.contacts.len()
+    let stack: [i32; 64] = [0; 64]
+    let sp: u64 = 1u64
+    stack[0] = 0
+    let manifold: EcManifold = ec_manifold_empty()
+
+    while sp > 0u64 {
+        sp -= 1u64
+        let ni: u64 = stack[sp].to_u64()
+        let node: EcBvhNode = w.bodies[cmp_idx].bvh_nodes[ni]
+        let node_aabb: EcAabb = ec_transform_local_aabb(
+            cmp_pos, cmp_rot, cmp_abs_rot, node.min_p, node.max_p,
+        )
+        if !ec_aabb_overlaps(box_aabb, node_aabb) { continue }
+
+        if node.left < 0 {
+            let start: u64 = (-(node.left + 1)).to_u64()
+            let count: u64 = node.right.to_u64()
+            for k in start..(start + count) {
+                let sbi: u64 = w.bodies[cmp_idx].bvh_indices[k].to_u64()
+                let sub_obb: EcObb = ec_world_body_obb(w, cmp_idx, sbi)
+                let sub_id: u32 = w.bodies[cmp_idx].sub_bricks[sbi].sub_id
+                sat_queries += 1u32
+                let hit: bool = if box_is_a {
+                    ec_sat_obb_obb_into(box_obb, sub_obb, mut manifold)
+                } else {
+                    ec_sat_obb_obb_into(sub_obb, box_obb, mut manifold)
+                }
+                if hit {
+                    let sa: u32 = if box_is_a { 0u32 } else { sub_id }
+                    let sb: u32 = if box_is_a { sub_id } else { 0u32 }
+                    ec_emit_manifold_contacts(
+                        mut w, ia, ib, sa, sb, manifold, pair_start, mut warm_hits,
+                    )
+                }
+            }
+        } else {
+            if sp + 2u64 <= 64u64 {
+                stack[sp] = node.left
+                stack[sp + 1u64] = node.right
+                sp += 2u64
+            }
+        }
+    }
+}
+
+/// Collide two multi-brick compound bodies using dual binary BVH traversal.
+priv fn ec_collide_compound_vs_compound(
+    mut w: EcContactWorld,
+    ia: u64,
+    ib: u64,
+    mut sat_queries: u32,
+    mut warm_hits: u32,
+) {
+    if w.bodies[ia].bvh_nodes.len() == 0u64 || w.bodies[ib].bvh_nodes.len() == 0u64 { return }
+
+    let pos_a: EcVec3 = w.bodies[ia].pos
+    let rot_a: EcMat3 = ec_mat3_clone(w.bodies[ia].rot)
+    let arot_a: EcMat3 = ec_mat3_clone(w.bodies[ia].abs_rot)
+    let pos_b: EcVec3 = w.bodies[ib].pos
+    let rot_b: EcMat3 = ec_mat3_clone(w.bodies[ib].rot)
+    let arot_b: EcMat3 = ec_mat3_clone(w.bodies[ib].abs_rot)
+
+    let pair_start: u64 = w.contacts.len()
+    let stack_a: [i32; 128] = [0; 128]
+    let stack_b: [i32; 128] = [0; 128]
+    let sp: u64 = 1u64
+    stack_a[0] = 0
+    stack_b[0] = 0
+    let manifold: EcManifold = ec_manifold_empty()
+
+    while sp > 0u64 {
+        sp -= 1u64
+        let na_idx: u64 = stack_a[sp].to_u64()
+        let nb_idx: u64 = stack_b[sp].to_u64()
+        let na: EcBvhNode = w.bodies[ia].bvh_nodes[na_idx]
+        let nb: EcBvhNode = w.bodies[ib].bvh_nodes[nb_idx]
+
+        let ab_a: EcAabb = ec_transform_local_aabb(pos_a, rot_a, arot_a, na.min_p, na.max_p)
+        let ab_b: EcAabb = ec_transform_local_aabb(pos_b, rot_b, arot_b, nb.min_p, nb.max_p)
+        if !ec_aabb_overlaps(ab_a, ab_b) { continue }
+
+        let a_leaf: bool = na.left < 0
+        let b_leaf: bool = nb.left < 0
+        if a_leaf && b_leaf {
+            let start_a: u64 = (-(na.left + 1)).to_u64()
+            let count_a: u64 = na.right.to_u64()
+            let start_b: u64 = (-(nb.left + 1)).to_u64()
+            let count_b: u64 = nb.right.to_u64()
+            for ka in start_a..(start_a + count_a) {
+                let sba: u64 = w.bodies[ia].bvh_indices[ka].to_u64()
+                let obb_a: EcObb = ec_world_body_obb(w, ia, sba)
+                let id_a: u32 = w.bodies[ia].sub_bricks[sba].sub_id
+                for kb in start_b..(start_b + count_b) {
+                    let sbb: u64 = w.bodies[ib].bvh_indices[kb].to_u64()
+                    let obb_b: EcObb = ec_world_body_obb(w, ib, sbb)
+                    let id_b: u32 = w.bodies[ib].sub_bricks[sbb].sub_id
+                    sat_queries += 1u32
+                    if ec_sat_obb_obb_into(obb_a, obb_b, mut manifold) {
+                        ec_emit_manifold_contacts(
+                            mut w, ia, ib, id_a, id_b, manifold, pair_start, mut warm_hits,
+                        )
+                    }
+                }
+            }
+        } else if b_leaf || (!a_leaf && ec_aabb_volume_proxy(ab_a) >= ec_aabb_volume_proxy(ab_b)) {
+            if sp + 2u64 <= 128u64 {
+                stack_a[sp] = na.left
+                stack_b[sp] = nb_idx.to_i32()
+                stack_a[sp + 1u64] = na.right
+                stack_b[sp + 1u64] = nb_idx.to_i32()
+                sp += 2u64
+            }
+        } else {
+            if sp + 2u64 <= 128u64 {
+                stack_a[sp] = na_idx.to_i32()
+                stack_b[sp] = nb.left
+                stack_a[sp + 1u64] = na_idx.to_i32()
+                stack_b[sp + 1u64] = nb.right
+                sp += 2u64
+            }
+        }
+    }
+}
+
+/// Collide any pair of bodies `(ia, ib)` with canonical ordering `ia < ib`.
+priv fn ec_collide_body_pair(
+    mut w: EcContactWorld,
+    a_raw: u64,
+    b_raw: u64,
+    mut sat_queries: u32,
+    mut warm_hits: u32,
+) {
+    let ia: u64 = if a_raw < b_raw { a_raw } else { b_raw }
+    let ib: u64 = if a_raw < b_raw { b_raw } else { a_raw }
+    if !w.bodies[ia].active || !w.bodies[ib].active { return }
+    if !ec_body_is_movable(w.bodies[ia]) && !ec_body_is_movable(w.bodies[ib]) { return }
+    if w.bodies[ia].asleep && w.bodies[ib].asleep { return }
+
+    let a_single: bool = w.bodies[ia].is_single_box
+    let b_single: bool = w.bodies[ib].is_single_box
+
+    let contacts_before: u64 = w.contacts.len()
+    if a_single && b_single {
+        let obb_a: EcObb = ec_world_body_obb(w, ia, 0u64)
+        let obb_b: EcObb = ec_world_body_obb(w, ib, 0u64)
+        let manifold: EcManifold = ec_manifold_empty()
+        sat_queries += 1u32
+        if ec_sat_obb_obb_into(obb_a, obb_b, mut manifold) {
+            ec_emit_manifold_contacts(
+                mut w, ia, ib, 0u32, 0u32, manifold, contacts_before, mut warm_hits,
+            )
+        }
+    } else if a_single {
+        ec_collide_box_vs_compound(mut w, ia, ib, true, mut sat_queries, mut warm_hits)
+    } else if b_single {
+        ec_collide_box_vs_compound(mut w, ia, ib, false, mut sat_queries, mut warm_hits)
+    } else {
+        ec_collide_compound_vs_compound(mut w, ia, ib, mut sat_queries, mut warm_hits)
+    }
+
+    // Immediate wake propagation when an awake moving body hits a sleeping body
+    if w.contacts.len() > contacts_before {
+        let a_awake: bool = !w.bodies[ia].asleep && !w.bodies[ia].is_static
+        let b_awake: bool = !w.bodies[ib].asleep && !w.bodies[ib].is_static
+        if a_awake && w.bodies[ib].asleep && !w.bodies[ib].is_static {
+            w.bodies[ib].asleep = false
+            w.bodies[ib].sleep_timer = 0.0
+        } else if b_awake && w.bodies[ia].asleep && !w.bodies[ia].is_static {
+            w.bodies[ia].asleep = false
+            w.bodies[ia].sleep_timer = 0.0
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Velocity PGS Solver, Exact L-Preserving Integrator, NGS Positions & Sleep
+// ----------------------------------------------------------------------------
+
+@inline(always)
+priv fn ec_apply_pair_lin_impulse(
+    mut w: EcContactWorld,
+    ia: u64,
+    ib: u64,
+    ra: EcVec3,
+    rb: EcVec3,
+    imp: EcVec3,
+) {
+    let inv_ma: f64 = w.bodies[ia].inv_mass
+    if inv_ma > 0.0 && !w.bodies[ia].is_static {
+        let inv_ia: EcSymMat3 = w.bodies[ia].inv_inertia_world
+        let dwa: EcVec3 = ec_sym3_mul_v3(inv_ia, ec_v3_cross(ra, imp))
+        w.bodies[ia].vel = ec_v3_sub(w.bodies[ia].vel, ec_v3_scale(imp, inv_ma))
+        w.bodies[ia].ang_vel = ec_v3_sub(w.bodies[ia].ang_vel, dwa)
+    }
+    let inv_mb: f64 = w.bodies[ib].inv_mass
+    if inv_mb > 0.0 && !w.bodies[ib].is_static {
+        let inv_ib: EcSymMat3 = w.bodies[ib].inv_inertia_world
+        let dwb: EcVec3 = ec_sym3_mul_v3(inv_ib, ec_v3_cross(rb, imp))
+        w.bodies[ib].vel = ec_v3_add(w.bodies[ib].vel, ec_v3_scale(imp, inv_mb))
+        w.bodies[ib].ang_vel = ec_v3_add(w.bodies[ib].ang_vel, dwb)
+    }
+}
+
+@inline(always)
+priv fn ec_apply_pair_ang_impulse(
+    mut w: EcContactWorld,
+    ia: u64,
+    ib: u64,
+    tau: EcVec3,
+) {
+    if w.bodies[ia].inv_mass > 0.0 && !w.bodies[ia].is_static {
+        let inv_ia: EcSymMat3 = w.bodies[ia].inv_inertia_world
+        w.bodies[ia].ang_vel = ec_v3_sub(w.bodies[ia].ang_vel, ec_sym3_mul_v3(inv_ia, tau))
+    }
+    if w.bodies[ib].inv_mass > 0.0 && !w.bodies[ib].is_static {
+        let inv_ib: EcSymMat3 = w.bodies[ib].inv_inertia_world
+        w.bodies[ib].ang_vel = ec_v3_add(w.bodies[ib].ang_vel, ec_sym3_mul_v3(inv_ib, tau))
+    }
+}
+
+priv fn ec_solve_single_contact_vel(mut w: EcContactWorld, ci: u64) {
+    let ia: u64 = w.contacts[ci].body_a.to_u64()
+    let ib: u64 = w.contacts[ci].body_b.to_u64()
+    let r_a: EcVec3 = w.contacts[ci].r_a
+    let r_b: EcVec3 = w.contacts[ci].r_b
+    let normal: EcVec3 = w.contacts[ci].normal
+    let t1: EcVec3 = w.contacts[ci].t1
+    let t2: EcVec3 = w.contacts[ci].t2
+    let eff_mass_n: f64 = w.contacts[ci].eff_mass_n
+    let target_vn: f64 = w.contacts[ci].target_vn
+    let jn_old: f64 = w.contacts[ci].jn
+
+    // 1. Normal non-penetration & restitution impulse
+    let va: EcVec3 = w.bodies[ia].vel
+    let wa: EcVec3 = w.bodies[ia].ang_vel
+    let vb: EcVec3 = w.bodies[ib].vel
+    let wb: EcVec3 = w.bodies[ib].ang_vel
+    let v_rel: EcVec3 = ec_v3_sub(
+        ec_v3_add(vb, ec_v3_cross(wb, r_b)),
+        ec_v3_add(va, ec_v3_cross(wa, r_a)),
+    )
+    let vn: f64 = ec_v3_dot(v_rel, normal)
+    let djn_raw: f64 = (target_vn - vn) * eff_mass_n
+    let jn_new: f64 = ec_max(0.0, jn_old + djn_raw)
+    let djn: f64 = jn_new - jn_old
+    w.contacts[ci].jn = jn_new
+    if ec_abs(djn) > 1.0e-18 {
+        ec_apply_pair_lin_impulse(mut w, ia, ib, r_a, r_b, ec_v3_scale(normal, djn))
+    }
+
+    // 2. Coupled 2D Amontons-Coulomb friction cone (static mu_s vs kinetic mu_k)
+    let mu_active: f64 = if w.contacts[ci].is_sliding { w.contacts[ci].mu_k } else { w.contacts[ci].mu_s }
+    let max_f: f64 = mu_active * jn_new
+    let jt1_old: f64 = w.contacts[ci].jt1
+    let jt2_old: f64 = w.contacts[ci].jt2
+    if max_f > 0.0 || ec_abs(jt1_old) > 1.0e-18 || ec_abs(jt2_old) > 1.0e-18 {
+        let mt11: f64 = w.contacts[ci].mt11
+        let mt22: f64 = w.contacts[ci].mt22
+        let mt12: f64 = w.contacts[ci].mt12
+        let va2: EcVec3 = w.bodies[ia].vel
+        let wa2: EcVec3 = w.bodies[ia].ang_vel
+        let vb2: EcVec3 = w.bodies[ib].vel
+        let wb2: EcVec3 = w.bodies[ib].ang_vel
+        let vr2: EcVec3 = ec_v3_sub(
+            ec_v3_add(vb2, ec_v3_cross(wb2, r_b)),
+            ec_v3_add(va2, ec_v3_cross(wa2, r_a)),
+        )
+        let vt1: f64 = ec_v3_dot(vr2, t1)
+        let vt2: f64 = ec_v3_dot(vr2, t2)
+        let djt1_raw: f64 = -(mt11 * vt1 + mt12 * vt2)
+        let djt2_raw: f64 = -(mt12 * vt1 + mt22 * vt2)
+        let cand1: f64 = jt1_old + djt1_raw
+        let cand2: f64 = jt2_old + djt2_raw
+        let mag: f64 = std.f64.sqrt(cand1 * cand1 + cand2 * cand2)
+        let new1: f64 = cand1
+        let new2: f64 = cand2
+        if mag > max_f {
+            if mag > 1.0e-15 && max_f > 0.0 {
+                let sc: f64 = max_f / mag
+                new1 = cand1 * sc
+                new2 = cand2 * sc
+            } else {
+                new1 = 0.0
+                new2 = 0.0
+            }
+        }
+        let djt1: f64 = new1 - jt1_old
+        let djt2: f64 = new2 - jt2_old
+        w.contacts[ci].jt1 = new1
+        w.contacts[ci].jt2 = new2
+        if ec_abs(djt1) > 1.0e-18 || ec_abs(djt2) > 1.0e-18 {
+            let f_imp: EcVec3 = ec_v3_add(ec_v3_scale(t1, djt1), ec_v3_scale(t2, djt2))
+            ec_apply_pair_lin_impulse(mut w, ia, ib, r_a, r_b, f_imp)
+        }
+    }
+
+    // 3. Contact twist friction (damps spinning around contact normal)
+    let mu_tw: f64 = w.contacts[ci].mu_twist
+    let eff_tw: f64 = w.contacts[ci].eff_mass_twist
+    let patch_r: f64 = w.contacts[ci].patch_radius
+    if w.enable_twist_friction && mu_tw > 0.0 && eff_tw > 0.0 {
+        let j_tw_old: f64 = w.contacts[ci].j_twist
+        let max_tw: f64 = mu_tw * patch_r * jn_new
+        let w_rel: EcVec3 = ec_v3_sub(w.bodies[ib].ang_vel, w.bodies[ia].ang_vel)
+        let wn: f64 = ec_v3_dot(w_rel, normal)
+        let cand_tw: f64 = j_tw_old - wn * eff_tw
+        let new_tw: f64 = ec_clamp(cand_tw, -max_tw, max_tw)
+        let dtw: f64 = new_tw - j_tw_old
+        w.contacts[ci].j_twist = new_tw
+        if ec_abs(dtw) > 1.0e-18 {
+            ec_apply_pair_ang_impulse(mut w, ia, ib, ec_v3_scale(normal, dtw))
+        }
+    }
+
+    // 4. Rolling resistance friction (damps micro-rocking so chunks sleep cleanly)
+    let mu_rl: f64 = w.contacts[ci].mu_roll
+    if w.enable_roll_friction && mu_rl > 0.0 {
+        let max_rl: f64 = mu_rl * patch_r * jn_new
+        let eff_r1: f64 = w.contacts[ci].eff_mass_roll1
+        let eff_r2: f64 = w.contacts[ci].eff_mass_roll2
+        let w_rel: EcVec3 = ec_v3_sub(w.bodies[ib].ang_vel, w.bodies[ia].ang_vel)
+        let dr1: f64 = 0.0
+        let dr2: f64 = 0.0
+        if eff_r1 > 0.0 {
+            let jr1_old: f64 = w.contacts[ci].j_roll1
+            let wt1: f64 = ec_v3_dot(w_rel, t1)
+            let new_r1: f64 = ec_clamp(jr1_old - wt1 * eff_r1, -max_rl, max_rl)
+            dr1 = new_r1 - jr1_old
+            w.contacts[ci].j_roll1 = new_r1
+        }
+        if eff_r2 > 0.0 {
+            let jr2_old: f64 = w.contacts[ci].j_roll2
+            let wt2: f64 = ec_v3_dot(w_rel, t2)
+            let new_r2: f64 = ec_clamp(jr2_old - wt2 * eff_r2, -max_rl, max_rl)
+            dr2 = new_r2 - jr2_old
+            w.contacts[ci].j_roll2 = new_r2
+        }
+        if ec_abs(dr1) > 1.0e-18 || ec_abs(dr2) > 1.0e-18 {
+            let r_tau: EcVec3 = ec_v3_add(ec_v3_scale(t1, dr1), ec_v3_scale(t2, dr2))
+            ec_apply_pair_ang_impulse(mut w, ia, ib, r_tau)
+        }
+    }
+}
+
+/// Update static-vs-kinetic sliding regime based on converged tangential slip speed.
+priv fn ec_update_coulomb_sliding_states(mut w: EcContactWorld) {
+    let nc: u64 = w.contacts.len()
+    for ci in 0u64..nc {
+        let jn: f64 = w.contacts[ci].jn
+        if jn <= 1.0e-12 {
+            w.contacts[ci].is_sliding = false
+            continue
+        }
+        let ia: u64 = w.contacts[ci].body_a.to_u64()
+        let ib: u64 = w.contacts[ci].body_b.to_u64()
+        let r_a: EcVec3 = w.contacts[ci].r_a
+        let r_b: EcVec3 = w.contacts[ci].r_b
+        let t1: EcVec3 = w.contacts[ci].t1
+        let t2: EcVec3 = w.contacts[ci].t2
+        let v_rel: EcVec3 = ec_v3_sub(
+            ec_v3_add(w.bodies[ib].vel, ec_v3_cross(w.bodies[ib].ang_vel, r_b)),
+            ec_v3_add(w.bodies[ia].vel, ec_v3_cross(w.bodies[ia].ang_vel, r_a)),
+        )
+        let vt1: f64 = ec_v3_dot(v_rel, t1)
+        let vt2: f64 = ec_v3_dot(v_rel, t2)
+        let vt_speed: f64 = std.f64.sqrt(vt1 * vt1 + vt2 * vt2)
+        if !w.contacts[ci].is_sliding {
+            if vt_speed > EC_SLIP_BREAK_THRESH {
+                w.contacts[ci].is_sliding = true
+            }
+        } else {
+            let jt1: f64 = w.contacts[ci].jt1
+            let jt2: f64 = w.contacts[ci].jt2
+            let jt_mag: f64 = std.f64.sqrt(jt1 * jt1 + jt2 * jt2)
+            if vt_speed <= 0.5 * EC_SLIP_BREAK_THRESH && jt_mag < w.contacts[ci].mu_k * jn * 0.98 {
+                w.contacts[ci].is_sliding = false
+            }
+        }
+    }
+}
+
+/// Exact angular-momentum-preserving midpoint RK2 orientation update for asymmetric 3x3 inertia.
+/// Conserves `L_world = I_world(q) * w` to machine precision across free 3D tumbling.
+priv fn ec_integrate_body_pose(mut b: EcRigidBody, dt: f64) {
+    if !ec_body_is_movable(b) || b.asleep { return }
+    b.pos = ec_v3_add(b.pos, ec_v3_scale(b.vel, dt))
+
+    let w0: EcVec3 = b.ang_vel
+    if ec_v3_len_sq(w0) > 1.0e-30 {
+        // L_world = R_0 * I_body * R_0^T * w_0
+        let w_body0: EcVec3 = ec_mat3_t_mul_v3(b.rot, w0)
+        let l_body0: EcVec3 = ec_sym3_mul_v3(b.inertia_body, w_body0)
+        let l_world: EcVec3 = ec_mat3_mul_v3(b.rot, l_body0)
+
+        // Midpoint RK2 quaternion step using exact gyroscopic w_half = I_inv(q_half) * L_world
+        let q_half: EcQuat = ec_quat_integrate(b.quat, w0, 0.5 * dt)
+        let r_half: EcMat3 = ec_mat3_from_quat(q_half)
+        let l_half_body: EcVec3 = ec_mat3_t_mul_v3(r_half, l_world)
+        let w_half_body: EcVec3 = ec_sym3_mul_v3(b.inv_inertia_body, l_half_body)
+        let w_half: EcVec3 = ec_mat3_mul_v3(r_half, w_half_body)
+
+        let q1: EcQuat = ec_quat_integrate(b.quat, w_half, dt)
+        let r1: EcMat3 = ec_mat3_from_quat(q1)
+        let l1_body: EcVec3 = ec_mat3_t_mul_v3(r1, l_world)
+        let w1_body: EcVec3 = ec_sym3_mul_v3(b.inv_inertia_body, l1_body)
+        let w1: EcVec3 = ec_mat3_mul_v3(r1, w1_body)
+
+        b.quat = q1
+        b.rot = ec_mat3_clone(r1)
+        b.abs_rot = ec_mat3_abs(r1)
+        b.ang_vel = w1
+        b.inv_inertia_world = ec_sym3_congruence(r1, b.inv_inertia_body)
+    }
+
+    let ab: EcAabb = ec_transform_local_aabb(b.pos, b.rot, b.abs_rot, b.local_min, b.local_max)
+    let pad: EcVec3 = ec_vec3(EC_AABB_PAD, EC_AABB_PAD, EC_AABB_PAD)
+    b.aabb_min = ec_v3_sub(ab.min_p, pad)
+    b.aabb_max = ec_v3_add(ab.max_p, pad)
+}
+
+/// Build contiguous per-manifold spans `(body_a, body_b, sub_a, sub_b)` and sort
+/// them bottom-to-top by average contact Y so vertical support waves propagate across
+/// tall towers and cantilevered arches in a single sweep.
+priv fn ec_build_sorted_manifold_spans(mut w: EcContactWorld) {
+    let nc: u64 = w.contacts.len()
+    w.ngs_span_starts.clear()
+    w.ngs_span_ends.clear()
+    w.ngs_span_y.clear()
+    let idx: u64 = 0u64
+    while idx < nc {
+        let ba: i32 = w.contacts[idx].body_a
+        let bb: i32 = w.contacts[idx].body_b
+        let sa: u32 = w.contacts[idx].sub_a
+        let sb: u32 = w.contacts[idx].sub_b
+        let end: u64 = idx + 1u64
+        let y_sum: f64 = w.contacts[idx].point.y
+        while end < nc
+            && w.contacts[end].body_a == ba
+            && w.contacts[end].body_b == bb
+            && w.contacts[end].sub_a == sa
+            && w.contacts[end].sub_b == sb
+        {
+            y_sum += w.contacts[end].point.y
+            end += 1u64
+        }
+        w.ngs_span_starts.push(idx)
+        w.ngs_span_ends.push(end)
+        w.ngs_span_y.push(y_sum / (end - idx).to_f64())
+        idx = end
+    }
+    let n_sp: u64 = w.ngs_span_starts.len()
+    for i in 1u64..n_sp {
+        let ks: u64 = w.ngs_span_starts[i]
+        let ke: u64 = w.ngs_span_ends[i]
+        let ky: f64 = w.ngs_span_y[i]
+        let j: u64 = i
+        while j > 0u64 && w.ngs_span_y[j - 1u64] > ky {
+            w.ngs_span_starts[j] = w.ngs_span_starts[j - 1u64]
+            w.ngs_span_ends[j] = w.ngs_span_ends[j - 1u64]
+            w.ngs_span_y[j] = w.ngs_span_y[j - 1u64]
+            j -= 1u64
+        }
+        w.ngs_span_starts[j] = ks
+        w.ngs_span_ends[j] = ke
+        w.ngs_span_y[j] = ky
+    }
+}
+
+/// Split-impulse Per-Manifold Symmetric Nonlinear Gauss-Seidel (NGS) positional solver.
+/// Uses pre-sorted bottom-to-top manifold spans (`ngs_span_starts/ends`):
+///   - Single-point contacts apply exact full `corr / kn` impulse (linear + angular lever arm).
+///   - Multi-point face manifolds apply full-strength linear separation along average normal
+///     plus averaged symmetric torque, guaranteeing zero spurious tilt on flat stacks
+///     while keeping full separation strength across multi-sub-brick compound impacts.
+/// Never modifies velocities, and skips actively separating impacts (`vn_post > 0.15`).
+priv fn ec_solve_positions_ngs(mut w: EcContactWorld) {
+    let n_spans: u64 = w.ngs_span_starts.len()
+    if n_spans == 0u64 || w.pos_iters == 0u32 { return }
+    let slop: f64 = w.pos_slop
+    let beta: f64 = w.pos_beta
+    let max_corr: f64 = w.pos_max_corr
+
+    for iter in 0u32..w.pos_iters {
+        let rev: bool = (iter & 1u32) == 1u32
+        for sk in 0u64..n_spans {
+            let si: u64 = if rev { n_spans - 1u64 - sk } else { sk }
+            let s0: u64 = w.ngs_span_starts[si]
+            let s1: u64 = w.ngs_span_ends[si]
+
+            let ia: u64 = w.contacts[s0].body_a.to_u64()
+            let ib: u64 = w.contacts[s0].body_b.to_u64()
+            let mov_a: bool = ec_body_is_movable(w.bodies[ia]) && !w.bodies[ia].asleep
+            let mov_b: bool = ec_body_is_movable(w.bodies[ib]) && !w.bodies[ib].asleep
+            if !mov_a && !mov_b { continue }
+
+            let pa_pos: EcVec3 = w.bodies[ia].pos
+            let pb_pos: EcVec3 = w.bodies[ib].pos
+            let qa: EcQuat = w.bodies[ia].quat
+            let qb: EcQuat = w.bodies[ib].quat
+            let inv_ma: f64 = if mov_a { w.bodies[ia].inv_mass } else { 0.0 }
+            let inv_mb: f64 = if mov_b { w.bodies[ib].inv_mass } else { 0.0 }
+            let inv_m_sum: f64 = inv_ma + inv_mb
+            if inv_m_sum <= 1.0e-15 { continue }
+            let inv_ia: EcSymMat3 = if mov_a { w.bodies[ia].inv_inertia_world } else { ec_sym3_zero() }
+            let inv_ib: EcSymMat3 = if mov_b { w.bodies[ib].inv_inertia_world } else { ec_sym3_zero() }
+
+            let sum_p: EcVec3 = ec_v3_zero()
+            let sum_tau_a: EcVec3 = ec_v3_zero()
+            let sum_tau_b: EcVec3 = ec_v3_zero()
+            let sum_n: EcVec3 = ec_v3_zero()
+            let sum_corr: f64 = 0.0
+            let active_cnt: u32 = 0u32
+
+            for ci in s0..s1 {
+                if w.contacts[ci].vn_post > 0.15 { continue }
+                let pa_w: EcVec3 = ec_v3_add(pa_pos, ec_quat_rotate(qa, w.contacts[ci].local_pa))
+                let pb_w: EcVec3 = ec_v3_add(pb_pos, ec_quat_rotate(qb, w.contacts[ci].local_pb))
+                let nw: EcVec3 = if w.contacts[ci].ref_is_a {
+                    ec_quat_rotate(qa, w.contacts[ci].local_n_ref)
+                } else {
+                    ec_quat_rotate(qb, w.contacts[ci].local_n_ref)
+                }
+                let pen_cur: f64 = ec_v3_dot(ec_v3_sub(pa_w, pb_w), nw)
+                if pen_cur <= slop { continue }
+
+                let corr: f64 = ec_clamp(beta * (pen_cur - slop), 0.0, max_corr)
+                let p_mid: EcVec3 = ec_v3_scale(ec_v3_add(pa_w, pb_w), 0.5)
+                let ra: EcVec3 = ec_v3_sub(p_mid, pa_pos)
+                let rb: EcVec3 = ec_v3_sub(p_mid, pb_pos)
+
+                let ran: EcVec3 = ec_v3_cross(ra, nw)
+                let rbn: EcVec3 = ec_v3_cross(rb, nw)
+                let kn: f64 = inv_m_sum
+                    + ec_v3_dot(ec_sym3_mul_v3(inv_ia, ran), ran)
+                    + ec_v3_dot(ec_sym3_mul_v3(inv_ib, rbn), rbn)
+                if kn <= 1.0e-15 { continue }
+
+                let p_imp: EcVec3 = ec_v3_scale(nw, corr / kn)
+                sum_p = ec_v3_add(sum_p, p_imp)
+                sum_tau_a = ec_v3_add(sum_tau_a, ec_v3_cross(ra, ec_v3_neg(p_imp)))
+                sum_tau_b = ec_v3_add(sum_tau_b, ec_v3_cross(rb, p_imp))
+                sum_n = ec_v3_add(sum_n, nw)
+                sum_corr += corr
+                active_cnt += 1u32
+            }
+
+            if active_cnt == 0u32 { continue }
+            let inv_cnt: f64 = 1.0 / active_cnt.to_f64()
+            // For multi-point face manifolds, apply full linear correction along manifold normal
+            // (eliminating 1/kn under-relaxation on flat stacks) + averaged symmetric torque.
+            let lin_p: EcVec3 = if active_cnt == 1u32 {
+                sum_p
+            } else {
+                let n_avg: EcVec3 = ec_v3_norm(sum_n)
+                ec_v3_scale(n_avg, (sum_corr * inv_cnt) / inv_m_sum)
+            }
+            if mov_a {
+                w.bodies[ia].pos = ec_v3_sub(pa_pos, ec_v3_scale(lin_p, inv_ma))
+                let dtheta_a: EcVec3 = ec_sym3_mul_v3(inv_ia, ec_v3_scale(sum_tau_a, inv_cnt))
+                w.bodies[ia].quat = ec_quat_integrate(qa, dtheta_a, 1.0)
+                ec_body_refresh_derived(mut w.bodies[ia])
+            }
+            if mov_b {
+                w.bodies[ib].pos = ec_v3_add(pb_pos, ec_v3_scale(lin_p, inv_mb))
+                let dtheta_b: EcVec3 = ec_sym3_mul_v3(inv_ib, ec_v3_scale(sum_tau_b, inv_cnt))
+                w.bodies[ib].quat = ec_quat_integrate(qb, dtheta_b, 1.0)
+                ec_body_refresh_derived(mut w.bodies[ib])
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Union-Find Connected Island Sleeping with Hysteresis
+// ----------------------------------------------------------------------------
+
+priv fn ec_uf_find(mut parent: Vec<i32>, x: i32) -> i32 {
+    let r: i32 = x
+    while parent[r.to_u64()] != r {
+        r = parent[r.to_u64()]
+    }
+    let cur: i32 = x
+    while parent[cur.to_u64()] != r {
+        let nxt: i32 = parent[cur.to_u64()]
+        parent[cur.to_u64()] = r
+        cur = nxt
+    }
+    r
+}
+
+priv fn ec_uf_union(mut parent: Vec<i32>, a: i32, b: i32) {
+    let ra: i32 = ec_uf_find(mut parent, a)
+    let rb: i32 = ec_uf_find(mut parent, b)
+    if ra != rb {
+        parent[rb.to_u64()] = ra
+    }
+}
+
+priv fn ec_update_sleep_islands(mut w: EcContactWorld, dt: f64) {
+    if !w.sleep_enabled { return }
+    let nb: u64 = w.bodies.len()
+    if nb == 0u64 { return }
+
+    w.uf_parent.clear()
+    w.island_sleep_ok.clear()
+    w.island_has_dyn.clear()
+    for i in 0u64..nb {
+        w.uf_parent.push(i.to_i32())
+        w.island_sleep_ok.push(true)
+        w.island_has_dyn.push(false)
+    }
+
+    // Union dynamic bodies connected by active contacts
+    for ci in 0u64..w.contacts.len() {
+        let ia: i32 = w.contacts[ci].body_a
+        let ib: i32 = w.contacts[ci].body_b
+        if ec_body_is_movable(w.bodies[ia.to_u64()]) && ec_body_is_movable(w.bodies[ib.to_u64()]) {
+            ec_uf_union(mut w.uf_parent, ia, ib)
+        }
+    }
+
+    let lin_sq_max: f64 = EC_SLEEP_LIN_THRESH * EC_SLEEP_LIN_THRESH
+    let ang_sq_max: f64 = EC_SLEEP_ANG_THRESH * EC_SLEEP_ANG_THRESH
+
+    for i in 0u64..nb {
+        if !ec_body_is_movable(w.bodies[i]) { continue }
+        let root: u64 = ec_uf_find(mut w.uf_parent, i.to_i32()).to_u64()
+        w.island_has_dyn[root] = true
+        if !w.bodies[i].can_sleep {
+            w.island_sleep_ok[root] = false
+            w.bodies[i].sleep_timer = 0.0
+            continue
+        }
+        let v2: f64 = ec_v3_len_sq(w.bodies[i].vel)
+        let w2: f64 = ec_v3_len_sq(w.bodies[i].ang_vel)
+        if v2 < lin_sq_max && w2 < ang_sq_max {
+            w.bodies[i].sleep_timer += dt
+        } else {
+            w.bodies[i].sleep_timer = 0.0
+            w.bodies[i].asleep = false
+        }
+        if w.bodies[i].sleep_timer < EC_SLEEP_TIME_THRESH {
+            w.island_sleep_ok[root] = false
+        }
+    }
+
+    for i in 0u64..nb {
+        if !ec_body_is_movable(w.bodies[i]) { continue }
+        let root: u64 = ec_uf_find(mut w.uf_parent, i.to_i32()).to_u64()
+        if w.island_has_dyn[root] && w.island_sleep_ok[root] {
+            w.bodies[i].asleep = true
+            w.bodies[i].vel = ec_v3_zero()
+            w.bodies[i].ang_vel = ec_v3_zero()
+        }
+    }
+}
+
+/// 1D Sweep-and-Prune insertion sort on X-axis AABB minimums (O(N) on coherent frames).
+priv fn ec_sap_sort_x(mut w: EcContactWorld) {
+    let n: u64 = w.sap_order.len()
+    if n <= 1u64 { return }
+    for i in 1u64..n {
+        let key: u32 = w.sap_order[i]
+        let key_x: f64 = w.bodies[key.to_u64()].aabb_min.x
+        let j: u64 = i
+        while j > 0u64 && w.bodies[w.sap_order[j - 1u64].to_u64()].aabb_min.x > key_x {
+            w.sap_order[j] = w.sap_order[j - 1u64]
+            j -= 1u64
+        }
+        w.sap_order[j] = key
+    }
+}
+
+/// Advance the entire rigid-body & compound-chunk contact world by `dt` seconds,
+/// partitioned into `w.substeps` Temporal Gauss-Seidel (TGS) substeps.
+pub fn ec_world_step(mut w: EcContactWorld, dt: f64) -> EcStepStats {
+    if dt <= 0.0 || !std.f64.is_finite(dt) {
+        return EcStepStats {
+            broadphase_pairs: 0u32,
+            sat_queries: 0u32,
+            active_contacts: 0u32,
+            warm_hits: 0u32,
+            max_penetration: 0.0,
+            awake_bodies: 0u32,
+            sleeping_bodies: 0u32,
+            nan_count: 0u32,
+        }
+    }
+    let n_sub: u32 = if w.substeps == 0u32 { 1u32 } else { w.substeps }
+    let h: f64 = dt / n_sub.to_f64()
+    let last_st: EcStepStats = EcStepStats {
+        broadphase_pairs: 0u32,
+        sat_queries: 0u32,
+        active_contacts: 0u32,
+        warm_hits: 0u32,
+        max_penetration: 0.0,
+        awake_bodies: 0u32,
+        sleeping_bodies: 0u32,
+        nan_count: 0u32,
+    }
+    let max_pen_all: f64 = 0.0
+    let total_nan: u32 = 0u32
+    for sub in 0u32..n_sub {
+        let clear_ext: bool = sub + 1u32 == n_sub
+        let st: EcStepStats = ec_world_step_single(mut w, h, clear_ext)
+        if st.max_penetration > max_pen_all { max_pen_all = st.max_penetration }
+        total_nan += st.nan_count
+        last_st = st
+    }
+    EcStepStats {
+        broadphase_pairs: last_st.broadphase_pairs,
+        sat_queries: last_st.sat_queries,
+        active_contacts: last_st.active_contacts,
+        warm_hits: last_st.warm_hits,
+        max_penetration: max_pen_all,
+        awake_bodies: last_st.awake_bodies,
+        sleeping_bodies: last_st.sleeping_bodies,
+        nan_count: total_nan,
+    }
+}
+
+priv fn ec_world_step_single(mut w: EcContactWorld, dt: f64, clear_ext_forces: bool) -> EcStepStats {
+    w.step_count += 1u64
+    let nb: u64 = w.bodies.len()
+
+    // 1. Integrate gravity & external forces on awake dynamic bodies
+    for i in 0u64..nb {
+        if !ec_body_is_movable(w.bodies[i]) || w.bodies[i].asleep { continue }
+        let inv_m: f64 = w.bodies[i].inv_mass
+        let acc: EcVec3 = ec_v3_add(w.gravity, ec_v3_scale(w.bodies[i].force, inv_m))
+        w.bodies[i].vel = ec_v3_add(w.bodies[i].vel, ec_v3_scale(acc, dt))
+        if ec_v3_len_sq(w.bodies[i].torque) > 0.0 {
+            let alpha: EcVec3 = ec_sym3_mul_v3(w.bodies[i].inv_inertia_world, w.bodies[i].torque)
+            w.bodies[i].ang_vel = ec_v3_add(w.bodies[i].ang_vel, ec_v3_scale(alpha, dt))
+        }
+        if w.bodies[i].lin_damping > 0.0 {
+            let ld: f64 = ec_max(0.0, 1.0 - w.bodies[i].lin_damping * dt)
+            w.bodies[i].vel = ec_v3_scale(w.bodies[i].vel, ld)
+        }
+        if w.bodies[i].ang_damping > 0.0 {
+            let ad: f64 = ec_max(0.0, 1.0 - w.bodies[i].ang_damping * dt)
+            w.bodies[i].ang_vel = ec_v3_scale(w.bodies[i].ang_vel, ad)
+        }
+        if clear_ext_forces {
+            w.bodies[i].force = ec_v3_zero()
+            w.bodies[i].torque = ec_v3_zero()
+        }
+        ec_body_refresh_derived(mut w.bodies[i])
+    }
+
+    // 2. Broadphase (1D X-axis Sweep-and-Prune + 3D AABB test) & Exact Narrowphase
+    w.contacts.clear()
+    ec_sap_sort_x(mut w)
+    let bp_pairs: u32 = 0u32
+    let sat_queries: u32 = 0u32
+    let warm_hits: u32 = 0u32
+    let n_sap: u64 = w.sap_order.len()
+
+    for i in 0u64..n_sap {
+        let ia: u64 = w.sap_order[i].to_u64()
+        if !w.bodies[ia].active { continue }
+        let a_max_x: f64 = w.bodies[ia].aabb_max.x
+        let a_min_y: f64 = w.bodies[ia].aabb_min.y
+        let a_max_y: f64 = w.bodies[ia].aabb_max.y
+        let a_min_z: f64 = w.bodies[ia].aabb_min.z
+        let a_max_z: f64 = w.bodies[ia].aabb_max.z
+
+        for j in (i + 1u64)..n_sap {
+            let ib: u64 = w.sap_order[j].to_u64()
+            if w.bodies[ib].aabb_min.x > a_max_x { break }
+            if !w.bodies[ib].active { continue }
+            if w.bodies[ib].aabb_min.y > a_max_y || w.bodies[ib].aabb_max.y < a_min_y { continue }
+            if w.bodies[ib].aabb_min.z > a_max_z || w.bodies[ib].aabb_max.z < a_min_z { continue }
+            if !ec_body_is_movable(w.bodies[ia]) && !ec_body_is_movable(w.bodies[ib]) { continue }
+            if w.bodies[ia].asleep && w.bodies[ib].asleep { continue }
+            bp_pairs += 1u32
+            ec_collide_body_pair(mut w, ia, ib, mut sat_queries, mut warm_hits)
+        }
+    }
+
+    // 3. Build bottom-to-top sorted manifold spans & apply warm-started impulses
+    let nc: u64 = w.contacts.len()
+    ec_build_sorted_manifold_spans(mut w)
+    let n_spans: u64 = w.ngs_span_starts.len()
+    if w.warm_start_enabled {
+        for ci in 0u64..nc {
+            let ia: u64 = w.contacts[ci].body_a.to_u64()
+            let ib: u64 = w.contacts[ci].body_b.to_u64()
+            let r_a: EcVec3 = w.contacts[ci].r_a
+            let r_b: EcVec3 = w.contacts[ci].r_b
+            let n: EcVec3 = w.contacts[ci].normal
+            let t1: EcVec3 = w.contacts[ci].t1
+            let t2: EcVec3 = w.contacts[ci].t2
+            let imp: EcVec3 = ec_v3_add(
+                ec_v3_scale(n, w.contacts[ci].jn),
+                ec_v3_add(ec_v3_scale(t1, w.contacts[ci].jt1), ec_v3_scale(t2, w.contacts[ci].jt2)),
+            )
+            if ec_v3_len_sq(imp) > 0.0 {
+                ec_apply_pair_lin_impulse(mut w, ia, ib, r_a, r_b, imp)
+            }
+            let tau: EcVec3 = ec_v3_add(
+                ec_v3_scale(n, w.contacts[ci].j_twist),
+                ec_v3_add(
+                    ec_v3_scale(t1, w.contacts[ci].j_roll1),
+                    ec_v3_scale(t2, w.contacts[ci].j_roll2),
+                ),
+            )
+            if ec_v3_len_sq(tau) > 0.0 {
+                ec_apply_pair_ang_impulse(mut w, ia, ib, tau)
+            }
+        }
+    }
+
+    // 4. Two-phase alternating SSOR Velocity PGS Solver (bottom-to-top / top-to-bottom spans!)
+    let phase1_end: u32 = (w.vel_iters * 2u32) / 3u32
+    for iter in 0u32..w.vel_iters {
+        let rev: bool = (iter & 1u32) == 1u32
+        for sk in 0u64..n_spans {
+            let si: u64 = if rev { n_spans - 1u64 - sk } else { sk }
+            let s0: u64 = w.ngs_span_starts[si]
+            let s1: u64 = w.ngs_span_ends[si]
+            let span_len: u64 = s1 - s0
+            for k in 0u64..span_len {
+                let ci: u64 = if rev { s1 - 1u64 - k } else { s0 + k }
+                ec_solve_single_contact_vel(mut w, ci)
+            }
+        }
+        if iter + 1u32 == phase1_end {
+            ec_update_coulomb_sliding_states(mut w)
+        }
+    }
+    ec_update_coulomb_sliding_states(mut w)
+
+    // Record post-solve normal separation velocity & store converged warm impulses
+    if nc * 4u64 > w.warm_table.len() {
+        ec_warm_grow(mut w.warm_table, w.step_count)
+    }
+    let max_pen: f64 = 0.0
+    for si in 0u64..n_spans {
+        let s0: u64 = w.ngs_span_starts[si]
+        let s1: u64 = w.ngs_span_ends[si]
+        for ci in s0..s1 {
+            let pen_i: f64 = w.contacts[ci].penetration
+            if pen_i > max_pen { max_pen = pen_i }
+            let ba: i32 = w.contacts[ci].body_a
+            let bb: i32 = w.contacts[ci].body_b
+            let ia: u64 = ba.to_u64()
+            let ib: u64 = bb.to_u64()
+            let r_a: EcVec3 = w.contacts[ci].r_a
+            let r_b: EcVec3 = w.contacts[ci].r_b
+            let n: EcVec3 = w.contacts[ci].normal
+            let vr: EcVec3 = ec_v3_sub(
+                ec_v3_add(w.bodies[ib].vel, ec_v3_cross(w.bodies[ib].ang_vel, r_b)),
+                ec_v3_add(w.bodies[ia].vel, ec_v3_cross(w.bodies[ia].ang_vel, r_a)),
+            )
+            w.contacts[ci].vn_post = ec_v3_dot(vr, n)
+
+            if w.warm_start_enabled {
+                let sa: u32 = w.contacts[ci].sub_a
+                let sb: u32 = w.contacts[ci].sub_b
+                let pt_c: EcVec3 = w.contacts[ci].point
+                let (klo, khi): (u64, u64) = ec_warm_keys(
+                    ba,
+                    bb,
+                    sa,
+                    sb,
+                    w.contacts[ci].feat_id,
+                )
+                let entry: EcWarmEntry = EcWarmEntry {
+                    key_lo: klo,
+                    key_hi: khi,
+                    stamp: w.step_count,
+                    point: pt_c,
+                    jn: w.contacts[ci].jn,
+                    jt1: w.contacts[ci].jt1,
+                    jt2: w.contacts[ci].jt2,
+                    j_twist: w.contacts[ci].j_twist,
+                    j_roll1: w.contacts[ci].j_roll1,
+                    j_roll2: w.contacts[ci].j_roll2,
+                    t1: w.contacts[ci].t1,
+                    t2: w.contacts[ci].t2,
+                    is_sliding: w.contacts[ci].is_sliding,
+                }
+                ec_warm_store(mut w.warm_table, move entry)
+                // Also mirror into manifold spatial slot 0..3 for flicker-free boundary fallback
+                let slot_i: u32 = (ci - s0).to_u32()
+                if slot_i < 4u32 {
+                    let (fklo, fkhi): (u64, u64) = ec_warm_keys(ba, bb, sa, sb, 0xF00000u32 | slot_i)
+                    let fentry: EcWarmEntry = EcWarmEntry {
+                        key_lo: fklo,
+                        key_hi: fkhi,
+                        stamp: w.step_count,
+                        point: pt_c,
+                        jn: w.contacts[ci].jn,
+                        jt1: w.contacts[ci].jt1,
+                        jt2: w.contacts[ci].jt2,
+                        j_twist: w.contacts[ci].j_twist,
+                        j_roll1: w.contacts[ci].j_roll1,
+                        j_roll2: w.contacts[ci].j_roll2,
+                        t1: w.contacts[ci].t1,
+                        t2: w.contacts[ci].t2,
+                        is_sliding: w.contacts[ci].is_sliding,
+                    }
+                    ec_warm_store(mut w.warm_table, move fentry)
+                }
+            }
+        }
+    }
+
+    // 5. Integrate positions & exact angular-momentum-preserving midpoint RK2 rotation
+    for i in 0u64..nb {
+        ec_integrate_body_pose(mut w.bodies[i], dt)
+    }
+
+    // 6. Split-impulse Nonlinear Gauss-Seidel (NGS) positional correction
+    ec_solve_positions_ngs(mut w)
+
+    // 7. Connected island sleep update
+    ec_update_sleep_islands(mut w, dt)
+
+    // 8. Telemetry & strict NaN/Inf audit
+    let awake_cnt: u32 = 0u32
+    let sleep_cnt: u32 = 0u32
+    let nan_cnt: u32 = 0u32
+    for i in 0u64..nb {
+        if !w.bodies[i].active { continue }
+        if !ec_v3_is_finite(w.bodies[i].pos)
+            || !ec_v3_is_finite(w.bodies[i].vel)
+            || !ec_v3_is_finite(w.bodies[i].ang_vel)
+            || !ec_quat_is_finite(w.bodies[i].quat)
+            || !ec_sym3_is_finite(w.bodies[i].inv_inertia_world)
+        {
+            nan_cnt += 1u32
+        }
+        if !w.bodies[i].is_static {
+            if w.bodies[i].asleep {
+                sleep_cnt += 1u32
+            } else {
+                awake_cnt += 1u32
+            }
+        }
+    }
+
+    EcStepStats {
+        broadphase_pairs: bp_pairs,
+        sat_queries,
+        active_contacts: nc.to_u32(),
+        warm_hits,
+        max_penetration: max_pen,
+        awake_bodies: awake_cnt,
+        sleeping_bodies: sleep_cnt,
+        nan_count: nan_cnt,
+    }
+}
+
+/// Measure exact total linear momentum `P = sum(m_i v_i)`,
+/// exact total angular momentum `L = sum(x_i x m_i v_i + R_i I_body_i R_i^T w_i)`,
+/// and total kinetic energy `KE = sum(0.5 m_i ||v_i||^2 + 0.5 w_i . (I_w_i w_i))`.
+pub fn ec_world_measure_momentum(w: EcContactWorld) -> EcMomentumSnapshot {
+    let lin_p: EcVec3 = ec_v3_zero()
+    let ang_l: EcVec3 = ec_v3_zero()
+    let ke: f64 = 0.0
+    let nan_cnt: u32 = 0u32
+
+    for i in 0u64..w.bodies.len() {
+        if !ec_body_is_movable(w.bodies[i]) { continue }
+        let m: f64 = w.bodies[i].mass
+        let x: EcVec3 = w.bodies[i].pos
+        let v: EcVec3 = w.bodies[i].vel
+        let om: EcVec3 = w.bodies[i].ang_vel
+        let p_i: EcVec3 = ec_v3_scale(v, m)
+        let l_orb: EcVec3 = ec_v3_cross(x, p_i)
+        let i_body: EcSymMat3 = w.bodies[i].inertia_body
+        let w_loc: EcVec3 = ec_mat3_t_mul_v3(w.bodies[i].rot, om)
+        let l_spin: EcVec3 = ec_mat3_mul_v3(w.bodies[i].rot, ec_sym3_mul_v3(i_body, w_loc))
+
+        lin_p = ec_v3_add(lin_p, p_i)
+        ang_l = ec_v3_add(ang_l, ec_v3_add(l_orb, l_spin))
+        ke += 0.5 * m * ec_v3_len_sq(v) + 0.5 * ec_v3_dot(om, l_spin)
+
+        if !ec_v3_is_finite(p_i) || !ec_v3_is_finite(l_spin) {
+            nan_cnt += 1u32
+        }
+    }
+
+    EcMomentumSnapshot {
+        linear_p: lin_p,
+        angular_l: ang_l,
+        kinetic_energy: ke,
+        nan_count: nan_cnt,
+    }
+}

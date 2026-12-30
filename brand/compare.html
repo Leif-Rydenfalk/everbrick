@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EVERBRICK — Movie vs. Live Engine Visual Comparison</title>
+<style>
+  :root { --bg:#081022; --card:#101b36; --line:rgba(255,255,255,0.12); --yellow:#f7c92a; --blue:#38bdf8; --ink:#f8fafc; --muted:#94a3b8; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--ink); line-height:1.5; }
+  header { position:sticky; top:0; z-index:20; background:rgba(8,16,34,0.92); backdrop-filter:blur(12px); border-bottom:1px solid var(--line); padding:14px 24px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }
+  .brand { display:flex; align-items:center; gap:12px; font-weight:800; letter-spacing:0.04em; }
+  .actions { display:flex; flex-wrap:wrap; gap:10px; }
+  .btn { padding:8px 14px; border-radius:10px; font-weight:700; font-size:0.86rem; text-decoration:none; border:1px solid var(--line); color:var(--ink); background:#17254a; cursor:pointer; }
+  .btn.primary { background:var(--yellow); color:#081022; border-color:var(--yellow); }
+  main { max-width:1440px; margin:0 auto; padding:24px; }
+  .hero { margin-bottom:24px; }
+  .hero h1 { margin:0 0 8px; font-size:clamp(1.6rem,3vw,2.4rem); }
+  .hero p { margin:0; color:var(--muted); max-width:84ch; }
+  .cmp-card { background:var(--card); border:1px solid var(--line); border-radius:18px; padding:18px; margin-bottom:22px; }
+  .cmp-head { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:14px; }
+  .cmp-head h2 { margin:0; font-size:1.2rem; color:var(--yellow); }
+  .tag { font-size:0.75rem; font-weight:800; padding:4px 10px; border-radius:999px; background:rgba(56,189,248,0.16); color:var(--blue); }
+  .cmp-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; }
+  figure { margin:0; background:#060c1a; border:1px solid var(--line); border-radius:14px; overflow:hidden; display:flex; flex-direction:column; }
+  figure img { width:100%; aspect-ratio:16/9; object-fit:cover; display:block; background:#040812; }
+  figcaption { padding:12px 14px; font-size:0.86rem; color:#cbd5e1; }
+  figcaption strong { color:#fff; }
+  .ref-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); gap:16px; margin-top:16px; }
+  .ref-tile figcaption span { display:block; margin-top:4px; color:var(--muted); font-size:0.82rem; }
+  .trailer-box { background:var(--card); border:1px solid var(--line); border-radius:18px; padding:18px; margin-bottom:24px; }
+  video { width:100%; aspect-ratio:16/9; border-radius:12px; background:#000; display:block; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <img src="./everbrick-logo-mark.svg" alt="EVERBRICK" width="32" height="32">
+      <span>EVERBRICK · THE LEGO MOVIE vs. LIVE ENGINE BOARD</span>
+    </div>
+    <div class="actions">
+      <a class="btn primary" href="https://play.ce-net.com/everbrick/" target="_blank" rel="noopener">Play Live Game</a>
+      <a class="btn" href="./index.html">Official Brand Site</a>
+      <button class="btn" onclick="location.reload()">Refresh Latest Captures</button>
+    </div>
+  </header>
+  <main>
+    <div class="hero">
+      <h1>The LEGO Movie (2014) &amp; Creator Expert vs. Everbrick Live Engine</h1>
+      <p>Side-by-side reference benchmark board driven directly by our ONE unified engine (WebGL2 + Vulkan at 319–552 FPS). Upgraded continuously across every iteration until streets, 1:1 livable modular houses, animated minifigures, drivable vehicles, water, smoke, and explosions match the film.</p>
+    </div>
+    <section class="trailer-box">
+      <div class="cmp-head"><h2>Latest Official Engine Launch Trailer (20s, 217k Bricks, 600/600 Frames)</h2><span class="tag">LIVE ENGINE CAPTURE</span></div>
+      <video controls playsinline preload="metadata" poster="./media/v53/engine_smoke_explosion.png" src="./media/everbrick-launch-trailer-v5.mp4"></video>
+    </section>
+    
+    <section class="cmp-card">
+      <div class="cmp-head"><h2>1. Bricksburg Street &amp; Wide Boulevard</h2><span class="tag">LIVE SIDE-BY-SIDE</span></div>
+      <div class="cmp-grid">
+        <figure><img src="./media/refs/lego_ref_05.jpg" alt="1. Bricksburg Street &amp; Wide Boulevard Movie Reference"><figcaption><strong>REFERENCE (THE LEGO MOVIE / CREATOR EXPERT)</strong><br>Movie: Wide 4-lane glossy tiled street, spacious sidewalks, rich varied storefronts &amp; townhouses, zero crowding.</figcaption></figure>
+        <figure><img src="./media/v53/engine_street.png" alt="1. Bricksburg Street &amp; Wide Boulevard Everbrick Live Engine"><figcaption><strong>EVERBRICK ONE-ENGINE CAPTURE (LIVE VULKAN / WASM)</strong><br>Engine v5.3 -&gt; v6.0 Target: Expanding street from 16 -&gt; 64 studs (4 drivable lanes + 12-stud sidewalks), eliminating collisions, replacing boxy towers with true 1:1 Creator-Expert houses.</figcaption></figure>
+      </div>
+    </section>
+    <section class="cmp-card">
+      <div class="cmp-head"><h2>2. Modular Houses &amp; Rooftop Variety</h2><span class="tag">LIVE SIDE-BY-SIDE</span></div>
+      <div class="cmp-grid">
+        <figure><img src="./media/refs/ref_modular_house_04.jpg" alt="2. Modular Houses &amp; Rooftop Variety Movie Reference"><figcaption><strong>REFERENCE (THE LEGO MOVIE / CREATOR EXPERT)</strong><br>Movie / 10243: Deep 3D facades, fluted pilasters, vine pergola, openable doorways, sidewalk cafes, exterior staircases, varied silhouettes.</figcaption></figure>
+        <figure><img src="./media/v53/engine_city_houses.png" alt="2. Modular Houses &amp; Rooftop Variety Everbrick Live Engine"><figcaption><strong>EVERBRICK ONE-ENGINE CAPTURE (LIVE VULKAN / WASM)</strong><br>Engine v5.3 -&gt; v6.0 Target: Codex xhigh rewriting building generator into 8 distinct livable Creator-Expert modular archetypes with interiors, stoops, bays, balconies, and zero repeats.</figcaption></figure>
+      </div>
+    </section>
+    <section class="cmp-card">
+      <div class="cmp-head"><h2>3. Brick Ocean Water, Waves &amp; Foam</h2><span class="tag">LIVE SIDE-BY-SIDE</span></div>
+      <div class="cmp-grid">
+        <figure><img src="./media/refs/lego_ref_03.jpg" alt="3. Brick Ocean Water, Waves &amp; Foam Movie Reference"><figcaption><strong>REFERENCE (THE LEGO MOVIE / CREATOR EXPERT)</strong><br>Movie: Vivid translucent blue brick tiles, stepped 3D wave crests, sparkling white round foam studs, crisp shadows &amp; ship smoke.</figcaption></figure>
+        <figure><img src="./media/v53/engine_harbor_water.png" alt="3. Brick Ocean Water, Waves &amp; Foam Everbrick Live Engine"><figcaption><strong>EVERBRICK ONE-ENGINE CAPTURE (LIVE VULKAN / WASM)</strong><br>Engine v5.3 (367 FPS GTX 1060): Giant flat ocean squares eliminated; vivid cobalt/azure translucent tiles + diagonal 15 Hz wave crests + ship wakes &amp; rising round smoke studs.</figcaption></figure>
+      </div>
+    </section>
+    <section class="cmp-card">
+      <div class="cmp-head"><h2>4. Volumetric Brick Explosions &amp; Smoke</h2><span class="tag">LIVE SIDE-BY-SIDE</span></div>
+      <div class="cmp-grid">
+        <figure><img src="./media/refs/lego_water_01.jpg" alt="4. Volumetric Brick Explosions &amp; Smoke Movie Reference"><figcaption><strong>REFERENCE (THE LEGO MOVIE / CREATOR EXPERT)</strong><br>Movie: Stepped incandescent yellow-&gt;orange-&gt;red brick fireball + billowing translucent round-stud smoke plumes + warm rim-lit plastic.</figcaption></figure>
+        <figure><img src="./media/v53/engine_smoke_explosion.png" alt="4. Volumetric Brick Explosions &amp; Smoke Everbrick Live Engine"><figcaption><strong>EVERBRICK ONE-ENGINE CAPTURE (LIVE VULKAN / WASM)</strong><br>Engine v5.3 (217k bricks, 15 Hz): 1:1 translucent polycarbonate round cylinders &amp; studded bricks, blazing golden-white core, bonded multi-brick debris chunks.</figcaption></figure>
+      </div>
+    </section>
+    <section class="cmp-card">
+      <div class="cmp-head"><h2>5. Monorail, Traffic Lanes &amp; Skyscraper Canyon</h2><span class="tag">LIVE SIDE-BY-SIDE</span></div>
+      <div class="cmp-grid">
+        <figure><img src="./media/refs/lego_ref_06.jpg" alt="5. Monorail, Traffic Lanes &amp; Skyscraper Canyon Movie Reference"><figcaption><strong>REFERENCE (THE LEGO MOVIE / CREATOR EXPERT)</strong><br>Movie: Wide multi-lane traffic moving cleanly without clipping, overhead gantries, elevated blue/white monorail, warm sunlit canyon haze.</figcaption></figure>
+        <figure><img src="./media/v53/engine_plume_city.png" alt="5. Monorail, Traffic Lanes &amp; Skyscraper Canyon Everbrick Live Engine"><figcaption><strong>EVERBRICK ONE-ENGINE CAPTURE (LIVE VULKAN / WASM)</strong><br>Engine v5.3 -&gt; v6.0 Target: Strict lane-following traffic spacing (&gt;=18 studs), zero-clipping sidewalk NPC crowd physics, seated minifigure drivers inside 6/8-wide cars.</figcaption></figure>
+      </div>
+    </section>
+    <section class="cmp-card">
+      <div class="cmp-head"><h2>6. Spaceships, Planets &amp; Cosmos</h2><span class="tag">LIVE SIDE-BY-SIDE</span></div>
+      <div class="cmp-grid">
+        <figure><img src="./media/refs/ref_vehicles_cars_01.jpg" alt="6. Spaceships, Planets &amp; Cosmos Movie Reference"><figcaption><strong>REFERENCE (THE LEGO MOVIE / CREATOR EXPERT)</strong><br>Movie: Crisp glowing translucent thruster studs, deep starfield, vibrant plastic contrast.</figcaption></figure>
+        <figure><img src="./media/v53/engine_orbit_cosmos.png" alt="6. Spaceships, Planets &amp; Cosmos Everbrick Live Engine"><figcaption><strong>EVERBRICK ONE-ENGINE CAPTURE (LIVE VULKAN / WASM)</strong><br>Engine v5.3 (552 FPS GTX 1060): Seamless ground-to-orbit transition from livable city to real spherical cratered Moon, Mars, asteroid belt &amp; ringed Saturn.</figcaption></figure>
+      </div>
+    </section>
+    <h2 style="margin:36px 0 8px;color:var(--yellow);">Full Reference Library (14 Curated Film &amp; Modular House Stills)</h2>
+    <p style="margin:0 0 12px;color:var(--muted);">Every reference image actively inspected by our parallel engineering agents while upgrading architecture, streets, vehicles, minifigures, water, smoke, explosions, and shaders.</p>
+    <div class="ref-grid">
+        <figure class="ref-tile">
+          <img src="./media/refs/lego_ref_05.jpg" alt="Bricksburg Street Corner (The LEGO Movie 2014)" loading="lazy">
+          <figcaption><strong>Bricksburg Street Corner (The LEGO Movie 2014)</strong><span>Wide glossy tiled street, cream townhouses w/ dark lintels, terracotta mansard dormers, utility poles + wires, striped-awning food truck, brick mosaic billboard.</span></figcaption>
+        </figure>
+        <figure class="ref-tile">
+          <img src="./media/refs/lego_ref_02.jpg" alt="Bricksburg Morning Skyline &amp; Rooftops (The LEGO Movie 2014)" loading="lazy">
+          <figcaption><strong>Bricksburg Morning Skyline &amp; Rooftops (The LEGO Movie 2014)</strong><span>Layered varied silhouettes: sage-green pagoda turret w/ gold finial &amp; red lanterns, circular rooftop emblem sign, scaffolding, Art Deco stepped skyline, warm golden haze.</span></figcaption>
+        </figure>
+        <figure class="ref-tile">
+          <img src="./media/refs/lego_ref_06.jpg" alt="Bricksburg Monorail &amp; Multi-Lane Traffic Canyon (The LEGO Movie 2014)" loading="lazy">
+          <figcaption><strong>Bricksburg Monorail &amp; Multi-Lane Traffic Canyon (The LEGO Movie 2014)</strong><span>Wide multi-lane traffic canyon, overhead yellow traffic gantry, sleek blue-and-white elevated monorail train, glowing golden canyon mist.</span></figcaption>
+        </figure>
+        <figure class="ref-tile">
+          <img src="./media/refs/ref_modular_house_04.jpg" alt="1:1 Livable Creator-Expert Street Level (10243 Parisian Restaurant)" loading="lazy">
+          <figcaption><strong>1:1 Livable Creator-Expert Street Level (10243 Parisian Restaurant)</strong><span>Real 3D facade depth: recessed wooden windows, fluted white pilasters, vine pergola + yellow lanterns, crimson doorway canopy, outdoor cafe tables, exterior stairs, wide sidewalk.</span></figcaption>
+        </figure>
+        <figure class="ref-tile">
+          <img src="./media/refs/ref_modular_house_02.jpg" alt="1:1 Creator-Expert Sculpted Roof &amp; Dormers (10243)" loading="lazy">
+          <figcaption><strong>1:1 Creator-Expert Sculpted Roof &amp; Dormers (10243)</strong><span>Curved dark-blue mansard roof, sculpted protruding white arched dormers, stone corner quoins, multi-flue brick chimney.</span></figcaption>
+        </figure>
+        <figure class="ref-tile">
+          <img src="./media/refs/ref_modular_house_01.jpg" alt="1:1 Creator-Expert Full Multi-Story Modular House (10243)" loading="lazy">
+          <figcaption><strong>1:1 Creator-Expert Full Multi-Story Modular House (10243)</strong><span>True minifigure-scale 3-story livable architecture with terrace, staircase, balcony, shopfront, and detailed roof.</span></figcaption>
+        </figure>
+        <figure class="ref-tile">
+          <img src="./media/refs/lego_water_01.jpg" alt="Volumetric Brick Fireball &amp; Micro-Scuffed ABS Plastic (The LEGO Movie 2014)" loading="lazy">
+          <figcaption><strong>Volumetric Brick Fireball &amp; Micro-Scuffed ABS Plastic (The LEGO Movie 2014)</strong><span>Stepped incandescent yellow-to-orange-to-red volumetric brick explosion casting warm orange rim-light onto micro-scratched beveled black plastic.</span></figcaption>
+        </figure>
+        <figure class="ref-tile">
+          <img src="./media/refs/ref_minifig_anim_01.jpg" alt="1:1 Minifigures Driving Inside Cockpit (The LEGO Movie 2014)" loading="lazy">
+          <figcaption><strong>1:1 Minifigures Driving Inside Cockpit (The LEGO Movie 2014)</strong><span>Emmet, Lucy &amp; MetalBeard seated inside a real brick vehicle cockpit gripping the steering wheel with C-clamp hands, warm ABS subsurface glow.</span></figcaption>
+        </figure>
+        <figure class="ref-tile">
+          <img src="./media/refs/ref_minifig_anim_02.jpg" alt="1:1 Minifigure Proportions &amp; Expressive Pose (The LEGO Movie 2014)" loading="lazy">
+          <figcaption><strong>1:1 Minifigure Proportions &amp; Expressive Pose (The LEGO Movie 2014)</strong><span>Tapered trapezoid torso, cylindrical head with stud, raised articulated arms &amp; C-hands, crisp printed safety vest &amp; joyful expression.</span></figcaption>
+        </figure>
+        <figure class="ref-tile">
+          <img src="./media/refs/ref_vehicles_cars_03.jpg" alt="Open-Cockpit Brick Vehicle &amp; Exhaust Flame (The LEGO Movie 2014)" loading="lazy">
+          <figcaption><strong>Open-Cockpit Brick Vehicle &amp; Exhaust Flame (The LEGO Movie 2014)</strong><span>Super Cycle with two seated minifigures, real wheels/fenders, tilted brick armor, and glowing brick exhaust flame.</span></figcaption>
+        </figure>
+        <figure class="ref-tile">
+          <img src="./media/refs/ref_vehicles_cars_01.jpg" alt="Spaceship &amp; Deep Space Starfield (The LEGO Movie 2014)" loading="lazy">
+          <figcaption><strong>Spaceship &amp; Deep Space Starfield (The LEGO Movie 2014)</strong><span>Benny&#x27;s Spaceship with translucent neon red/green/cyan engine studs, yellow cockpit canopy, and wing lasers.</span></figcaption>
+        </figure>
+        <figure class="ref-tile">
+          <img src="./media/refs/ref_water_ocean_02.jpg" alt="Double-Decker Couch &amp; Glossy Brick Seams (The LEGO Movie 2014)" loading="lazy">
+          <figcaption><strong>Double-Decker Couch &amp; Glossy Brick Seams (The LEGO Movie 2014)</strong><span>Visible hand-assembled brick seams, warm atmospheric bounce lighting, and authentic ABS plastic specular sheen.</span></figcaption>
+        </figure>
+        <figure class="ref-tile">
+          <img src="./media/refs/lego_ref_03.jpg" alt="Octan Tower &amp; Glowing Volcanic/Ocean Contrast (The LEGO Movie 2014)" loading="lazy">
+          <figcaption><strong>Octan Tower &amp; Glowing Volcanic/Ocean Contrast (The LEGO Movie 2014)</strong><span>Dramatic red-orange fire glow reflecting off dark beveled cliff bricks beside brick-built ocean water.</span></figcaption>
+        </figure>
+        <figure class="ref-tile">
+          <img src="./media/refs/lego_ref_01.jpg" alt="Miniature Table-Top City Scale &amp; Lighting (The LEGO Movie 2014)" loading="lazy">
+          <figcaption><strong>Miniature Table-Top City Scale &amp; Lighting (The LEGO Movie 2014)</strong><span>True toy-scale depth of field, warm volumetric overhead rays, and colorful varied city towers.</span></figcaption>
+        </figure></div>
+  </main>
+</body>
+</html>

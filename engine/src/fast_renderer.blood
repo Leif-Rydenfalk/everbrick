@@ -1,0 +1,2642 @@
+namespace everbrick
+
+// Everbrick Custom High-Efficiency Pure Blood 3D Brick Rasterizer (`fast_renderer.blood`).
+//
+// Zero ambient host capabilities (`caps: []`), zero JavaScript, zero C/Rust shims.
+// Architecture:
+//   1. General Scene Render Buffer API (`eb_rend_new`, `eb_rend_clear`, `eb_rend_set_camera`,
+//      `eb_rend_set_sun`, `eb_rend_set_shadow_focus`, `eb_rend_set_sky`, `eb_rend_submit_brick`,
+//      `eb_rend_submit_aabb`, `eb_rend_submit_cylinder_stud`, `eb_rend_submit_minifig`,
+//      `eb_rend_submit_water`, `eb_rend_submit_splash_ring`, `eb_rend_submit_beam`,
+//      `eb_rend_flush_frame`, `eb_rend_flush_frame_par`).
+//   2. 6-plane frustum culling + world-space back-face culling + near-plane clipping.
+//   3. Directional orthographic shadow map with 4-tap PCF soft shadows.
+//   4. Horizontal L2-cache-resident band binning + parallel multi-core scanline
+//      early-Z rasterizer (`std.tasks.par_for_chunks_mut`).
+//   5. Perspective-correct brick-space UV interpolation with 3-tier LOD LEGO studs,
+//      chamfered brick edges, running-bond masonry courses, glossy ABS plastic specular
+//      (IOR 1.54), LEGO-styled studded translucent water with discrete wave crests &
+//      impact foam rings, sky dome + fluffy clouds + fog + additive energy beams + HUD.
+
+// -----------------------------------------------------------------------------
+// Public Render Flags & Shape Codes
+// -----------------------------------------------------------------------------
+
+pub const RFLAG_NONE: u32 = 0u32
+pub const RFLAG_STUDS: u32 = 1u32
+pub const RFLAG_GLOW: u32 = 2u32
+pub const RFLAG_GLASS: u32 = 4u32
+pub const RFLAG_NO_SHADOW: u32 = 8u32
+pub const RFLAG_MASONRY: u32 = 16u32
+pub const RFLAG_SMOOTH_SHADE: u32 = 32u32
+
+// Bits 8..10 select brick primitive geometry shape (0 = box, 1..4 = wedge slope, 5 = tapered torso)
+pub const RSHAPE_BOX: u32 = 0u32
+pub const RSHAPE_SLOPE_PX: u32 = 1u32 << 8u32
+pub const RSHAPE_SLOPE_NX: u32 = 2u32 << 8u32
+pub const RSHAPE_SLOPE_PZ: u32 = 3u32 << 8u32
+pub const RSHAPE_SLOPE_NZ: u32 = 4u32 << 8u32
+pub const RSHAPE_TORSO: u32 = 5u32 << 8u32
+
+pub const REND_DEFAULT_SHADOW_SIZE: u32 = 768u32
+pub const REND_NUM_BANDS: u32 = 24u32
+
+// -----------------------------------------------------------------------------
+// Internal Fast Math Helpers
+// -----------------------------------------------------------------------------
+
+@inline(always)
+priv fn rf_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn rf_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn rf_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn rf_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+@inline(always)
+priv fn rf_len3(x: f32, y: f32, z: f32) -> f32 {
+    std.f32.sqrt(x * x + y * y + z * z)
+}
+
+@inline(always)
+priv fn ri_min(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn ri_max(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn rgb_r(c: u32) -> f32 {
+    let s: f32 = ((c >> 16u32) & 255u32).to_f32() * (1.0f32 / 255.0f32)
+    s * s
+}
+
+@inline(always)
+priv fn rgb_g(c: u32) -> f32 {
+    let s: f32 = ((c >> 8u32) & 255u32).to_f32() * (1.0f32 / 255.0f32)
+    s * s
+}
+
+@inline(always)
+priv fn rgb_b(c: u32) -> f32 {
+    let s: f32 = (c & 255u32).to_f32() * (1.0f32 / 255.0f32)
+    s * s
+}
+
+/// Fast ACES-like filmic tone map + crisp sRGB gamma -> [0..255] u8.
+@inline(always)
+priv fn tonemap_u8(v: f32) -> u8 {
+    let x: f32 = if v < 0.0f32 { 0.0f32 } else { v }
+    let m: f32 = (x * (2.51f32 * x + 0.03f32)) / (x * (2.43f32 * x + 0.59f32) + 0.14f32)
+    let c: f32 = rf_clamp(m, 0.0f32, 1.0f32)
+    let s: f32 = std.f32.sqrt(c)
+    let s2: f32 = rf_clamp(s * 0.94f32 + c * 0.06f32, 0.0f32, 1.0f32)
+    (s2 * 255.0f32 + 0.5f32).to_u8()
+}
+
+@inline(always)
+priv fn qrot_x(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32) -> f32 {
+    let tx: f32 = 2.0f32 * (qy * vz - qz * vy)
+    let ty: f32 = 2.0f32 * (qz * vx - qx * vz)
+    let tz: f32 = 2.0f32 * (qx * vy - qy * vx)
+    vx + qw * tx + (qy * tz - qz * ty)
+}
+
+@inline(always)
+priv fn qrot_y(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32) -> f32 {
+    let tx: f32 = 2.0f32 * (qy * vz - qz * vy)
+    let ty: f32 = 2.0f32 * (qz * vx - qx * vz)
+    let tz: f32 = 2.0f32 * (qx * vy - qy * vx)
+    vy + qw * ty + (qz * tx - qx * tz)
+}
+
+@inline(always)
+priv fn qrot_z(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32) -> f32 {
+    let tx: f32 = 2.0f32 * (qy * vz - qz * vy)
+    let ty: f32 = 2.0f32 * (qz * vx - qx * vz)
+    let tz: f32 = 2.0f32 * (qx * vy - qy * vx)
+    vz + qw * tz + (qx * ty - qy * tx)
+}
+
+/// Build quaternion from yaw (Y), pitch (X), roll (Z) Euler angles (radians).
+pub fn rend_quat_ypr(yaw: f32, pitch: f32, roll: f32) -> (f32, f32, f32, f32) {
+    let cy: f32 = std.f32.cos(yaw * 0.5f32)
+    let sy: f32 = std.f32.sin(yaw * 0.5f32)
+    let cp: f32 = std.f32.cos(pitch * 0.5f32)
+    let sp: f32 = std.f32.sin(pitch * 0.5f32)
+    let cr: f32 = std.f32.cos(roll * 0.5f32)
+    let sr: f32 = std.f32.sin(roll * 0.5f32)
+    let qw: f32 = cy * cp * cr + sy * sp * sr
+    let qx: f32 = cy * sp * cr + sy * cp * sr
+    let qy: f32 = sy * cp * cr - cy * sp * sr
+    let qz: f32 = cy * cp * sr - sy * sp * cr
+    (qx, qy, qz, qw)
+}
+
+@inline(always)
+priv fn mf_wx(px: f32, cy: f32, sy: f32, lx: f32, lz: f32) -> f32 {
+    px + cy * lx + sy * lz
+}
+
+@inline(always)
+priv fn mf_wz(pz: f32, cy: f32, sy: f32, lx: f32, lz: f32) -> f32 {
+    pz - sy * lx + cy * lz
+}
+
+// -----------------------------------------------------------------------------
+// Scene Command & Prepared Rasterizer Structs (borrowed by default for speed!)
+// -----------------------------------------------------------------------------
+
+pub struct RenderCam {
+    pub ex: f32
+    pub ey: f32
+    pub ez: f32
+    pub rx: f32
+    pub ry: f32
+    pub rz: f32
+    pub ux: f32
+    pub uy: f32
+    pub uz: f32
+    pub fx: f32
+    pub fy: f32
+    pub fz: f32
+    pub fov_y: f32
+    pub aspect: f32
+    pub near_z: f32
+    pub far_z: f32
+    pub tan_hy: f32
+    pub tan_hx: f32
+    pub cos_hx: f32
+    pub sin_hx: f32
+    pub cos_hy: f32
+    pub sin_hy: f32
+}
+
+pub struct RenderSun {
+    pub dx: f32
+    pub dy: f32
+    pub dz: f32
+    pub sr: f32
+    pub sg: f32
+    pub sb: f32
+    pub ar: f32
+    pub ag: f32
+    pub ab: f32
+    pub sky_top_r: f32
+    pub sky_top_g: f32
+    pub sky_top_b: f32
+    pub sky_hor_r: f32
+    pub sky_hor_g: f32
+    pub sky_hor_b: f32
+    pub fog_start: f32
+    pub fog_end: f32
+    pub space_blend: f32
+    pub sm_fx: f32
+    pub sm_fy: f32
+    pub sm_fz: f32
+    pub sm_rad: f32
+    pub sm_rx: f32
+    pub sm_ry: f32
+    pub sm_rz: f32
+    pub sm_ux: f32
+    pub sm_uy: f32
+    pub sm_uz: f32
+    pub sm_lx: f32
+    pub sm_ly: f32
+    pub sm_lz: f32
+    pub sm_size: u32
+}
+
+@derive(Copy)
+pub struct BrickCmd {
+    pub cx: f32
+    pub cy: f32
+    pub cz: f32
+    pub hx: f32
+    pub hy: f32
+    pub hz: f32
+    pub qx: f32
+    pub qy: f32
+    pub qz: f32
+    pub qw: f32
+    pub color_rgb: u32
+    pub flags: u32
+}
+
+@derive(Copy)
+pub struct CylCmd {
+    pub cx: f32
+    pub cy: f32
+    pub cz: f32
+    pub radius: f32
+    pub height: f32
+    pub qx: f32
+    pub qy: f32
+    pub qz: f32
+    pub qw: f32
+    pub color_rgb: u32
+    pub flags: u32
+}
+
+@derive(Copy)
+pub struct WaterCmd {
+    pub x0: f32
+    pub z0: f32
+    pub x1: f32
+    pub z1: f32
+    pub y: f32
+    pub time: f32
+    pub color_rgb: u32
+}
+
+@derive(Copy)
+pub struct SplashRingCmd {
+    pub x: f32
+    pub z: f32
+    pub radius: f32
+    pub strength: f32
+}
+
+@derive(Copy)
+pub struct BeamCmd {
+    pub ax: f32
+    pub ay: f32
+    pub az: f32
+    pub bx: f32
+    pub by: f32
+    pub bz: f32
+    pub radius: f32
+    pub core_rgb: u32
+    pub halo_rgb: u32
+    pub intensity: f32
+}
+
+/// Prepared screen-space triangle (non-Copy: borrowed directly in hot scanline loop!).
+pub struct ScreenTri {
+    pub x0: f32
+    pub y0: f32
+    pub iz0: f32
+    pub bu0: f32
+    pub bv0: f32
+    pub su0: f32
+    pub sv0: f32
+    pub sz0: f32
+    pub x1: f32
+    pub y1: f32
+    pub iz1: f32
+    pub bu1: f32
+    pub bv1: f32
+    pub su1: f32
+    pub sv1: f32
+    pub sz1: f32
+    pub x2: f32
+    pub y2: f32
+    pub iz2: f32
+    pub bu2: f32
+    pub bv2: f32
+    pub su2: f32
+    pub sv2: f32
+    pub sz2: f32
+    pub nx: f32
+    pub ny: f32
+    pub nz: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub face_w: f32
+    pub face_h: f32
+    pub sun_u: f32
+    pub sun_v: f32
+    pub flags: u32
+    pub min_y: i32
+    pub max_y: i32
+}
+
+@derive(Copy)
+pub struct ShadowTri {
+    pub x0: f32
+    pub y0: f32
+    pub z0: f32
+    pub x1: f32
+    pub y1: f32
+    pub z1: f32
+    pub x2: f32
+    pub y2: f32
+    pub z2: f32
+    pub min_y: i32
+    pub max_y: i32
+}
+
+@derive(Copy)
+priv struct ClipVert {
+    pub cx: f32
+    pub cy: f32
+    pub cz: f32
+    pub bu: f32
+    pub bv: f32
+    pub su: f32
+    pub sv: f32
+    pub sz: f32
+}
+
+@derive(Copy)
+pub struct RenderStats {
+    pub submitted_bricks: u32
+    pub submitted_cyls: u32
+    pub culled_bricks: u32
+    pub raster_tris: u32
+    pub shadow_tris: u32
+}
+
+pub struct RenderScene {
+    pub cam: RenderCam
+    pub sun: RenderSun
+    pub bricks: Vec<BrickCmd>
+    pub cyls: Vec<CylCmd>
+    pub waters: Vec<WaterCmd>
+    pub splashes: Vec<SplashRingCmd>
+    pub beams: Vec<BeamCmd>
+    pub tris: Vec<ScreenTri>
+    pub shadow_tris: Vec<ShadowTri>
+    pub shadow_z: Vec<f32>
+    pub band_counts: Vec<u32>
+    pub band_offs: Vec<u32>
+    pub band_indices: Vec<u32>
+    pub sh_band_counts: Vec<u32>
+    pub sh_band_offs: Vec<u32>
+    pub sh_band_indices: Vec<u32>
+    pub stats: RenderStats
+    pub width: u32
+    pub height: u32
+    pub shadow_enabled: bool
+}
+
+// -----------------------------------------------------------------------------
+// Scene Initialization & General Submit API
+// -----------------------------------------------------------------------------
+
+pub fn eb_rend_new_sized(shadow_size: u32) -> RenderScene {
+    let sm_sz: u32 = if shadow_size < 48u32 { 48u32 } else { shadow_size }
+    let cam: RenderCam = RenderCam {
+        ex: 0.0f32, ey: 18.0f32, ez: -35.0f32,
+        rx: 1.0f32, ry: 0.0f32, rz: 0.0f32,
+        ux: 0.0f32, uy: 1.0f32, uz: 0.0f32,
+        fx: 0.0f32, fy: -0.3f32, fz: 0.9539f32,
+        fov_y: 0.95f32, aspect: 16.0f32 / 9.0f32,
+        near_z: 0.35f32, far_z: 680.0f32,
+        tan_hy: 0.514f32, tan_hx: 0.914f32,
+        cos_hx: 0.738f32, sin_hx: 0.674f32,
+        cos_hy: 0.889f32, sin_hy: 0.457f32,
+    }
+    let sun: RenderSun = RenderSun {
+        dx: 0.52f32, dy: 0.74f32, dz: 0.42f32,
+        sr: 1.18f32, sg: 1.09f32, sb: 0.96f32,
+        ar: 0.34f32, ag: 0.46f32, ab: 0.68f32,
+        sky_top_r: 0.14f32, sky_top_g: 0.42f32, sky_top_b: 0.88f32,
+        sky_hor_r: 0.78f32, sky_hor_g: 0.89f32, sky_hor_b: 0.98f32,
+        fog_start: 155.0f32, fog_end: 540.0f32,
+        space_blend: 0.0f32,
+        sm_fx: 0.0f32, sm_fy: 10.0f32, sm_fz: 0.0f32,
+        sm_rad: 92.0f32,
+        sm_rx: 1.0f32, sm_ry: 0.0f32, sm_rz: 0.0f32,
+        sm_ux: 0.0f32, sm_uy: 1.0f32, sm_uz: 0.0f32,
+        sm_lx: 0.0f32, sm_ly: -1.0f32, sm_lz: 0.0f32,
+        sm_size: sm_sz,
+    }
+    let sh_len: u64 = (sm_sz * sm_sz).to_u64()
+    let sc: RenderScene = RenderScene {
+        cam: cam,
+        sun: sun,
+        bricks: Vec.with_capacity<BrickCmd>(256u64),
+        cyls: Vec.with_capacity<CylCmd>(128u64),
+        waters: Vec.with_capacity<WaterCmd>(8u64),
+        splashes: Vec.with_capacity<SplashRingCmd>(32u64),
+        beams: Vec.with_capacity<BeamCmd>(32u64),
+        tris: Vec.with_capacity<ScreenTri>(512u64),
+        shadow_tris: Vec.with_capacity<ShadowTri>(512u64),
+        shadow_z: Vec.filled<f32>(sh_len, 1.0e30f32),
+        band_counts: Vec.filled<u32>(REND_NUM_BANDS.to_u64(), 0u32),
+        band_offs: Vec.filled<u32>((REND_NUM_BANDS + 1u32).to_u64(), 0u32),
+        band_indices: Vec.with_capacity<u32>(512u64),
+        sh_band_counts: Vec.filled<u32>(REND_NUM_BANDS.to_u64(), 0u32),
+        sh_band_offs: Vec.filled<u32>((REND_NUM_BANDS + 1u32).to_u64(), 0u32),
+        sh_band_indices: Vec.with_capacity<u32>(512u64),
+        stats: RenderStats {
+            submitted_bricks: 0u32,
+            submitted_cyls: 0u32,
+            culled_bricks: 0u32,
+            raster_tris: 0u32,
+            shadow_tris: 0u32,
+        },
+        width: 1280u32,
+        height: 720u32,
+        shadow_enabled: true,
+    }
+    eb_rend_set_sun(mut sc, 0.54f32, 0.72f32, 0.43f32, 1.24f32, 1.14f32, 0.96f32, 0.36f32, 0.48f32, 0.70f32)
+    sc
+}
+
+pub fn eb_rend_new() -> RenderScene {
+    eb_rend_new_sized(REND_DEFAULT_SHADOW_SIZE)
+}
+
+pub fn eb_rend_clear(mut sc: RenderScene) {
+    sc.bricks.clear()
+    sc.cyls.clear()
+    sc.waters.clear()
+    sc.splashes.clear()
+    sc.beams.clear()
+    sc.tris.clear()
+    sc.shadow_tris.clear()
+    sc.stats = RenderStats {
+        submitted_bricks: 0u32,
+        submitted_cyls: 0u32,
+        culled_bricks: 0u32,
+        raster_tris: 0u32,
+        shadow_tris: 0u32,
+    }
+}
+
+pub fn eb_rend_set_camera(
+    mut sc: RenderScene,
+    ex: f32, ey: f32, ez: f32,
+    tx: f32, ty: f32, tz: f32,
+    fov_deg: f32,
+    aspect: f32,
+) {
+    let dfx: f32 = tx - ex
+    let dfy: f32 = ty - ey
+    let dfz: f32 = tz - ez
+    let fl: f32 = rf_max(1.0e-5f32, rf_len3(dfx, dfy, dfz))
+    let fx: f32 = dfx / fl
+    let fy: f32 = dfy / fl
+    let fz: f32 = dfz / fl
+
+    let rx0: f32 = -fz
+    let rz0: f32 = fx
+    let rl: f32 = rf_len3(rx0, 0.0f32, rz0)
+    let rx: f32 = if rl > 1.0e-5f32 { rx0 / rl } else { 1.0f32 }
+    let ry: f32 = 0.0f32
+    let rz: f32 = if rl > 1.0e-5f32 { rz0 / rl } else { 0.0f32 }
+
+    let ux: f32 = ry * fz - rz * fy
+    let uy: f32 = rz * fx - rx * fz
+    let uz: f32 = rx * fy - ry * fx
+
+    let fov_y: f32 = fov_deg * (std.f32.PI / 180.0f32)
+    let tan_hy: f32 = std.f32.tan(fov_y * 0.5f32)
+    let tan_hx: f32 = tan_hy * aspect
+    let inv_hx: f32 = 1.0f32 / std.f32.sqrt(1.0f32 + tan_hx * tan_hx)
+    let inv_hy: f32 = 1.0f32 / std.f32.sqrt(1.0f32 + tan_hy * tan_hy)
+
+    sc.cam = RenderCam {
+        ex: ex, ey: ey, ez: ez,
+        rx: rx, ry: ry, rz: rz,
+        ux: ux, uy: uy, uz: uz,
+        fx: fx, fy: fy, fz: fz,
+        fov_y: fov_y,
+        aspect: aspect,
+        near_z: 0.35f32,
+        far_z: 680.0f32,
+        tan_hy: tan_hy,
+        tan_hx: tan_hx,
+        cos_hx: inv_hx,
+        sin_hx: tan_hx * inv_hx,
+        cos_hy: inv_hy,
+        sin_hy: tan_hy * inv_hy,
+    }
+}
+
+pub fn eb_rend_set_sun(
+    mut sc: RenderScene,
+    sx: f32, sy: f32, sz: f32,
+    sr: f32, sg: f32, sb: f32,
+    ar: f32, ag: f32, ab: f32,
+) {
+    let sl: f32 = rf_max(1.0e-5f32, rf_len3(sx, sy, sz))
+    let dx: f32 = sx / sl
+    let dy: f32 = sy / sl
+    let dz: f32 = sz / sl
+
+    let lx: f32 = -dx
+    let ly: f32 = -dy
+    let lz: f32 = -dz
+
+    let rx0: f32 = -lz
+    let rz0: f32 = lx
+    let rl: f32 = rf_len3(rx0, 0.0f32, rz0)
+    let srx: f32 = if rl > 1.0e-5f32 { rx0 / rl } else { 1.0f32 }
+    let sry: f32 = 0.0f32
+    let srz: f32 = if rl > 1.0e-5f32 { rz0 / rl } else { 0.0f32 }
+    let sux: f32 = sry * lz - srz * ly
+    let suy: f32 = srz * lx - srx * lz
+    let suz: f32 = srx * ly - sry * lx
+
+    sc.sun.dx = dx
+    sc.sun.dy = dy
+    sc.sun.dz = dz
+    sc.sun.sr = sr
+    sc.sun.sg = sg
+    sc.sun.sb = sb
+    sc.sun.ar = ar
+    sc.sun.ag = ag
+    sc.sun.ab = ab
+    sc.sun.sm_rx = srx
+    sc.sun.sm_ry = sry
+    sc.sun.sm_rz = srz
+    sc.sun.sm_ux = sux
+    sc.sun.sm_uy = suy
+    sc.sun.sm_uz = suz
+    sc.sun.sm_lx = lx
+    sc.sun.sm_ly = ly
+    sc.sun.sm_lz = lz
+}
+
+pub fn eb_rend_set_shadow_focus(mut sc: RenderScene, fx: f32, fy: f32, fz: f32, radius: f32) {
+    sc.sun.sm_fx = fx
+    sc.sun.sm_fy = fy
+    sc.sun.sm_fz = fz
+    sc.sun.sm_rad = rf_max(12.0f32, radius)
+}
+
+pub fn eb_rend_set_sky(
+    mut sc: RenderScene,
+    top_r: f32, top_g: f32, top_b: f32,
+    hor_r: f32, hor_g: f32, hor_b: f32,
+    fog_start: f32, fog_end: f32,
+    space_blend: f32,
+) {
+    sc.sun.sky_top_r = top_r
+    sc.sun.sky_top_g = top_g
+    sc.sun.sky_top_b = top_b
+    sc.sun.sky_hor_r = hor_r
+    sc.sun.sky_hor_g = hor_g
+    sc.sun.sky_hor_b = hor_b
+    sc.sun.fog_start = fog_start
+    sc.sun.fog_end = fog_end
+    sc.sun.space_blend = rf_clamp(space_blend, 0.0f32, 1.0f32)
+}
+
+pub fn eb_rend_submit_brick(
+    mut sc: RenderScene,
+    cx: f32, cy: f32, cz: f32,
+    hx: f32, hy: f32, hz: f32,
+    qx: f32, qy: f32, qz: f32, qw: f32,
+    color_rgb: u32,
+    flags: u32,
+) {
+    sc.bricks.push(BrickCmd {
+        cx: cx, cy: cy, cz: cz,
+        hx: hx, hy: hy, hz: hz,
+        qx: qx, qy: qy, qz: qz, qw: qw,
+        color_rgb: color_rgb,
+        flags: flags,
+    })
+    sc.stats.submitted_bricks += 1u32
+}
+
+pub fn eb_rend_submit_aabb(
+    mut sc: RenderScene,
+    cx: f32, cy: f32, cz: f32,
+    hx: f32, hy: f32, hz: f32,
+    color_rgb: u32,
+    flags: u32,
+) {
+    eb_rend_submit_brick(mut sc, cx, cy, cz, hx, hy, hz, 0.0f32, 0.0f32, 0.0f32, 1.0f32, color_rgb, flags)
+}
+
+pub fn eb_rend_submit_cylinder_stud(
+    mut sc: RenderScene,
+    cx: f32, cy: f32, cz: f32,
+    radius: f32, height: f32,
+    qx: f32, qy: f32, qz: f32, qw: f32,
+    color_rgb: u32,
+    flags: u32,
+) {
+    sc.cyls.push(CylCmd {
+        cx: cx, cy: cy, cz: cz,
+        radius: radius, height: height,
+        qx: qx, qy: qy, qz: qz, qw: qw,
+        color_rgb: color_rgb,
+        flags: flags,
+    })
+    sc.stats.submitted_cyls += 1u32
+}
+
+pub fn eb_rend_submit_water(
+    mut sc: RenderScene,
+    x0: f32, z0: f32, x1: f32, z1: f32,
+    y: f32, time: f32, color_rgb: u32,
+) {
+    sc.waters.push(WaterCmd {
+        x0: x0, z0: z0, x1: x1, z1: z1,
+        y: y, time: time, color_rgb: color_rgb,
+    })
+}
+
+pub fn eb_rend_submit_splash_ring(
+    mut sc: RenderScene,
+    x: f32, z: f32,
+    radius: f32, strength: f32,
+) {
+    sc.splashes.push(SplashRingCmd {
+        x: x, z: z,
+        radius: radius,
+        strength: strength,
+    })
+}
+
+pub fn eb_rend_submit_beam(
+    mut sc: RenderScene,
+    ax: f32, ay: f32, az: f32,
+    bx: f32, by: f32, bz: f32,
+    radius: f32,
+    core_rgb: u32, halo_rgb: u32,
+    intensity: f32,
+) {
+    sc.beams.push(BeamCmd {
+        ax: ax, ay: ay, az: az,
+        bx: bx, by: by, bz: bz,
+        radius: radius,
+        core_rgb: core_rgb,
+        halo_rgb: halo_rgb,
+        intensity: intensity,
+    })
+}
+
+/// Submit a fully articulated, iconic LEGO Minifigure (total height ~4.4 studs)
+/// with swinging legs/feet, tapered trapezoidal torso, printed explorer badge,
+/// jetpack, articulated arms + bright yellow C-claw hands, glossy yellow cylindrical
+/// head with eyes & smile, and crested explorer visor helmet!
+pub fn eb_rend_submit_minifig(
+    mut sc: RenderScene,
+    px: f32, py: f32, pz: f32,
+    yaw: f32,
+    walk_phase: f32,
+    jump_blend: f32,
+    arm_raise: f32,
+    torso_rgb: u32,
+    leg_rgb: u32,
+    helmet_rgb: u32,
+    pack_rgb: u32,
+) {
+    let sy: f32 = std.f32.sin(yaw)
+    let cy: f32 = std.f32.cos(yaw)
+    let (rqx, rqy, rqz, rqw) = rend_quat_ypr(yaw, 0.0f32, 0.0f32)
+
+    let leg_swing: f32 = std.f32.sin(walk_phase) * 0.62f32 * (1.0f32 - jump_blend * 0.45f32) + jump_blend * 0.25f32
+    let arm_swing: f32 = -std.f32.sin(walk_phase) * 0.58f32
+    let bob: f32 = std.f32.abs(std.f32.cos(walk_phase)) * 0.10f32 * (1.0f32 - jump_blend)
+    let base_y: f32 = py + bob
+
+    let yellow_rgb: u32 = 0xFAD02Cu32
+    let dark_rgb: u32 = 0x1D2228u32
+    let belt_rgb: u32 = 0x262C34u32
+    let badge_rgb: u32 = 0xFFF2CCu32
+    let visor_rgb: u32 = 0x38D9FFu32
+
+    // 1. Twin articulated LEGO legs (pivot at hip y = 1.55)
+    let hip_y: f32 = base_y + 1.55f32
+    for side_i in 0i32..2i32 {
+        let sgn: f32 = if side_i == 0 { -1.0f32 } else { 1.0f32 }
+        let lx: f32 = sgn * 0.34f32
+        let ang: f32 = if side_i == 0 { leg_swing } else { -leg_swing }
+        let (lqx, lqy, lqz, lqw) = rend_quat_ypr(yaw, ang, 0.0f32)
+        let off_y: f32 = -0.74f32 * std.f32.cos(ang)
+        let off_z: f32 = 0.74f32 * std.f32.sin(ang)
+        eb_rend_submit_brick(
+            mut sc,
+            mf_wx(px, cy, sy, lx, off_z), hip_y + off_y, mf_wz(pz, cy, sy, lx, off_z),
+            0.29f32, 0.74f32, 0.34f32,
+            lqx, lqy, lqz, lqw,
+            leg_rgb, RFLAG_NONE,
+        )
+        let foot_y: f32 = -1.36f32 * std.f32.cos(ang) + 0.16f32 * std.f32.sin(ang)
+        let foot_z: f32 = 1.36f32 * std.f32.sin(ang) + 0.16f32 * std.f32.cos(ang)
+        eb_rend_submit_brick(
+            mut sc,
+            mf_wx(px, cy, sy, lx, foot_z), hip_y + foot_y, mf_wz(pz, cy, sy, lx, foot_z),
+            0.29f32, 0.19f32, 0.45f32,
+            lqx, lqy, lqz, lqw,
+            leg_rgb, RFLAG_NONE,
+        )
+    }
+
+    // 2. Hip pelvis brick + dark utility belt
+    eb_rend_submit_brick(
+        mut sc,
+        mf_wx(px, cy, sy, 0.0f32, 0.0f32), base_y + 1.68f32, mf_wz(pz, cy, sy, 0.0f32, 0.0f32),
+        0.64f32, 0.22f32, 0.38f32,
+        rqx, rqy, rqz, rqw,
+        belt_rgb, RFLAG_NONE,
+    )
+
+    // 3. Classic Tapered Trapezoidal LEGO Torso (`RSHAPE_TORSO`)
+    eb_rend_submit_brick(
+        mut sc,
+        mf_wx(px, cy, sy, 0.0f32, 0.0f32), base_y + 2.52f32, mf_wz(pz, cy, sy, 0.0f32, 0.0f32),
+        0.70f32, 0.68f32, 0.39f32,
+        rqx, rqy, rqz, rqw,
+        torso_rgb, RSHAPE_TORSO,
+    )
+    eb_rend_submit_brick(
+        mut sc,
+        mf_wx(px, cy, sy, 0.0f32, 0.39f32), base_y + 2.60f32, mf_wz(pz, cy, sy, 0.0f32, 0.39f32),
+        0.28f32, 0.22f32, 0.05f32,
+        rqx, rqy, rqz, rqw,
+        badge_rgb, RFLAG_NO_SHADOW,
+    )
+    eb_rend_submit_brick(
+        mut sc,
+        mf_wx(px, cy, sy, 0.0f32, 0.41f32), base_y + 2.60f32, mf_wz(pz, cy, sy, 0.0f32, 0.41f32),
+        0.13f32, 0.11f32, 0.04f32,
+        rqx, rqy, rqz, rqw,
+        visor_rgb, RFLAG_GLOW | RFLAG_NO_SHADOW,
+    )
+
+    // 4. Explorer Jetpack / Backpack on back (-Z) with twin glowing thrusters
+    eb_rend_submit_brick(
+        mut sc,
+        mf_wx(px, cy, sy, 0.0f32, -0.54f32), base_y + 2.52f32, mf_wz(pz, cy, sy, 0.0f32, -0.54f32),
+        0.48f32, 0.56f32, 0.22f32,
+        rqx, rqy, rqz, rqw,
+        pack_rgb, RFLAG_STUDS,
+    )
+    eb_rend_submit_cylinder_stud(
+        mut sc,
+        mf_wx(px, cy, sy, -0.24f32, -0.68f32), base_y + 2.10f32, mf_wz(pz, cy, sy, -0.24f32, -0.68f32),
+        0.16f32, 0.26f32,
+        rqx, rqy, rqz, rqw,
+        visor_rgb, RFLAG_GLOW | RFLAG_NO_SHADOW,
+    )
+    eb_rend_submit_cylinder_stud(
+        mut sc,
+        mf_wx(px, cy, sy, 0.24f32, -0.68f32), base_y + 2.10f32, mf_wz(pz, cy, sy, 0.24f32, -0.68f32),
+        0.16f32, 0.26f32,
+        rqx, rqy, rqz, rqw,
+        visor_rgb, RFLAG_GLOW | RFLAG_NO_SHADOW,
+    )
+
+    // 5. Articulated Arms + Iconic Yellow C-Claw LEGO Hands
+    let sh_y: f32 = base_y + 3.00f32
+    for side_i in 0i32..2i32 {
+        let sgn: f32 = if side_i == 0 { -1.0f32 } else { 1.0f32 }
+        let sh_x: f32 = sgn * 0.78f32
+        let ang: f32 = if side_i == 1 && arm_raise > 0.05f32 {
+            -arm_raise * 1.45f32
+        } else if side_i == 0 {
+            arm_swing - jump_blend * 0.65f32
+        } else {
+            -arm_swing - jump_blend * 0.65f32
+        }
+        let roll_s: f32 = sgn * 0.14f32
+        let (aqx, aqy, aqz, aqw) = rend_quat_ypr(yaw, ang, roll_s)
+        let ay: f32 = -0.52f32 * std.f32.cos(ang)
+        let az: f32 = -0.52f32 * std.f32.sin(ang)
+        eb_rend_submit_brick(
+            mut sc,
+            mf_wx(px, cy, sy, sh_x + sgn * 0.07f32, az), sh_y + ay, mf_wz(pz, cy, sy, sh_x + sgn * 0.07f32, az),
+            0.21f32, 0.54f32, 0.23f32,
+            aqx, aqy, aqz, aqw,
+            torso_rgb, RFLAG_NONE,
+        )
+        let hy: f32 = -1.12f32 * std.f32.cos(ang)
+        let hz: f32 = -1.12f32 * std.f32.sin(ang)
+        eb_rend_submit_cylinder_stud(
+            mut sc,
+            mf_wx(px, cy, sy, sh_x + sgn * 0.10f32, hz), sh_y + hy, mf_wz(pz, cy, sy, sh_x + sgn * 0.10f32, hz),
+            0.22f32, 0.28f32,
+            aqx, aqy, aqz, aqw,
+            yellow_rgb, RFLAG_NONE,
+        )
+    }
+
+    // 6. Yellow Neck Cylinder + Glossy Cylindrical LEGO Head + Printed Face
+    eb_rend_submit_cylinder_stud(
+        mut sc,
+        mf_wx(px, cy, sy, 0.0f32, 0.0f32), base_y + 3.28f32, mf_wz(pz, cy, sy, 0.0f32, 0.0f32),
+        0.28f32, 0.20f32,
+        rqx, rqy, rqz, rqw,
+        yellow_rgb, RFLAG_NONE,
+    )
+    eb_rend_submit_cylinder_stud(
+        mut sc,
+        mf_wx(px, cy, sy, 0.0f32, 0.0f32), base_y + 3.74f32, mf_wz(pz, cy, sy, 0.0f32, 0.0f32),
+        0.52f32, 0.78f32,
+        rqx, rqy, rqz, rqw,
+        yellow_rgb, RFLAG_SMOOTH_SHADE,
+    )
+    eb_rend_submit_brick(
+        mut sc,
+        mf_wx(px, cy, sy, -0.18f32, 0.50f32), base_y + 3.84f32, mf_wz(pz, cy, sy, -0.18f32, 0.50f32),
+        0.07f32, 0.08f32, 0.04f32,
+        rqx, rqy, rqz, rqw,
+        dark_rgb, RFLAG_NO_SHADOW,
+    )
+    eb_rend_submit_brick(
+        mut sc,
+        mf_wx(px, cy, sy, 0.18f32, 0.50f32), base_y + 3.84f32, mf_wz(pz, cy, sy, 0.18f32, 0.50f32),
+        0.07f32, 0.08f32, 0.04f32,
+        rqx, rqy, rqz, rqw,
+        dark_rgb, RFLAG_NO_SHADOW,
+    )
+    eb_rend_submit_brick(
+        mut sc,
+        mf_wx(px, cy, sy, 0.0f32, 0.51f32), base_y + 3.60f32, mf_wz(pz, cy, sy, 0.0f32, 0.51f32),
+        0.19f32, 0.045f32, 0.04f32,
+        rqx, rqy, rqz, rqw,
+        dark_rgb, RFLAG_NO_SHADOW,
+    )
+
+    // 7. Explorer Helmet Cap + Translucent Cyan Visor Brim + Top LEGO Stud
+    eb_rend_submit_cylinder_stud(
+        mut sc,
+        mf_wx(px, cy, sy, 0.0f32, -0.02f32), base_y + 4.20f32, mf_wz(pz, cy, sy, 0.0f32, -0.02f32),
+        0.59f32, 0.36f32,
+        rqx, rqy, rqz, rqw,
+        helmet_rgb, RFLAG_SMOOTH_SHADE,
+    )
+    eb_rend_submit_brick(
+        mut sc,
+        mf_wx(px, cy, sy, 0.0f32, 0.48f32), base_y + 4.06f32, mf_wz(pz, cy, sy, 0.0f32, 0.48f32),
+        0.52f32, 0.08f32, 0.28f32,
+        rqx, rqy, rqz, rqw,
+        visor_rgb, RFLAG_GLASS | RFLAG_NO_SHADOW,
+    )
+    eb_rend_submit_cylinder_stud(
+        mut sc,
+        mf_wx(px, cy, sy, 0.0f32, 0.0f32), base_y + 4.46f32, mf_wz(pz, cy, sy, 0.0f32, 0.0f32),
+        0.26f32, 0.20f32,
+        rqx, rqy, rqz, rqw,
+        helmet_rgb, RFLAG_NONE,
+    )
+}
+
+// -----------------------------------------------------------------------------
+// Geometry Transformation, Frustum Culling, Near-Plane Clipping & Band Binning
+// -----------------------------------------------------------------------------
+
+@inline(always)
+priv fn to_cam(cam: RenderCam, wx: f32, wy: f32, wz: f32) -> (f32, f32, f32) {
+    let dx: f32 = wx - cam.ex
+    let dy: f32 = wy - cam.ey
+    let dz: f32 = wz - cam.ez
+    let cx: f32 = dx * cam.rx + dy * cam.ry + dz * cam.rz
+    let cy: f32 = dx * cam.ux + dy * cam.uy + dz * cam.uz
+    let cz: f32 = dx * cam.fx + dy * cam.fy + dz * cam.fz
+    (cx, cy, cz)
+}
+
+@inline(always)
+priv fn to_shadow(sun: RenderSun, wx: f32, wy: f32, wz: f32, nx: f32, ny: f32, nz: f32) -> (f32, f32, f32) {
+    let bx: f32 = wx + nx * 0.26f32 + sun.dx * 0.16f32 - sun.sm_fx
+    let by: f32 = wy + ny * 0.26f32 + sun.dy * 0.16f32 - sun.sm_fy
+    let bz: f32 = wz + nz * 0.26f32 + sun.dz * 0.16f32 - sun.sm_fz
+    let inv_r: f32 = 0.5f32 / sun.sm_rad
+    let sm_f: f32 = sun.sm_size.to_f32()
+    let su: f32 = ((bx * sun.sm_rx + by * sun.sm_ry + bz * sun.sm_rz) * inv_r + 0.5f32) * sm_f
+    let sv: f32 = (0.5f32 - (bx * sun.sm_ux + by * sun.sm_uy + bz * sun.sm_uz) * inv_r) * sm_f
+    let sz: f32 = bx * sun.sm_lx + by * sun.sm_ly + bz * sun.sm_lz
+    (su, sv, sz)
+}
+
+@inline(always)
+priv fn to_shadow_caster(sun: RenderSun, wx: f32, wy: f32, wz: f32) -> (f32, f32, f32) {
+    let bx: f32 = wx - sun.sm_fx
+    let by: f32 = wy - sun.sm_fy
+    let bz: f32 = wz - sun.sm_fz
+    let inv_r: f32 = 0.5f32 / sun.sm_rad
+    let sm_f: f32 = sun.sm_size.to_f32()
+    let su: f32 = ((bx * sun.sm_rx + by * sun.sm_ry + bz * sun.sm_rz) * inv_r + 0.5f32) * sm_f
+    let sv: f32 = (0.5f32 - (bx * sun.sm_ux + by * sun.sm_uy + bz * sun.sm_uz) * inv_r) * sm_f
+    let sz: f32 = bx * sun.sm_lx + by * sun.sm_ly + bz * sun.sm_lz
+    (su, sv, sz)
+}
+
+@inline(always)
+priv fn frustum_reject_sphere(cam: RenderCam, wx: f32, wy: f32, wz: f32, rad: f32) -> bool {
+    let (cx, cy, cz) = to_cam(cam, wx, wy, wz)
+    if cz + rad < cam.near_z || cz - rad > cam.far_z { return true }
+    if std.f32.abs(cx) * cam.cos_hx - cz * cam.sin_hx > rad { return true }
+    if std.f32.abs(cy) * cam.cos_hy - cz * cam.sin_hy > rad { return true }
+    false
+}
+
+priv fn emit_shadow_quad(
+    mut sc: RenderScene,
+    p0x: f32, p0y: f32, p0z: f32,
+    p1x: f32, p1y: f32, p1z: f32,
+    p2x: f32, p2y: f32, p2z: f32,
+    p3x: f32, p3y: f32, p3z: f32,
+) {
+    let (x0, y0, z0) = to_shadow_caster(sc.sun, p0x, p0y, p0z)
+    let (x1, y1, z1) = to_shadow_caster(sc.sun, p1x, p1y, p1z)
+    let (x2, y2, z2) = to_shadow_caster(sc.sun, p2x, p2y, p2z)
+    let (x3, y3, z3) = to_shadow_caster(sc.sun, p3x, p3y, p3z)
+
+    let sm_max: f32 = sc.sun.sm_size.to_f32()
+    let min_x: f32 = rf_min(rf_min(x0, x1), rf_min(x2, x3))
+    let max_x: f32 = rf_max(rf_max(x0, x1), rf_max(x2, x3))
+    let min_y_f: f32 = rf_min(rf_min(y0, y1), rf_min(y2, y3))
+    let max_y_f: f32 = rf_max(rf_max(y0, y1), rf_max(y2, y3))
+    if max_x < 0.0f32 || min_x >= sm_max || max_y_f < 0.0f32 || min_y_f >= sm_max {
+        return
+    }
+
+    let sh_h: i32 = sc.sun.sm_size.to_i32() - 1
+    let my0: i32 = ri_max(0, std.f32.floor(rf_min(y0, rf_min(y1, y2))).to_i32())
+    let my1: i32 = ri_min(sh_h, std.f32.ceil(rf_max(y0, rf_max(y1, y2))).to_i32())
+    if my0 <= my1 {
+        sc.shadow_tris.push(ShadowTri {
+            x0: x0, y0: y0, z0: z0,
+            x1: x1, y1: y1, z1: z1,
+            x2: x2, y2: y2, z2: z2,
+            min_y: my0, max_y: my1,
+        })
+    }
+    let ny0: i32 = ri_max(0, std.f32.floor(rf_min(y0, rf_min(y2, y3))).to_i32())
+    let ny1: i32 = ri_min(sh_h, std.f32.ceil(rf_max(y0, rf_max(y2, y3))).to_i32())
+    if ny0 <= ny1 {
+        sc.shadow_tris.push(ShadowTri {
+            x0: x0, y0: y0, z0: z0,
+            x1: x2, y1: y2, z1: z2,
+            x2: x3, y2: y3, z2: z3,
+            min_y: ny0, max_y: ny1,
+        })
+    }
+}
+
+priv fn push_screen_tri(
+    mut sc: RenderScene,
+    v0: ClipVert,
+    v1: ClipVert,
+    v2: ClipVert,
+    nx: f32, ny: f32, nz: f32,
+    cr: f32, cg: f32, cb: f32,
+    face_w: f32, face_h: f32,
+    sun_u: f32, sun_v: f32,
+    flags: u32,
+    half_w: f32, half_h: f32, focal_px: f32,
+) {
+    let iz0: f32 = 1.0f32 / v0.cz
+    let iz1: f32 = 1.0f32 / v1.cz
+    let iz2: f32 = 1.0f32 / v2.cz
+
+    let sx0: f32 = half_w + v0.cx * focal_px * iz0
+    let sy0: f32 = half_h - v0.cy * focal_px * iz0
+    let sx1: f32 = half_w + v1.cx * focal_px * iz1
+    let sy1: f32 = half_h - v1.cy * focal_px * iz1
+    let sx2: f32 = half_w + v2.cx * focal_px * iz2
+    let sy2: f32 = half_h - v2.cy * focal_px * iz2
+
+    let wf: f32 = sc.width.to_f32()
+    let hf: f32 = sc.height.to_f32()
+    let min_x: f32 = rf_min(sx0, rf_min(sx1, sx2))
+    let max_x: f32 = rf_max(sx0, rf_max(sx1, sx2))
+    let min_y_f: f32 = rf_min(sy0, rf_min(sy1, sy2))
+    let max_y_f: f32 = rf_max(sy0, rf_max(sy1, sy2))
+    if max_x < 0.0f32 || min_x >= wf || max_y_f < 0.0f32 || min_y_f >= hf {
+        return
+    }
+
+    let area: f32 = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0)
+    if std.f32.abs(area) < 0.08f32 {
+        return
+    }
+
+    let min_y: i32 = ri_max(0, std.f32.floor(min_y_f).to_i32())
+    let max_y: i32 = ri_min(sc.height.to_i32() - 1, std.f32.ceil(max_y_f).to_i32())
+    if min_y > max_y { return }
+
+    sc.tris.push(ScreenTri {
+        x0: sx0, y0: sy0, iz0: iz0,
+        bu0: v0.bu * iz0, bv0: v0.bv * iz0,
+        su0: v0.su * iz0, sv0: v0.sv * iz0, sz0: v0.sz * iz0,
+        x1: sx1, y1: sy1, iz1: iz1,
+        bu1: v1.bu * iz1, bv1: v1.bv * iz1,
+        su1: v1.su * iz1, sv1: v1.sv * iz1, sz1: v1.sz * iz1,
+        x2: sx2, y2: sy2, iz2: iz2,
+        bu2: v2.bu * iz2, bv2: v2.bv * iz2,
+        su2: v2.su * iz2, sv2: v2.sv * iz2, sz2: v2.sz * iz2,
+        nx: nx, ny: ny, nz: nz,
+        r: cr, g: cg, b: cb,
+        face_w: face_w, face_h: face_h,
+        sun_u: sun_u, sun_v: sun_v,
+        flags: flags,
+        min_y: min_y, max_y: max_y,
+    })
+}
+
+priv fn emit_camera_quad(
+    mut sc: RenderScene,
+    p0x: f32, p0y: f32, p0z: f32, u0: f32, v0: f32,
+    p1x: f32, p1y: f32, p1z: f32, u1: f32, v1: f32,
+    p2x: f32, p2y: f32, p2z: f32, u2: f32, v2: f32,
+    p3x: f32, p3y: f32, p3z: f32, u3: f32, v3: f32,
+    nx: f32, ny: f32, nz: f32,
+    cr: f32, cg: f32, cb: f32,
+    face_w: f32, face_h: f32,
+    sun_u: f32, sun_v: f32,
+    flags: u32,
+    half_w: f32, half_h: f32, focal_px: f32,
+) {
+    let mx: f32 = (p0x + p2x) * 0.5f32
+    let my: f32 = (p0y + p2y) * 0.5f32
+    let mz: f32 = (p0z + p2z) * 0.5f32
+    let vx: f32 = sc.cam.ex - mx
+    let vy: f32 = sc.cam.ey - my
+    let vz: f32 = sc.cam.ez - mz
+    if vx * nx + vy * ny + vz * nz <= 0.0f32 {
+        return
+    }
+
+    let (c0x, c0y, c0z) = to_cam(sc.cam, p0x, p0y, p0z)
+    let (c1x, c1y, c1z) = to_cam(sc.cam, p1x, p1y, p1z)
+    let (c2x, c2y, c2z) = to_cam(sc.cam, p2x, p2y, p2z)
+    let (c3x, c3y, c3z) = to_cam(sc.cam, p3x, p3y, p3z)
+
+    let nz_clip: f32 = sc.cam.near_z
+    let in0: bool = c0z >= nz_clip
+    let in1: bool = c1z >= nz_clip
+    let in2: bool = c2z >= nz_clip
+    let in3: bool = c3z >= nz_clip
+    if !in0 && !in1 && !in2 && !in3 {
+        return
+    }
+
+    let (s0u, s0v, s0z) = to_shadow(sc.sun, p0x, p0y, p0z, nx, ny, nz)
+    let (s1u, s1v, s1z) = to_shadow(sc.sun, p1x, p1y, p1z, nx, ny, nz)
+    let (s2u, s2v, s2z) = to_shadow(sc.sun, p2x, p2y, p2z, nx, ny, nz)
+    let (s3u, s3v, s3z) = to_shadow(sc.sun, p3x, p3y, p3z, nx, ny, nz)
+
+    let cv0: ClipVert = ClipVert { cx: c0x, cy: c0y, cz: c0z, bu: u0, bv: v0, su: s0u, sv: s0v, sz: s0z }
+    let cv1: ClipVert = ClipVert { cx: c1x, cy: c1y, cz: c1z, bu: u1, bv: v1, su: s1u, sv: s1v, sz: s1z }
+    let cv2: ClipVert = ClipVert { cx: c2x, cy: c2y, cz: c2z, bu: u2, bv: v2, su: s2u, sv: s2v, sz: s2z }
+    let cv3: ClipVert = ClipVert { cx: c3x, cy: c3y, cz: c3z, bu: u3, bv: v3, su: s3u, sv: s3v, sz: s3z }
+
+    if in0 && in1 && in2 && in3 {
+        push_screen_tri(mut sc, cv0, cv1, cv2, nx, ny, nz, cr, cg, cb, face_w, face_h, sun_u, sun_v, flags, half_w, half_h, focal_px)
+        push_screen_tri(mut sc, cv0, cv2, cv3, nx, ny, nz, cr, cg, cb, face_w, face_h, sun_u, sun_v, flags, half_w, half_h, focal_px)
+        return
+    }
+
+    let inp: [ClipVert; 4] = [cv0, cv1, cv2, cv3]
+    let outp: [ClipVert; 6] = [cv0, cv0, cv0, cv0, cv0, cv0]
+    let out_n: u64 = 0u64
+    for i in 0u64..4u64 {
+        let a: ClipVert = inp[i]
+        let b: ClipVert = inp[(i + 1u64) & 3u64]
+        let a_in: bool = a.cz >= nz_clip
+        let b_in: bool = b.cz >= nz_clip
+        if a_in {
+            outp[out_n] = a
+            out_n += 1u64
+        }
+        if a_in != b_in {
+            let t: f32 = (nz_clip - a.cz) / (b.cz - a.cz)
+            outp[out_n] = ClipVert {
+                cx: rf_lerp(a.cx, b.cx, t),
+                cy: rf_lerp(a.cy, b.cy, t),
+                cz: nz_clip,
+                bu: rf_lerp(a.bu, b.bu, t),
+                bv: rf_lerp(a.bv, b.bv, t),
+                su: rf_lerp(a.su, b.su, t),
+                sv: rf_lerp(a.sv, b.sv, t),
+                sz: rf_lerp(a.sz, b.sz, t),
+            }
+            out_n += 1u64
+        }
+    }
+    if out_n >= 3u64 {
+        for k in 1u64..(out_n - 1u64) {
+            push_screen_tri(mut sc, outp[0u64], outp[k], outp[k + 1u64], nx, ny, nz, cr, cg, cb, face_w, face_h, sun_u, sun_v, flags, half_w, half_h, focal_px)
+        }
+    }
+}
+
+priv fn emit_camera_tri(
+    mut sc: RenderScene,
+    p0x: f32, p0y: f32, p0z: f32, u0: f32, v0: f32,
+    p1x: f32, p1y: f32, p1z: f32, u1: f32, v1: f32,
+    p2x: f32, p2y: f32, p2z: f32, u2: f32, v2: f32,
+    nx: f32, ny: f32, nz: f32,
+    cr: f32, cg: f32, cb: f32,
+    face_w: f32, face_h: f32,
+    sun_u: f32, sun_v: f32,
+    flags: u32,
+    half_w: f32, half_h: f32, focal_px: f32,
+) {
+    let mx: f32 = (p0x + p1x + p2x) * 0.333333f32
+    let my: f32 = (p0y + p1y + p2y) * 0.333333f32
+    let mz: f32 = (p0z + p1z + p2z) * 0.333333f32
+    if (sc.cam.ex - mx) * nx + (sc.cam.ey - my) * ny + (sc.cam.ez - mz) * nz <= 0.0f32 {
+        return
+    }
+    let (c0x, c0y, c0z) = to_cam(sc.cam, p0x, p0y, p0z)
+    let (c1x, c1y, c1z) = to_cam(sc.cam, p1x, p1y, p1z)
+    let (c2x, c2y, c2z) = to_cam(sc.cam, p2x, p2y, p2z)
+    let nz_clip: f32 = sc.cam.near_z
+    if c0z < nz_clip && c1z < nz_clip && c2z < nz_clip { return }
+
+    let (s0u, s0v, s0z) = to_shadow(sc.sun, p0x, p0y, p0z, nx, ny, nz)
+    let (s1u, s1v, s1z) = to_shadow(sc.sun, p1x, p1y, p1z, nx, ny, nz)
+    let (s2u, s2v, s2z) = to_shadow(sc.sun, p2x, p2y, p2z, nx, ny, nz)
+
+    let cv0: ClipVert = ClipVert { cx: c0x, cy: c0y, cz: c0z, bu: u0, bv: v0, su: s0u, sv: s0v, sz: s0z }
+    let cv1: ClipVert = ClipVert { cx: c1x, cy: c1y, cz: c1z, bu: u1, bv: v1, su: s1u, sv: s1v, sz: s1z }
+    let cv2: ClipVert = ClipVert { cx: c2x, cy: c2y, cz: c2z, bu: u2, bv: v2, su: s2u, sv: s2v, sz: s2z }
+
+    if c0z >= nz_clip && c1z >= nz_clip && c2z >= nz_clip {
+        push_screen_tri(mut sc, cv0, cv1, cv2, nx, ny, nz, cr, cg, cb, face_w, face_h, sun_u, sun_v, flags, half_w, half_h, focal_px)
+        return
+    }
+    let inp: [ClipVert; 3] = [cv0, cv1, cv2]
+    let outp: [ClipVert; 4] = [cv0, cv0, cv0, cv0]
+    let out_n: u64 = 0u64
+    for i in 0u64..3u64 {
+        let a: ClipVert = inp[i]
+        let b: ClipVert = inp[(i + 1u64) % 3u64]
+        let a_in: bool = a.cz >= nz_clip
+        let b_in: bool = b.cz >= nz_clip
+        if a_in {
+            outp[out_n] = a
+            out_n += 1u64
+        }
+        if a_in != b_in {
+            let t: f32 = (nz_clip - a.cz) / (b.cz - a.cz)
+            outp[out_n] = ClipVert {
+                cx: rf_lerp(a.cx, b.cx, t),
+                cy: rf_lerp(a.cy, b.cy, t),
+                cz: nz_clip,
+                bu: rf_lerp(a.bu, b.bu, t),
+                bv: rf_lerp(a.bv, b.bv, t),
+                su: rf_lerp(a.su, b.su, t),
+                sv: rf_lerp(a.sv, b.sv, t),
+                sz: rf_lerp(a.sz, b.sz, t),
+            }
+            out_n += 1u64
+        }
+    }
+    if out_n >= 3u64 {
+        for k in 1u64..(out_n - 1u64) {
+            push_screen_tri(mut sc, outp[0u64], outp[k], outp[k + 1u64], nx, ny, nz, cr, cg, cb, face_w, face_h, sun_u, sun_v, flags, half_w, half_h, focal_px)
+        }
+    }
+}
+
+priv fn prepare_scene_geometry(mut sc: RenderScene, w: u32, h: u32) {
+    sc.width = w
+    sc.height = h
+    sc.tris.clear()
+    sc.shadow_tris.clear()
+    sc.stats.culled_bricks = 0u32
+
+    let half_w: f32 = w.to_f32() * 0.5f32
+    let half_h: f32 = h.to_f32() * 0.5f32
+    let focal_px: f32 = half_h / sc.cam.tan_hy
+
+    let sdx: f32 = sc.sun.dx
+    let sdy: f32 = sc.sun.dy
+    let sdz: f32 = sc.sun.dz
+    let sh_on: bool = sc.shadow_enabled
+    let sm_fx: f32 = sc.sun.sm_fx
+    let sm_fy: f32 = sc.sun.sm_fy
+    let sm_fz: f32 = sc.sun.sm_fz
+    let sm_rad_bound: f32 = sc.sun.sm_rad * 1.45f32
+
+    let nb: u64 = sc.bricks.len()
+    for bi in 0u64..nb {
+        let bk: BrickCmd = sc.bricks[bi]
+        let rad: f32 = rf_len3(bk.hx, bk.hy, bk.hz)
+        let in_cam: bool = !frustum_reject_sphere(sc.cam, bk.cx, bk.cy, bk.cz, rad)
+
+        let cast_sh: bool = sh_on && ((bk.flags & RFLAG_NO_SHADOW) == 0u32)
+            && (std.f32.abs(bk.cx - sm_fx) < sm_rad_bound + rad)
+            && (std.f32.abs(bk.cy - sm_fy) < sm_rad_bound + rad)
+            && (std.f32.abs(bk.cz - sm_fz) < sm_rad_bound + rad)
+
+        if !in_cam && !cast_sh {
+            sc.stats.culled_bricks += 1u32
+            continue
+        }
+        if !in_cam {
+            sc.stats.culled_bricks += 1u32
+        }
+
+        let is_id: bool = bk.qx == 0.0f32 && bk.qy == 0.0f32 && bk.qz == 0.0f32
+        let ax_x: f32 = if is_id { 1.0f32 } else { qrot_x(bk.qx, bk.qy, bk.qz, bk.qw, 1.0f32, 0.0f32, 0.0f32) }
+        let ax_y: f32 = if is_id { 0.0f32 } else { qrot_y(bk.qx, bk.qy, bk.qz, bk.qw, 1.0f32, 0.0f32, 0.0f32) }
+        let ax_z: f32 = if is_id { 0.0f32 } else { qrot_z(bk.qx, bk.qy, bk.qz, bk.qw, 1.0f32, 0.0f32, 0.0f32) }
+
+        let ay_x: f32 = if is_id { 0.0f32 } else { qrot_x(bk.qx, bk.qy, bk.qz, bk.qw, 0.0f32, 1.0f32, 0.0f32) }
+        let ay_y: f32 = if is_id { 1.0f32 } else { qrot_y(bk.qx, bk.qy, bk.qz, bk.qw, 0.0f32, 1.0f32, 0.0f32) }
+        let ay_z: f32 = if is_id { 0.0f32 } else { qrot_z(bk.qx, bk.qy, bk.qz, bk.qw, 0.0f32, 1.0f32, 0.0f32) }
+
+        let az_x: f32 = if is_id { 0.0f32 } else { qrot_x(bk.qx, bk.qy, bk.qz, bk.qw, 0.0f32, 0.0f32, 1.0f32) }
+        let az_y: f32 = if is_id { 0.0f32 } else { qrot_y(bk.qx, bk.qy, bk.qz, bk.qw, 0.0f32, 0.0f32, 1.0f32) }
+        let az_z: f32 = if is_id { 1.0f32 } else { qrot_z(bk.qx, bk.qy, bk.qz, bk.qw, 0.0f32, 0.0f32, 1.0f32) }
+
+        let shape: u32 = bk.flags & (7u32 << 8u32)
+        let top_taper: f32 = if shape == RSHAPE_TORSO { 0.78f32 } else { 1.0f32 }
+
+        let ex_x: f32 = ax_x * bk.hx; let ex_y: f32 = ax_y * bk.hx; let ex_z: f32 = ax_z * bk.hx
+        let ey_x: f32 = ay_x * bk.hy; let ey_y: f32 = ay_y * bk.hy; let ey_z: f32 = ay_z * bk.hy
+        let ez_x: f32 = az_x * bk.hz; let ez_y: f32 = az_y * bk.hz; let ez_z: f32 = az_z * bk.hz
+
+        let tx_x: f32 = ex_x * top_taper; let tx_y: f32 = ex_y * top_taper; let tx_z: f32 = ex_z * top_taper
+
+        let c0x: f32 = bk.cx - ex_x - ey_x - ez_x; let c0y: f32 = bk.cy - ex_y - ey_y - ez_y; let c0z: f32 = bk.cz - ex_z - ey_z - ez_z
+        let c1x: f32 = bk.cx + ex_x - ey_x - ez_x; let c1y: f32 = bk.cy + ex_y - ey_y - ez_y; let c1z: f32 = bk.cz + ex_z - ey_z - ez_z
+        let c2x: f32 = bk.cx + ex_x - ey_x + ez_x; let c2y: f32 = bk.cy + ex_y - ey_y + ez_y; let c2z: f32 = bk.cz + ex_z - ey_z + ez_z
+        let c3x: f32 = bk.cx - ex_x - ey_x + ez_x; let c3y: f32 = bk.cy - ex_y - ey_y + ez_y; let c3z: f32 = bk.cz - ex_z - ey_z + ez_z
+
+        let c4x: f32 = bk.cx - tx_x + ey_x - ez_x; let c4y: f32 = bk.cy - tx_y + ey_y - ez_y; let c4z: f32 = bk.cz - tx_z + ey_z - ez_z
+        let c5x: f32 = bk.cx + tx_x + ey_x - ez_x; let c5y: f32 = bk.cy + tx_y + ey_y - ez_y; let c5z: f32 = bk.cz + tx_z + ey_z - ez_z
+        let c6x: f32 = bk.cx + tx_x + ey_x + ez_x; let c6y: f32 = bk.cy + tx_y + ey_y + ez_y; let c6z: f32 = bk.cz + tx_z + ey_z + ez_z
+        let c7x: f32 = bk.cx - tx_x + ey_x + ez_x; let c7y: f32 = bk.cy - tx_y + ey_y + ez_y; let c7z: f32 = bk.cz - tx_z + ey_z + ez_z
+
+        let cr: f32 = rgb_r(bk.color_rgb)
+        let cg: f32 = rgb_g(bk.color_rgb)
+        let cb: f32 = rgb_b(bk.color_rgb)
+
+        let fw: f32 = bk.hx * 2.0f32
+        let fh: f32 = bk.hy * 2.0f32
+        let fd: f32 = bk.hz * 2.0f32
+
+        let sun_u_top: f32 = sdx * ax_x + sdy * ax_y + sdz * ax_z
+        let sun_v_top: f32 = sdx * az_x + sdy * az_y + sdz * az_z
+
+        if shape == RSHAPE_SLOPE_PX || shape == RSHAPE_SLOPE_NX || shape == RSHAPE_SLOPE_PZ || shape == RSHAPE_SLOPE_NZ {
+            let (s0x, s0y, s0z, s1x, s1y, s1z, s2x, s2y, s2z, s3x, s3y, s3z, snx, sny, snz) = if shape == RSHAPE_SLOPE_PZ {
+                let dnx: f32 = ay_x * fd + az_x * fh
+                let dny: f32 = ay_y * fd + az_y * fh
+                let dnz: f32 = ay_z * fd + az_z * fh
+                let nl: f32 = rf_max(1.0e-5f32, rf_len3(dnx, dny, dnz))
+                (c4x, c4y, c4z, c5x, c5y, c5z, c2x, c2y, c2z, c3x, c3y, c3z, dnx / nl, dny / nl, dnz / nl)
+            } else if shape == RSHAPE_SLOPE_NZ {
+                let dnx: f32 = ay_x * fd - az_x * fh
+                let dny: f32 = ay_y * fd - az_y * fh
+                let dnz: f32 = ay_z * fd - az_z * fh
+                let nl: f32 = rf_max(1.0e-5f32, rf_len3(dnx, dny, dnz))
+                (c6x, c6y, c6z, c7x, c7y, c7z, c0x, c0y, c0z, c1x, c1y, c1z, dnx / nl, dny / nl, dnz / nl)
+            } else if shape == RSHAPE_SLOPE_PX {
+                let dnx: f32 = ay_x * fw + ax_x * fh
+                let dny: f32 = ay_y * fw + ax_y * fh
+                let dnz: f32 = ay_z * fw + ax_z * fh
+                let nl: f32 = rf_max(1.0e-5f32, rf_len3(dnx, dny, dnz))
+                (c7x, c7y, c7z, c4x, c4y, c4z, c1x, c1y, c1z, c2x, c2y, c2z, dnx / nl, dny / nl, dnz / nl)
+            } else {
+                let dnx: f32 = ay_x * fw - ax_x * fh
+                let dny: f32 = ay_y * fw - ax_y * fh
+                let dnz: f32 = ay_z * fw - ax_z * fh
+                let nl: f32 = rf_max(1.0e-5f32, rf_len3(dnx, dny, dnz))
+                (c5x, c5y, c5z, c6x, c6y, c6z, c3x, c3y, c3z, c0x, c0y, c0z, dnx / nl, dny / nl, dnz / nl)
+            }
+            if in_cam {
+                let sf: u32 = bk.flags & ~RFLAG_STUDS
+                emit_camera_quad(mut sc, s0x, s0y, s0z, 0.0f32, 0.0f32, s1x, s1y, s1z, fw, 0.0f32, s2x, s2y, s2z, fw, fd, s3x, s3y, s3z, 0.0f32, fd, snx, sny, snz, cr, cg, cb, fw, fd, 0.0f32, 0.0f32, sf, half_w, half_h, focal_px)
+                emit_camera_quad(mut sc, c0x, c0y, c0z, 0.0f32, 0.0f32, c3x, c3y, c3z, 0.0f32, fd, c2x, c2y, c2z, fw, fd, c1x, c1y, c1z, fw, 0.0f32, -ay_x, -ay_y, -ay_z, cr, cg, cb, fw, fd, 0.0f32, 0.0f32, sf, half_w, half_h, focal_px)
+                if shape == RSHAPE_SLOPE_PZ {
+                    emit_camera_quad(mut sc, c0x, c0y, c0z, 0.0f32, 0.0f32, c1x, c1y, c1z, fw, 0.0f32, c5x, c5y, c5z, fw, fh, c4x, c4y, c4z, 0.0f32, fh, -az_x, -az_y, -az_z, cr, cg, cb, fw, fh, 0.0f32, 0.0f32, sf, half_w, half_h, focal_px)
+                    emit_camera_tri(mut sc, c1x, c1y, c1z, 0.0f32, 0.0f32, c2x, c2y, c2z, fd, 0.0f32, c5x, c5y, c5z, 0.0f32, fh, ax_x, ax_y, ax_z, cr, cg, cb, fd, fh, 0.0f32, 0.0f32, sf, half_w, half_h, focal_px)
+                    emit_camera_tri(mut sc, c3x, c3y, c3z, 0.0f32, 0.0f32, c0x, c0y, c0z, fd, 0.0f32, c4x, c4y, c4z, fd, fh, -ax_x, -ax_y, -ax_z, cr, cg, cb, fd, fh, 0.0f32, 0.0f32, sf, half_w, half_h, focal_px)
+                } else if shape == RSHAPE_SLOPE_NZ {
+                    emit_camera_quad(mut sc, c2x, c2y, c2z, 0.0f32, 0.0f32, c3x, c3y, c3z, fw, 0.0f32, c7x, c7y, c7z, fw, fh, c6x, c6y, c6z, 0.0f32, fh, az_x, az_y, az_z, cr, cg, cb, fw, fh, 0.0f32, 0.0f32, sf, half_w, half_h, focal_px)
+                    emit_camera_tri(mut sc, c1x, c1y, c1z, 0.0f32, 0.0f32, c2x, c2y, c2z, fd, 0.0f32, c6x, c6y, c6z, fd, fh, ax_x, ax_y, ax_z, cr, cg, cb, fd, fh, 0.0f32, 0.0f32, sf, half_w, half_h, focal_px)
+                    emit_camera_tri(mut sc, c3x, c3y, c3z, 0.0f32, 0.0f32, c0x, c0y, c0z, fd, 0.0f32, c7x, c7y, c7z, 0.0f32, fh, -ax_x, -ax_y, -ax_z, cr, cg, cb, fd, fh, 0.0f32, 0.0f32, sf, half_w, half_h, focal_px)
+                } else if shape == RSHAPE_SLOPE_PX {
+                    emit_camera_quad(mut sc, c3x, c3y, c3z, 0.0f32, 0.0f32, c0x, c0y, c0z, fd, 0.0f32, c4x, c4y, c4z, fd, fh, c7x, c7y, c7z, 0.0f32, fh, -ax_x, -ax_y, -ax_z, cr, cg, cb, fd, fh, 0.0f32, 0.0f32, sf, half_w, half_h, focal_px)
+                    emit_camera_tri(mut sc, c0x, c0y, c0z, 0.0f32, 0.0f32, c1x, c1y, c1z, fw, 0.0f32, c4x, c4y, c4z, 0.0f32, fh, -az_x, -az_y, -az_z, cr, cg, cb, fw, fh, 0.0f32, 0.0f32, sf, half_w, half_h, focal_px)
+                    emit_camera_tri(mut sc, c2x, c2y, c2z, 0.0f32, 0.0f32, c3x, c3y, c3z, fw, 0.0f32, c7x, c7y, c7z, fw, fh, az_x, az_y, az_z, cr, cg, cb, fw, fh, 0.0f32, 0.0f32, sf, half_w, half_h, focal_px)
+                } else {
+                    emit_camera_quad(mut sc, c1x, c1y, c1z, 0.0f32, 0.0f32, c2x, c2y, c2z, fd, 0.0f32, c6x, c6y, c6z, fd, fh, c5x, c5y, c5z, 0.0f32, fh, ax_x, ax_y, ax_z, cr, cg, cb, fd, fh, 0.0f32, 0.0f32, sf, half_w, half_h, focal_px)
+                    emit_camera_tri(mut sc, c0x, c0y, c0z, 0.0f32, 0.0f32, c1x, c1y, c1z, fw, 0.0f32, c5x, c5y, c5z, fw, fh, -az_x, -az_y, -az_z, cr, cg, cb, fw, fh, 0.0f32, 0.0f32, sf, half_w, half_h, focal_px)
+                    emit_camera_tri(mut sc, c2x, c2y, c2z, 0.0f32, 0.0f32, c3x, c3y, c3z, fw, 0.0f32, c6x, c6y, c6z, 0.0f32, fh, az_x, az_y, az_z, cr, cg, cb, fw, fh, 0.0f32, 0.0f32, sf, half_w, half_h, focal_px)
+                }
+            }
+            if cast_sh {
+                emit_shadow_quad(mut sc, s0x, s0y, s0z, s1x, s1y, s1z, s2x, s2y, s2z, s3x, s3y, s3z)
+            }
+            continue
+        }
+
+        if in_cam {
+            let side_flags: u32 = bk.flags & ~RFLAG_STUDS
+            emit_camera_quad(mut sc, c4x, c4y, c4z, 0.0f32, 0.0f32, c5x, c5y, c5z, fw, 0.0f32, c6x, c6y, c6z, fw, fd, c7x, c7y, c7z, 0.0f32, fd, ay_x, ay_y, ay_z, cr, cg, cb, fw, fd, sun_u_top, sun_v_top, bk.flags, half_w, half_h, focal_px)
+            emit_camera_quad(mut sc, c0x, c0y, c0z, 0.0f32, 0.0f32, c3x, c3y, c3z, 0.0f32, fd, c2x, c2y, c2z, fw, fd, c1x, c1y, c1z, fw, 0.0f32, -ay_x, -ay_y, -ay_z, cr, cg, cb, fw, fd, 0.0f32, 0.0f32, side_flags, half_w, half_h, focal_px)
+            emit_camera_quad(mut sc, c1x, c1y, c1z, 0.0f32, 0.0f32, c2x, c2y, c2z, fd, 0.0f32, c6x, c6y, c6z, fd, fh, c5x, c5y, c5z, 0.0f32, fh, ax_x, ax_y, ax_z, cr, cg, cb, fd, fh, 0.0f32, 0.0f32, side_flags, half_w, half_h, focal_px)
+            emit_camera_quad(mut sc, c3x, c3y, c3z, 0.0f32, 0.0f32, c0x, c0y, c0z, fd, 0.0f32, c4x, c4y, c4z, fd, fh, c7x, c7y, c7z, 0.0f32, fh, -ax_x, -ax_y, -ax_z, cr, cg, cb, fd, fh, 0.0f32, 0.0f32, side_flags, half_w, half_h, focal_px)
+            emit_camera_quad(mut sc, c2x, c2y, c2z, 0.0f32, 0.0f32, c3x, c3y, c3z, fw, 0.0f32, c7x, c7y, c7z, fw, fh, c6x, c6y, c6z, 0.0f32, fh, az_x, az_y, az_z, cr, cg, cb, fw, fh, 0.0f32, 0.0f32, side_flags, half_w, half_h, focal_px)
+            emit_camera_quad(mut sc, c0x, c0y, c0z, 0.0f32, 0.0f32, c1x, c1y, c1z, fw, 0.0f32, c5x, c5y, c5z, fw, fh, c4x, c4y, c4z, 0.0f32, fh, -az_x, -az_y, -az_z, cr, cg, cb, fw, fh, 0.0f32, 0.0f32, side_flags, half_w, half_h, focal_px)
+        }
+
+        if cast_sh {
+            if ay_x * sdx + ay_y * sdy + ay_z * sdz > 0.0f32 {
+                emit_shadow_quad(mut sc, c4x, c4y, c4z, c5x, c5y, c5z, c6x, c6y, c6z, c7x, c7y, c7z)
+            } else {
+                emit_shadow_quad(mut sc, c0x, c0y, c0z, c3x, c3y, c3z, c2x, c2y, c2z, c1x, c1y, c1z)
+            }
+            if ax_x * sdx + ax_y * sdy + ax_z * sdz > 0.0f32 {
+                emit_shadow_quad(mut sc, c1x, c1y, c1z, c2x, c2y, c2z, c6x, c6y, c6z, c5x, c5y, c5z)
+            } else {
+                emit_shadow_quad(mut sc, c3x, c3y, c3z, c0x, c0y, c0z, c4x, c4y, c4z, c7x, c7y, c7z)
+            }
+            if az_x * sdx + az_y * sdy + az_z * sdz > 0.0f32 {
+                emit_shadow_quad(mut sc, c2x, c2y, c2z, c3x, c3y, c3z, c7x, c7y, c7z, c6x, c6y, c6z)
+            } else {
+                emit_shadow_quad(mut sc, c0x, c0y, c0z, c1x, c1y, c1z, c5x, c5y, c5z, c4x, c4y, c4z)
+            }
+        }
+    }
+
+    let nc: u64 = sc.cyls.len()
+    for ci in 0u64..nc {
+        let cy_cmd: CylCmd = sc.cyls[ci]
+        let hh: f32 = cy_cmd.height * 0.5f32
+        let rad: f32 = rf_len3(cy_cmd.radius, hh, cy_cmd.radius)
+        let in_cam: bool = !frustum_reject_sphere(sc.cam, cy_cmd.cx, cy_cmd.cy, cy_cmd.cz, rad)
+        let cast_sh: bool = sh_on && ((cy_cmd.flags & RFLAG_NO_SHADOW) == 0u32)
+            && (std.f32.abs(cy_cmd.cx - sm_fx) < sm_rad_bound + rad)
+            && (std.f32.abs(cy_cmd.cz - sm_fz) < sm_rad_bound + rad)
+        if !in_cam && !cast_sh { continue }
+
+        let is_id: bool = cy_cmd.qx == 0.0f32 && cy_cmd.qy == 0.0f32 && cy_cmd.qz == 0.0f32
+        let ax_x: f32 = if is_id { 1.0f32 } else { qrot_x(cy_cmd.qx, cy_cmd.qy, cy_cmd.qz, cy_cmd.qw, 1.0f32, 0.0f32, 0.0f32) }
+        let ax_y: f32 = if is_id { 0.0f32 } else { qrot_y(cy_cmd.qx, cy_cmd.qy, cy_cmd.qz, cy_cmd.qw, 1.0f32, 0.0f32, 0.0f32) }
+        let ax_z: f32 = if is_id { 0.0f32 } else { qrot_z(cy_cmd.qx, cy_cmd.qy, cy_cmd.qz, cy_cmd.qw, 1.0f32, 0.0f32, 0.0f32) }
+        let ay_x: f32 = if is_id { 0.0f32 } else { qrot_x(cy_cmd.qx, cy_cmd.qy, cy_cmd.qz, cy_cmd.qw, 0.0f32, 1.0f32, 0.0f32) }
+        let ay_y: f32 = if is_id { 1.0f32 } else { qrot_y(cy_cmd.qx, cy_cmd.qy, cy_cmd.qz, cy_cmd.qw, 0.0f32, 1.0f32, 0.0f32) }
+        let ay_z: f32 = if is_id { 0.0f32 } else { qrot_z(cy_cmd.qx, cy_cmd.qy, cy_cmd.qz, cy_cmd.qw, 0.0f32, 1.0f32, 0.0f32) }
+        let az_x: f32 = if is_id { 0.0f32 } else { qrot_x(cy_cmd.qx, cy_cmd.qy, cy_cmd.qz, cy_cmd.qw, 0.0f32, 0.0f32, 1.0f32) }
+        let az_y: f32 = if is_id { 0.0f32 } else { qrot_y(cy_cmd.qx, cy_cmd.qy, cy_cmd.qz, cy_cmd.qw, 0.0f32, 0.0f32, 1.0f32) }
+        let az_z: f32 = if is_id { 1.0f32 } else { qrot_z(cy_cmd.qx, cy_cmd.qy, cy_cmd.qz, cy_cmd.qw, 0.0f32, 0.0f32, 1.0f32) }
+
+        let cr: f32 = rgb_r(cy_cmd.color_rgb)
+        let cg: f32 = rgb_g(cy_cmd.color_rgb)
+        let cb: f32 = rgb_b(cy_cmd.color_rgb)
+        let segs: u32 = if (cy_cmd.flags & RFLAG_SMOOTH_SHADE) != 0u32 || cy_cmd.radius >= 0.45f32 { 12u32 } else { 8u32 }
+        let d_ang: f32 = std.f32.TAU / segs.to_f32()
+        let top_cx: f32 = cy_cmd.cx + ay_x * hh
+        let top_cy: f32 = cy_cmd.cy + ay_y * hh
+        let top_cz: f32 = cy_cmd.cz + ay_z * hh
+        let bot_cx: f32 = cy_cmd.cx - ay_x * hh
+        let bot_cy: f32 = cy_cmd.cy - ay_y * hh
+        let bot_cz: f32 = cy_cmd.cz - ay_z * hh
+        let cflags: u32 = cy_cmd.flags & ~RFLAG_STUDS
+
+        for s in 0u32..segs {
+            let a0: f32 = s.to_f32() * d_ang
+            let a1: f32 = (s + 1u32).to_f32() * d_ang
+            let ca0: f32 = std.f32.cos(a0); let sa0: f32 = std.f32.sin(a0)
+            let ca1: f32 = std.f32.cos(a1); let sa1: f32 = std.f32.sin(a1)
+            let am: f32 = (a0 + a1) * 0.5f32
+            let cam_m: f32 = std.f32.cos(am); let sam_m: f32 = std.f32.sin(am)
+
+            let r0x: f32 = (ax_x * ca0 + az_x * sa0) * cy_cmd.radius
+            let r0y: f32 = (ax_y * ca0 + az_y * sa0) * cy_cmd.radius
+            let r0z: f32 = (ax_z * ca0 + az_z * sa0) * cy_cmd.radius
+
+            let r1x: f32 = (ax_x * ca1 + az_x * sa1) * cy_cmd.radius
+            let r1y: f32 = (ax_y * ca1 + az_y * sa1) * cy_cmd.radius
+            let r1z: f32 = (ax_z * ca1 + az_z * sa1) * cy_cmd.radius
+
+            let snx: f32 = ax_x * cam_m + az_x * sam_m
+            let sny: f32 = ax_y * cam_m + az_y * sam_m
+            let snz: f32 = ax_z * cam_m + az_z * sam_m
+
+            if in_cam {
+                emit_camera_quad(
+                    mut sc,
+                    bot_cx + r0x, bot_cy + r0y, bot_cz + r0z, 0.25f32, 0.0f32,
+                    bot_cx + r1x, bot_cy + r1y, bot_cz + r1z, 0.75f32, 0.0f32,
+                    top_cx + r1x, top_cy + r1y, top_cz + r1z, 0.75f32, cy_cmd.height,
+                    top_cx + r0x, top_cy + r0y, top_cz + r0z, 0.25f32, cy_cmd.height,
+                    snx, sny, snz, cr, cg, cb, 1.0f32, cy_cmd.height, 0.0f32, 0.0f32, cflags, half_w, half_h, focal_px,
+                )
+                emit_camera_tri(
+                    mut sc,
+                    top_cx, top_cy, top_cz, 0.5f32, 0.5f32,
+                    top_cx + r1x, top_cy + r1y, top_cz + r1z, 0.5f32 + ca1 * 0.45f32, 0.5f32 + sa1 * 0.45f32,
+                    top_cx + r0x, top_cy + r0y, top_cz + r0z, 0.5f32 + ca0 * 0.45f32, 0.5f32 + sa0 * 0.45f32,
+                    ay_x, ay_y, ay_z, cr, cg, cb, 1.0f32, 1.0f32, 0.0f32, 0.0f32, cflags, half_w, half_h, focal_px,
+                )
+            }
+            if cast_sh && (snx * sdx + sny * sdy + snz * sdz > 0.0f32) {
+                emit_shadow_quad(
+                    mut sc,
+                    bot_cx + r0x, bot_cy + r0y, bot_cz + r0z,
+                    bot_cx + r1x, bot_cy + r1y, bot_cz + r1z,
+                    top_cx + r1x, top_cy + r1y, top_cz + r1z,
+                    top_cx + r0x, top_cy + r0y, top_cz + r0z,
+                )
+            }
+        }
+    }
+
+    sc.stats.raster_tris = sc.tris.len().to_u32()
+    sc.stats.shadow_tris = sc.shadow_tris.len().to_u32()
+
+    let nbands: u64 = REND_NUM_BANDS.to_u64()
+    let band_h: i32 = ((h + REND_NUM_BANDS - 1u32) / REND_NUM_BANDS).to_i32()
+    for b in 0u64..nbands {
+        sc.band_counts[b] = 0u32
+    }
+    let nt: u64 = sc.tris.len()
+    for ti in 0u64..nt {
+        let min_y: i32 = sc.tris[ti].min_y
+        let max_y: i32 = sc.tris[ti].max_y
+        let b0: i32 = ri_max(0, min_y / band_h)
+        let b1: i32 = ri_min(REND_NUM_BANDS.to_i32() - 1, max_y / band_h)
+        for b in b0..=b1 {
+            sc.band_counts[b.to_u64()] += 1u32
+        }
+    }
+    let total_refs: u32 = 0u32
+    for b in 0u64..nbands {
+        sc.band_offs[b] = total_refs
+        total_refs += sc.band_counts[b]
+        sc.band_counts[b] = 0u32
+    }
+    sc.band_offs[nbands] = total_refs
+    if sc.band_indices.len() < total_refs.to_u64() {
+        sc.band_indices = Vec.filled<u32>(total_refs.to_u64(), 0u32)
+    }
+    for ti in 0u64..nt {
+        let min_y: i32 = sc.tris[ti].min_y
+        let max_y: i32 = sc.tris[ti].max_y
+        let b0: i32 = ri_max(0, min_y / band_h)
+        let b1: i32 = ri_min(REND_NUM_BANDS.to_i32() - 1, max_y / band_h)
+        for b in b0..=b1 {
+            let bu: u64 = b.to_u64()
+            let dst: u64 = (sc.band_offs[bu] + sc.band_counts[bu]).to_u64()
+            sc.band_indices[dst] = ti.to_u32()
+            sc.band_counts[bu] += 1u32
+        }
+    }
+
+    if sh_on {
+        let sm_sz: u32 = sc.sun.sm_size
+        let sh_bh: i32 = ((sm_sz + REND_NUM_BANDS - 1u32) / REND_NUM_BANDS).to_i32()
+        for b in 0u64..nbands {
+            sc.sh_band_counts[b] = 0u32
+        }
+        let nst: u64 = sc.shadow_tris.len()
+        for ti in 0u64..nst {
+            let st: ShadowTri = sc.shadow_tris[ti]
+            let b0: i32 = ri_max(0, st.min_y / sh_bh)
+            let b1: i32 = ri_min(REND_NUM_BANDS.to_i32() - 1, st.max_y / sh_bh)
+            for b in b0..=b1 {
+                sc.sh_band_counts[b.to_u64()] += 1u32
+            }
+        }
+        let sh_total: u32 = 0u32
+        for b in 0u64..nbands {
+            sc.sh_band_offs[b] = sh_total
+            sh_total += sc.sh_band_counts[b]
+            sc.sh_band_counts[b] = 0u32
+        }
+        sc.sh_band_offs[nbands] = sh_total
+        if sc.sh_band_indices.len() < sh_total.to_u64() {
+            sc.sh_band_indices = Vec.filled<u32>(sh_total.to_u64(), 0u32)
+        }
+        for ti in 0u64..nst {
+            let st: ShadowTri = sc.shadow_tris[ti]
+            let b0: i32 = ri_max(0, st.min_y / sh_bh)
+            let b1: i32 = ri_min(REND_NUM_BANDS.to_i32() - 1, st.max_y / sh_bh)
+            for b in b0..=b1 {
+                let bu: u64 = b.to_u64()
+                let dst: u64 = (sc.sh_band_offs[bu] + sc.sh_band_counts[bu]).to_u64()
+                sc.sh_band_indices[dst] = ti.to_u32()
+                sc.sh_band_counts[bu] += 1u32
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Fast Shadow Map Band Rasterizer (Depth-Only)
+// -----------------------------------------------------------------------------
+
+priv fn raster_shadow_band(
+    band_idx: u64,
+    mut band_z: [f32],
+    shadow_tris: [ShadowTri],
+    sh_offs: [u32],
+    sh_indices: [u32],
+    sm_size: u32,
+    sh_bh: i32,
+) {
+    let sm_w: i32 = sm_size.to_i32()
+    let sm_w_u: u64 = sm_size.to_u64()
+    let y_start: i32 = band_idx.to_i32() * sh_bh
+    let rows_in_band: i32 = (band_z.len() / sm_w_u).to_i32()
+    let y_end: i32 = y_start + rows_in_band - 1
+
+    let total_px: u64 = band_z.len()
+    for p in 0u64..total_px {
+        band_z[p] = 1.0e30f32
+    }
+
+    let i0: u64 = sh_offs[band_idx].to_u64()
+    let i1: u64 = sh_offs[band_idx + 1u64].to_u64()
+
+    for idx in i0..i1 {
+        let t: ShadowTri = shadow_tris[sh_indices[idx].to_u64()]
+        let mut_x0: f32 = t.x0; let mut_y0: f32 = t.y0; let mut_z0: f32 = t.z0
+        let mut_x1: f32 = t.x1; let mut_y1: f32 = t.y1; let mut_z1: f32 = t.z1
+        let mut_x2: f32 = t.x2; let mut_y2: f32 = t.y2; let mut_z2: f32 = t.z2
+
+        if mut_y0 > mut_y1 {
+            let tx: f32 = mut_x0; mut_x0 = mut_x1; mut_x1 = tx
+            let ty: f32 = mut_y0; mut_y0 = mut_y1; mut_y1 = ty
+            let tz: f32 = mut_z0; mut_z0 = mut_z1; mut_z1 = tz
+        }
+        if mut_y1 > mut_y2 {
+            let tx: f32 = mut_x1; mut_x1 = mut_x2; mut_x2 = tx
+            let ty: f32 = mut_y1; mut_y1 = mut_y2; mut_y2 = ty
+            let tz: f32 = mut_z1; mut_z1 = mut_z2; mut_z2 = tz
+        }
+        if mut_y0 > mut_y1 {
+            let tx: f32 = mut_x0; mut_x0 = mut_x1; mut_x1 = tx
+            let ty: f32 = mut_y0; mut_y0 = mut_y1; mut_y1 = ty
+            let tz: f32 = mut_z0; mut_z0 = mut_z1; mut_z1 = tz
+        }
+
+        let dy02: f32 = mut_y2 - mut_y0
+        if dy02 < 0.001f32 { continue }
+        let sy0: i32 = ri_max(y_start, std.f32.ceil(mut_y0 - 0.5f32).to_i32())
+        let sy1: i32 = ri_min(y_end, std.f32.floor(mut_y2 - 0.5f32).to_i32())
+        if sy0 > sy1 { continue }
+
+        let inv02: f32 = 1.0f32 / dy02
+        let dy01: f32 = mut_y1 - mut_y0
+        let dy12: f32 = mut_y2 - mut_y1
+        let inv01: f32 = if dy01 > 0.001f32 { 1.0f32 / dy01 } else { 0.0f32 }
+        let inv12: f32 = if dy12 > 0.001f32 { 1.0f32 / dy12 } else { 0.0f32 }
+
+        for py in sy0..=sy1 {
+            let yf: f32 = py.to_f32() + 0.5f32
+            let ta: f32 = (yf - mut_y0) * inv02
+            let xa: f32 = mut_x0 + (mut_x2 - mut_x0) * ta
+            let za: f32 = mut_z0 + (mut_z2 - mut_z0) * ta
+
+            let xb: f32 = 0.0f32
+            let zb: f32 = 0.0f32
+            if yf < mut_y1 && dy01 > 0.001f32 {
+                let tb: f32 = (yf - mut_y0) * inv01
+                xb = mut_x0 + (mut_x1 - mut_x0) * tb
+                zb = mut_z0 + (mut_z1 - mut_z0) * tb
+            } else if dy12 > 0.001f32 {
+                let tb: f32 = (yf - mut_y1) * inv12
+                xb = mut_x1 + (mut_x2 - mut_x1) * tb
+                zb = mut_z1 + (mut_z2 - mut_z1) * tb
+            } else {
+                continue
+            }
+
+            let lx: f32 = xa; let lz: f32 = za
+            let rx: f32 = xb; let rz: f32 = zb
+            if lx > rx {
+                lx = xb; lz = zb
+                rx = xa; rz = za
+            }
+            let span: f32 = rx - lx
+            if span < 0.001f32 { continue }
+            let sx0: i32 = ri_max(0, std.f32.ceil(lx - 0.5f32).to_i32())
+            let sx1: i32 = ri_min(sm_w - 1, std.f32.floor(rx - 0.5f32).to_i32())
+            if sx0 > sx1 { continue }
+
+            let dz: f32 = (rz - lz) / span
+            let z_cur: f32 = lz + dz * (sx0.to_f32() + 0.5f32 - lx)
+            let row_base: u64 = (py - y_start).to_u64() * sm_w_u
+            for px in sx0..=sx1 {
+                let o: u64 = row_base + px.to_u64()
+                if z_cur < band_z[o] {
+                    band_z[o] = z_cur
+                }
+                z_cur += dz
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Glossy ABS LEGO Pixel Shader + Sky + LEGO-Styled Studded Water + Beams
+// -----------------------------------------------------------------------------
+
+@inline(always)
+priv fn sample_shadow_pcf(shadow_z: [f32], sm_size: u32, su: f32, sv: f32, sz: f32) -> f32 {
+    let sm_f: f32 = sm_size.to_f32()
+    if su < 1.0f32 || sv < 1.0f32 || su >= sm_f - 2.0f32 || sv >= sm_f - 2.0f32 {
+        return 1.0f32
+    }
+    let ix: u64 = su.to_u64()
+    let iy: u64 = sv.to_u64()
+    let sm_u: u64 = sm_size.to_u64()
+    let row0: u64 = iy * sm_u + ix
+    let row1: u64 = row0 + sm_u
+    let lit: f32 = 0.0f32
+    if sz <= shadow_z[row0] { lit += 0.25f32 }
+    if sz <= shadow_z[row0 + 1u64] { lit += 0.25f32 }
+    if sz <= shadow_z[row1] { lit += 0.25f32 }
+    if sz <= shadow_z[row1 + 1u64] { lit += 0.25f32 }
+    lit
+}
+
+@inline(always)
+priv fn eval_sky_rgb(cam: RenderCam, sun: RenderSun, ndc_x: f32, ndc_y: f32) -> (f32, f32, f32) {
+    let rx: f32 = cam.fx + cam.rx * (ndc_x * cam.tan_hx) + cam.ux * (ndc_y * cam.tan_hy)
+    let ry: f32 = cam.fy + cam.ry * (ndc_x * cam.tan_hx) + cam.uy * (ndc_y * cam.tan_hy)
+    let rz: f32 = cam.fz + cam.rz * (ndc_x * cam.tan_hx) + cam.uz * (ndc_y * cam.tan_hy)
+    let inv_l: f32 = 1.0f32 / rf_max(1.0e-5f32, rf_len3(rx, ry, rz))
+    let dx: f32 = rx * inv_l
+    let dy: f32 = ry * inv_l
+    let dz: f32 = rz * inv_l
+
+    let elev: f32 = rf_clamp(dy, 0.0f32, 1.0f32)
+    let t_sky: f32 = std.f32.sqrt(elev)
+    let sr: f32 = rf_lerp(sun.sky_hor_r, sun.sky_top_r, t_sky)
+    let sg: f32 = rf_lerp(sun.sky_hor_g, sun.sky_top_g, t_sky)
+    let sb: f32 = rf_lerp(sun.sky_hor_b, sun.sky_top_b, t_sky)
+
+    let sdot: f32 = rf_max(0.0f32, dx * sun.dx + dy * sun.dy + dz * sun.dz)
+    let halo2: f32 = sdot * sdot
+    let halo8: f32 = halo2 * halo2 * halo2 * halo2
+    let halo64: f32 = halo8 * halo8 * halo8 * halo8
+    let sun_disc: f32 = if sdot > 0.9985f32 { 3.5f32 } else { 0.0f32 }
+    sr += halo8 * 0.24f32 + halo64 * 0.95f32 + sun_disc * 1.15f32
+    sg += halo8 * 0.17f32 + halo64 * 0.72f32 + sun_disc * 1.02f32
+    sb += halo8 * 0.08f32 + halo64 * 0.35f32 + sun_disc * 0.72f32
+
+    if sun.space_blend > 0.01f32 && dy > 0.10f32 {
+        let sp: f32 = rf_clamp((dy - 0.10f32) * 1.65f32, 0.0f32, 1.0f32) * sun.space_blend
+        sr = rf_lerp(sr, 0.012f32, sp)
+        sg = rf_lerp(sg, 0.024f32, sp)
+        sb = rf_lerp(sb, 0.078f32, sp)
+        let sx_i: i32 = std.f32.floor(dx * 220.0f32).to_i32()
+        let sy_i: i32 = std.f32.floor(dy * 220.0f32).to_i32()
+        let sz_i: i32 = std.f32.floor(dz * 220.0f32).to_i32()
+        let h: u32 = hashi_seed(sx_i, sy_i, sz_i, 991)
+        if (h & 1023u32) < 4u32 {
+            let star_b: f32 = sp * (0.55f32 + (h & 255u32).to_f32() * 0.004f32)
+            sr += star_b
+            sg += star_b * 0.98f32
+            sb += star_b * 1.08f32
+        }
+    }
+
+    if dy > 0.055f32 && dy < 0.72f32 && sun.space_blend < 0.75f32 {
+        let inv_dy: f32 = 1.0f32 / (dy + 0.12f32)
+        let cu: f32 = dx * inv_dy * 1.55f32
+        let cv: f32 = dz * inv_dy * 1.55f32
+        let w1: f32 = std.f32.sin(cu * 1.3f32 + 0.7f32) * std.f32.cos(cv * 1.1f32 - 0.4f32)
+        let w2: f32 = std.f32.sin(cu * 2.9f32 - cv * 2.3f32 + 1.4f32) * 0.5f32
+        let w3: f32 = std.f32.cos(cu * 5.7f32 + cv * 4.8f32) * 0.22f32
+        let dens: f32 = w1 + w2 + w3 - 0.48f32
+        if dens > 0.0f32 {
+            let band_fade: f32 = rf_clamp((dy - 0.055f32) * 6.0f32, 0.0f32, 1.0f32) * rf_clamp((0.72f32 - dy) * 3.0f32, 0.0f32, 1.0f32)
+            let ca: f32 = rf_clamp(dens * 1.35f32, 0.0f32, 0.85f32) * band_fade * (1.0f32 - sun.space_blend)
+            let c_shade: f32 = 0.86f32 + 0.24f32 * sdot
+            sr = rf_lerp(sr, 1.12f32 * c_shade, ca)
+            sg = rf_lerp(sg, 1.10f32 * c_shade, ca)
+            sb = rf_lerp(sb, 1.08f32 * c_shade, ca)
+        }
+    }
+
+    (sr, sg, sb)
+}
+
+priv fn raster_color_band(
+    band_idx: u64,
+    mut band_rgb: [u8],
+    tris: [ScreenTri],
+    band_offs: [u32],
+    band_indices: [u32],
+    shadow_z: [f32],
+    waters: [WaterCmd],
+    splashes: [SplashRingCmd],
+    beams: [BeamCmd],
+    cam: RenderCam,
+    sun: RenderSun,
+    w: u32,
+    h: u32,
+    band_h: i32,
+    shadow_enabled: bool,
+) {
+    let wi: i32 = w.to_i32()
+    let wu: u64 = w.to_u64()
+    let y_start: i32 = band_idx.to_i32() * band_h
+    let rows_in_band: i32 = (band_rgb.len() / (wu * 3u64)).to_i32()
+    let y_end: i32 = y_start + rows_in_band - 1
+    let band_px: u64 = wu * rows_in_band.to_u64()
+
+    let zbuf: Vec<f32> = Vec.filled<f32>(band_px, 0.0f32)
+    let hdr_r: Vec<f32> = Vec.filled<f32>(band_px, 0.0f32)
+    let hdr_g: Vec<f32> = Vec.filled<f32>(band_px, 0.0f32)
+    let hdr_b: Vec<f32> = Vec.filled<f32>(band_px, 0.0f32)
+
+    let inv_half_w: f32 = 2.0f32 / w.to_f32()
+    let inv_half_h: f32 = 2.0f32 / h.to_f32()
+    let half_w: f32 = w.to_f32() * 0.5f32
+    let half_h: f32 = h.to_f32() * 0.5f32
+    let focal_px: f32 = half_h / cam.tan_hy
+    let inv_fog_span: f32 = 1.0f32 / rf_max(1.0f32, sun.fog_end - sun.fog_start)
+    let sm_sz: u32 = sun.sm_size
+
+    // 1. Opaque Brick Triangles Pass
+    let i0: u64 = band_offs[band_idx].to_u64()
+    let i1: u64 = band_offs[band_idx + 1u64].to_u64()
+
+    for ref_i in i0..i1 {
+        let tri_idx: u64 = band_indices[ref_i].to_u64()
+        let bx0: f32 = tris[tri_idx].x0; let by0: f32 = tris[tri_idx].y0; let biz0: f32 = tris[tri_idx].iz0
+        let bbu0: f32 = tris[tri_idx].bu0; let bbv0: f32 = tris[tri_idx].bv0
+        let bsu0: f32 = tris[tri_idx].su0; let bsv0: f32 = tris[tri_idx].sv0; let bsz0: f32 = tris[tri_idx].sz0
+
+        let bx1: f32 = tris[tri_idx].x1; let by1: f32 = tris[tri_idx].y1; let biz1: f32 = tris[tri_idx].iz1
+        let bbu1: f32 = tris[tri_idx].bu1; let bbv1: f32 = tris[tri_idx].bv1
+        let bsu1: f32 = tris[tri_idx].su1; let bsv1: f32 = tris[tri_idx].sv1; let bsz1: f32 = tris[tri_idx].sz1
+
+        let bx2: f32 = tris[tri_idx].x2; let by2: f32 = tris[tri_idx].y2; let biz2: f32 = tris[tri_idx].iz2
+        let bbu2: f32 = tris[tri_idx].bu2; let bbv2: f32 = tris[tri_idx].bv2
+        let bsu2: f32 = tris[tri_idx].su2; let bsv2: f32 = tris[tri_idx].sv2; let bsz2: f32 = tris[tri_idx].sz2
+
+        let tr_nx: f32 = tris[tri_idx].nx; let tr_ny: f32 = tris[tri_idx].ny; let tr_nz: f32 = tris[tri_idx].nz
+        let tr_r: f32 = tris[tri_idx].r; let tr_g: f32 = tris[tri_idx].g; let tr_b: f32 = tris[tri_idx].b
+        let tr_fw: f32 = tris[tri_idx].face_w; let tr_fh: f32 = tris[tri_idx].face_h
+        let tr_sun_u: f32 = tris[tri_idx].sun_u; let tr_sun_v: f32 = tris[tri_idx].sun_v
+        let tr_flags: u32 = tris[tri_idx].flags
+
+        if by0 > by1 {
+            let t: f32 = bx0; bx0 = bx1; bx1 = t
+            let t2: f32 = by0; by0 = by1; by1 = t2
+            let t3: f32 = biz0; biz0 = biz1; biz1 = t3
+            let t4: f32 = bbu0; bbu0 = bbu1; bbu1 = t4
+            let t5: f32 = bbv0; bbv0 = bbv1; bbv1 = t5
+            let t6: f32 = bsu0; bsu0 = bsu1; bsu1 = t6
+            let t7: f32 = bsv0; bsv0 = bsv1; bsv1 = t7
+            let t8: f32 = bsz0; bsz0 = bsz1; bsz1 = t8
+        }
+        if by1 > by2 {
+            let t: f32 = bx1; bx1 = bx2; bx2 = t
+            let t2: f32 = by1; by1 = by2; by2 = t2
+            let t3: f32 = biz1; biz1 = biz2; biz2 = t3
+            let t4: f32 = bbu1; bbu1 = bbu2; bbu2 = t4
+            let t5: f32 = bbv1; bbv1 = bbv2; bbv2 = t5
+            let t6: f32 = bsu1; bsu1 = bsu2; bsu2 = t6
+            let t7: f32 = bsv1; bsv1 = bsv2; bsv2 = t7
+            let t8: f32 = bsz1; bsz1 = bsz2; bsz2 = t8
+        }
+        if by0 > by1 {
+            let t: f32 = bx0; bx0 = bx1; bx1 = t
+            let t2: f32 = by0; by0 = by1; by1 = t2
+            let t3: f32 = biz0; biz0 = biz1; biz1 = t3
+            let t4: f32 = bbu0; bbu0 = bbu1; bbu1 = t4
+            let t5: f32 = bbv0; bbv0 = bbv1; bbv1 = t5
+            let t6: f32 = bsu0; bsu0 = bsu1; bsu1 = t6
+            let t7: f32 = bsv0; bsv0 = bsv1; bsv1 = t7
+            let t8: f32 = bsz0; bsz0 = bsz1; bsz1 = t8
+        }
+
+        let dy02: f32 = by2 - by0
+        if dy02 < 0.001f32 { continue }
+        let sy0: i32 = ri_max(y_start, std.f32.ceil(by0 - 0.5f32).to_i32())
+        let sy1: i32 = ri_min(y_end, std.f32.floor(by2 - 0.5f32).to_i32())
+        if sy0 > sy1 { continue }
+
+        let inv02: f32 = 1.0f32 / dy02
+        let dy01: f32 = by1 - by0
+        let dy12: f32 = by2 - by1
+        let inv01: f32 = if dy01 > 0.001f32 { 1.0f32 / dy01 } else { 0.0f32 }
+        let inv12: f32 = if dy12 > 0.001f32 { 1.0f32 / dy12 } else { 0.0f32 }
+
+        let ndotl: f32 = rf_max(0.0f32, tr_nx * sun.dx + tr_ny * sun.dy + tr_nz * sun.dz)
+        let hemi: f32 = tr_ny * 0.5f32 + 0.5f32
+        let amb_r: f32 = rf_lerp(sun.ar * 0.62f32 + 0.08f32, sun.ar * 1.15f32, hemi)
+        let amb_g: f32 = rf_lerp(sun.ag * 0.56f32 + 0.06f32, sun.ag * 1.12f32, hemi)
+        let amb_b: f32 = rf_lerp(sun.ab * 0.44f32 + 0.04f32, sun.ab * 1.18f32, hemi)
+
+        let side_bounce: f32 = rf_max(0.0f32, -tr_nx * sun.dx - tr_nz * sun.dz) * 0.16f32
+        let has_studs: bool = (tr_flags & RFLAG_STUDS) != 0u32
+        let is_glow: bool = (tr_flags & RFLAG_GLOW) != 0u32
+        let is_glass: bool = (tr_flags & RFLAG_GLASS) != 0u32
+        let is_masonry: bool = (tr_flags & RFLAG_MASONRY) != 0u32
+
+        let hfx: f32 = sun.dx - cam.fx
+        let hfy: f32 = sun.dy - cam.fy
+        let hfz: f32 = sun.dz - cam.fz
+        let hfl: f32 = 1.0f32 / rf_max(1.0e-5f32, rf_len3(hfx, hfy, hfz))
+        let ndoth: f32 = rf_max(0.0f32, tr_nx * (hfx * hfl) + tr_ny * (hfy * hfl) + tr_nz * (hfz * hfl))
+        let sp2: f32 = ndoth * ndoth
+        let sp4: f32 = sp2 * sp2
+        let sp16: f32 = sp4 * sp4 * sp4 * sp4
+        let base_spec: f32 = if is_glass { sp16 * sp4 * 1.15f32 } else { sp16 * sp4 * 0.44f32 }
+
+        for py in sy0..=sy1 {
+            let yf: f32 = py.to_f32() + 0.5f32
+            let ta: f32 = (yf - by0) * inv02
+            let xa: f32 = bx0 + (bx2 - bx0) * ta
+            let iza: f32 = biz0 + (biz2 - biz0) * ta
+            let bua: f32 = bbu0 + (bbu2 - bbu0) * ta
+            let bva: f32 = bbv0 + (bbv2 - bbv0) * ta
+            let sua: f32 = bsu0 + (bsu2 - bsu0) * ta
+            let sva: f32 = bsv0 + (bsv2 - bsv0) * ta
+            let sza: f32 = bsz0 + (bsz2 - bsz0) * ta
+
+            let xb: f32 = 0.0f32; let izb: f32 = 0.0f32
+            let bub: f32 = 0.0f32; let bvb: f32 = 0.0f32
+            let sub: f32 = 0.0f32; let svb: f32 = 0.0f32; let szb: f32 = 0.0f32
+            if yf < by1 && dy01 > 0.001f32 {
+                let tb: f32 = (yf - by0) * inv01
+                xb = bx0 + (bx1 - bx0) * tb
+                izb = biz0 + (biz1 - biz0) * tb
+                bub = bbu0 + (bbu1 - bbu0) * tb
+                bvb = bbv0 + (bbv1 - bbv0) * tb
+                sub = bsu0 + (bsu1 - bsu0) * tb
+                svb = bsv0 + (bsv1 - bsv0) * tb
+                szb = bsz0 + (bsz1 - bsz0) * tb
+            } else if dy12 > 0.001f32 {
+                let tb: f32 = (yf - by1) * inv12
+                xb = bx1 + (bx2 - bx1) * tb
+                izb = biz1 + (biz2 - biz1) * tb
+                bub = bbu1 + (bbu2 - bbu1) * tb
+                bvb = bbv1 + (bbv2 - bbv1) * tb
+                sub = bsu1 + (bsu2 - bsu1) * tb
+                svb = bsv1 + (bsv2 - bsv1) * tb
+                szb = bsz1 + (bsz2 - bsz1) * tb
+            } else {
+                continue
+            }
+
+            let lx: f32 = xa; let liz: f32 = iza; let lbu: f32 = bua; let lbv: f32 = bva
+            let lsu: f32 = sua; let lsv: f32 = sva; let lsz: f32 = sza
+            let rx: f32 = xb; let riz: f32 = izb; let rbu: f32 = bub; let rbv: f32 = bvb
+            let rsu: f32 = sub; let rsv: f32 = svb; let rsz: f32 = szb
+            if lx > rx {
+                lx = xb; liz = izb; lbu = bub; lbv = bvb; lsu = sub; lsv = svb; lsz = szb
+                rx = xa; riz = iza; rbu = bua; rbv = bva; rsu = sua; rsv = sva; rsz = sza
+            }
+
+            let span: f32 = rx - lx
+            if span < 0.001f32 { continue }
+            let sx0: i32 = ri_max(0, std.f32.ceil(lx - 0.5f32).to_i32())
+            let sx1: i32 = ri_min(wi - 1, std.f32.floor(rx - 0.5f32).to_i32())
+            if sx0 > sx1 { continue }
+
+            let inv_span: f32 = 1.0f32 / span
+            let diz: f32 = (riz - liz) * inv_span
+            let dbu: f32 = (rbu - lbu) * inv_span
+            let dbv: f32 = (rbv - lbv) * inv_span
+            let dsu: f32 = (rsu - lsu) * inv_span
+            let dsv: f32 = (rsv - lsv) * inv_span
+            let dsz: f32 = (rsz - lsz) * inv_span
+
+            let pre: f32 = sx0.to_f32() + 0.5f32 - lx
+            let cur_iz: f32 = liz + diz * pre
+            let cur_bu: f32 = lbu + dbu * pre
+            let cur_bv: f32 = lbv + dbv * pre
+            let cur_su: f32 = lsu + dsu * pre
+            let cur_sv: f32 = lsv + dsv * pre
+            let cur_sz: f32 = lsz + dsz * pre
+
+            let row_base: u64 = (py - y_start).to_u64() * wu
+
+            for px in sx0..=sx1 {
+                let o: u64 = row_base + px.to_u64()
+                if cur_iz > zbuf[o] {
+                    zbuf[o] = cur_iz
+                    let z: f32 = 1.0f32 / cur_iz
+                    let bu: f32 = cur_bu * z
+                    let bv: f32 = cur_bv * z
+
+                    let base_r: f32 = tr_r
+                    let base_g: f32 = tr_g
+                    let base_b: f32 = tr_b
+
+                    if is_glow {
+                        let du: f32 = rf_min(bu, tr_fw - bu)
+                        let dv: f32 = rf_min(bv, tr_fh - bv)
+                        let edge_k: f32 = rf_clamp(rf_min(du, dv) * 6.0f32, 0.55f32, 1.15f32)
+                        let fog_t: f32 = rf_clamp((z - sun.fog_start) * inv_fog_span, 0.0f32, 0.55f32)
+                        hdr_r[o] = rf_lerp(base_r * 1.95f32 * edge_k, sun.sky_hor_r, fog_t)
+                        hdr_g[o] = rf_lerp(base_g * 1.95f32 * edge_k, sun.sky_hor_g, fog_t)
+                        hdr_b[o] = rf_lerp(base_b * 1.95f32 * edge_k, sun.sky_hor_b, fog_t)
+                    } else {
+                        let sh: f32 = if shadow_enabled && ndotl > 0.001f32 {
+                            sample_shadow_pcf(shadow_z, sm_sz, cur_su * z, cur_sv * z, cur_sz * z)
+                        } else {
+                            1.0f32
+                        }
+
+                        let ao: f32 = 1.0f32
+                        let extra_diff: f32 = 0.0f32
+                        let extra_spec: f32 = 0.0f32
+
+                        let edge_fade: f32 = rf_clamp((140.0f32 - z) * 0.015f32, 0.0f32, 1.0f32)
+                        if edge_fade > 0.02f32 {
+                            let du: f32 = rf_min(bu, tr_fw - bu)
+                            let dv: f32 = rf_min(bv, tr_fh - bv)
+                            let de: f32 = rf_min(du, dv)
+                            if de < 0.08f32 {
+                                let t_e: f32 = rf_clamp(de * 12.5f32, 0.0f32, 1.0f32)
+                                ao *= rf_lerp(1.0f32, 0.74f32 + 0.26f32 * t_e, edge_fade)
+                                if de > 0.025f32 && sh > 0.4f32 {
+                                    extra_spec += 0.14f32 * edge_fade * (1.0f32 - t_e)
+                                }
+                            }
+                        }
+
+                        if is_masonry && z < 130.0f32 {
+                            let mf: f32 = rf_clamp((130.0f32 - z) * 0.016f32, 0.0f32, 1.0f32)
+                            let course_f: f32 = bv * 0.833333f32
+                            let course_i: i32 = std.f32.floor(course_f).to_i32()
+                            let cv_f: f32 = course_f - course_i.to_f32()
+                            let stagger: f32 = if (course_i & 1) != 0 { 0.5f32 } else { 0.0f32 }
+                            let cu_sc: f32 = bu * 0.5f32 + stagger
+                            let cu_f: f32 = cu_sc - std.f32.floor(cu_sc)
+                            if cv_f < 0.055f32 || cv_f > 0.945f32 || cu_f < 0.032f32 || cu_f > 0.968f32 {
+                                ao *= rf_lerp(1.0f32, 0.74f32, mf)
+                            }
+                            let bx_id: i32 = std.f32.floor(cu_sc).to_i32()
+                            let bh: u32 = hashi_seed(bx_id, course_i, 19, 3939)
+                            let tint: f32 = 0.96f32 + (bh & 31u32).to_f32() * (0.08f32 / 31.0f32)
+                            base_r *= tint; base_g *= tint; base_b *= tint
+                        }
+
+                        if has_studs && z < 135.0f32 {
+                            let stud_fade: f32 = rf_clamp((135.0f32 - z) * 0.018f32, 0.0f32, 1.0f32)
+                            let fu: f32 = bu - std.f32.floor(bu) - 0.5f32
+                            let fv: f32 = bv - std.f32.floor(bv) - 0.5f32
+                            let r2: f32 = fu * fu + fv * fv
+                            if r2 < 0.096f32 {
+                                if r2 > 0.044f32 {
+                                    let inv_r: f32 = 1.0f32 / std.f32.sqrt(r2)
+                                    let ru: f32 = fu * inv_r
+                                    let rv: f32 = fv * inv_r
+                                    let rim_lit: f32 = ru * tr_sun_u + rv * tr_sun_v
+                                    extra_diff += rim_lit * 0.44f32 * stud_fade
+                                    if rim_lit > 0.35f32 {
+                                        extra_spec += (rim_lit - 0.35f32) * 0.54f32 * stud_fade
+                                    }
+                                    if rim_lit < -0.15f32 {
+                                        ao *= rf_lerp(1.0f32, 0.68f32, stud_fade)
+                                    }
+                                } else {
+                                    extra_diff += 0.08f32 * stud_fade
+                                    extra_spec += 0.14f32 * stud_fade
+                                    if r2 > 0.024f32 && r2 < 0.036f32 {
+                                        extra_spec += 0.08f32 * stud_fade
+                                    }
+                                }
+                            } else {
+                                if r2 < 0.148f32 {
+                                    ao *= rf_lerp(1.0f32, 0.85f32, stud_fade)
+                                }
+                                let su_off: f32 = fu + tr_sun_u * 0.18f32
+                                let sv_off: f32 = fv + tr_sun_v * 0.18f32
+                                if su_off * su_off + sv_off * sv_off < 0.085f32 {
+                                    sh *= rf_lerp(1.0f32, 0.48f32, stud_fade)
+                                }
+                            }
+                        }
+
+                        let r_out: f32 = 0.0f32
+                        let g_out: f32 = 0.0f32
+                        let b_out: f32 = 0.0f32
+                        if is_glass {
+                            let mul: f32 = 1.0f32
+                            if tr_fw > 2.2f32 && tr_fh > 2.2f32 && z < 160.0f32 {
+                                let gx: f32 = bu * 0.5f32 - std.f32.floor(bu * 0.5f32)
+                                let gy: f32 = bv * 0.35f32 - std.f32.floor(bv * 0.35f32)
+                                if gx < 0.07f32 || gy < 0.08f32 {
+                                    mul = 0.38f32
+                                }
+                            }
+                            let refl_t: f32 = rf_clamp(0.45f32 + tr_ny * 0.35f32, 0.15f32, 0.88f32)
+                            let sky_rr: f32 = rf_lerp(sun.sky_hor_r, sun.sky_top_r, refl_t)
+                            let sky_rg: f32 = rf_lerp(sun.sky_hor_g, sun.sky_top_g, refl_t)
+                            let sky_rb: f32 = rf_lerp(sun.sky_hor_b, sun.sky_top_b, refl_t)
+                            let lit: f32 = ndotl * sh
+                            let spec_v: f32 = (base_spec + extra_spec) * sh
+                            r_out = (rf_lerp(base_r * (amb_r + sun.sr * lit), sky_rr * 1.08f32, 0.48f32) + sun.sr * spec_v) * mul * ao
+                            g_out = (rf_lerp(base_g * (amb_g + sun.sg * lit), sky_rg * 1.08f32, 0.48f32) + sun.sg * spec_v) * mul * ao
+                            b_out = (rf_lerp(base_b * (amb_b + sun.sb * lit), sky_rb * 1.08f32, 0.48f32) + sun.sb * spec_v) * mul * ao
+                        } else {
+                            let diff_k: f32 = rf_max(0.0f32, ndotl + extra_diff) * sh
+                            let spec_k: f32 = (base_spec + extra_spec) * sh
+                            let lr: f32 = (amb_r + sun.sr * (diff_k + side_bounce)) * ao
+                            let lg: f32 = (amb_g + sun.sg * (diff_k + side_bounce)) * ao
+                            let lb: f32 = (amb_b + sun.sb * (diff_k + side_bounce)) * ao
+                            r_out = base_r * lr + sun.sr * spec_k
+                            g_out = base_g * lg + sun.sg * spec_k
+                            b_out = base_b * lb + sun.sb * spec_k
+                        }
+
+                        if z > sun.fog_start {
+                            let fog_t: f32 = rf_clamp((z - sun.fog_start) * inv_fog_span, 0.0f32, 0.78f32)
+                            let fog_s: f32 = fog_t * fog_t * (3.0f32 - 2.0f32 * fog_t)
+                            r_out = rf_lerp(r_out, sun.sky_hor_r, fog_s)
+                            g_out = rf_lerp(g_out, sun.sky_hor_g, fog_s)
+                            b_out = rf_lerp(b_out, sun.sky_hor_b, fog_s)
+                        }
+
+                        hdr_r[o] = r_out
+                        hdr_g[o] = g_out
+                        hdr_b[o] = b_out
+                    }
+                }
+                cur_iz += diz
+                cur_bu += dbu
+                cur_bv += dbv
+                cur_su += dsu
+                cur_sv += dsv
+                cur_sz += dsz
+            }
+        }
+    }
+
+    // 2. Sky Dome & Fluffy Clouds Pass on untouched background pixels
+    for py in y_start..=y_end {
+        let ndc_y: f32 = 1.0f32 - (py.to_f32() + 0.5f32) * inv_half_h
+        let row_base: u64 = (py - y_start).to_u64() * wu
+        for px in 0i32..wi {
+            let o: u64 = row_base + px.to_u64()
+            if zbuf[o] == 0.0f32 {
+                let ndc_x: f32 = (px.to_f32() + 0.5f32) * inv_half_w - 1.0f32
+                let (sr, sg, sb) = eval_sky_rgb(cam, sun, ndc_x, ndc_y)
+                hdr_r[o] = sr
+                hdr_g[o] = sg
+                hdr_b[o] = sb
+            }
+        }
+    }
+
+    // 3. Authentic LEGO-Styled Water Pass ("The LEGO Movie" / "LEGO Builder's Journey" look!)
+    //    - Glossy translucent LEGO water plates (2x2 seams) topped with discrete 1x1 round
+    //      trans-dark-blue, trans-medium-blue, trans-cyan, and trans-clear white foam studs!
+    //    - Animated stepped LEGO wave crests + dynamic brick-impact foam splash rings!
+    let nw: u64 = waters.len()
+    let nsp: u64 = splashes.len()
+    if nw > 0u64 {
+        let deep_r: f32 = rgb_r(0x0B58A8u32); let deep_g: f32 = rgb_g(0x0B58A8u32); let deep_b: f32 = rgb_b(0x0B58A8u32)
+        let cyan_r: f32 = rgb_r(0x28C4EEu32); let cyan_g: f32 = rgb_g(0x28C4EEu32); let cyan_b: f32 = rgb_b(0x28C4EEu32)
+        let foam_r: f32 = 0.94f32; let foam_g: f32 = 0.98f32; let foam_b: f32 = 1.04f32
+
+        for wi_idx in 0u64..nw {
+            let wt: WaterCmd = waters[wi_idx]
+            let mid_r: f32 = rgb_r(wt.color_rgb)
+            let mid_g: f32 = rgb_g(wt.color_rgb)
+            let mid_b: f32 = rgb_b(wt.color_rgb)
+            let dy_cam: f32 = wt.y - cam.ey
+
+            for py in y_start..=y_end {
+                let ndc_y: f32 = 1.0f32 - (py.to_f32() + 0.5f32) * inv_half_h
+                let row_base: u64 = (py - y_start).to_u64() * wu
+                let base_rx: f32 = cam.fx + cam.ux * (ndc_y * cam.tan_hy)
+                let base_ry: f32 = cam.fy + cam.uy * (ndc_y * cam.tan_hy)
+                let base_rz: f32 = cam.fz + cam.uz * (ndc_y * cam.tan_hy)
+                let step_rx: f32 = cam.rx * (inv_half_w * cam.tan_hx)
+                let step_ry: f32 = cam.ry * (inv_half_w * cam.tan_hx)
+                let step_rz: f32 = cam.rz * (inv_half_w * cam.tan_hx)
+
+                let start_off: f32 = (0.5f32 * inv_half_w - 1.0f32) * cam.tan_hx
+                let cur_rx: f32 = base_rx + cam.rx * start_off
+                let cur_ry: f32 = base_ry + cam.ry * start_off
+                let cur_rz: f32 = base_rz + cam.rz * start_off
+
+                for px in 0i32..wi {
+                    if (dy_cam < 0.0f32 && cur_ry < -1.0e-4f32) || (dy_cam > 0.0f32 && cur_ry > 1.0e-4f32) {
+                        let t_ray: f32 = dy_cam / cur_ry
+                        if t_ray > cam.near_z && t_ray < cam.far_z {
+                            let iz_w: f32 = 1.0f32 / t_ray
+                            let o: u64 = row_base + px.to_u64()
+                            if iz_w > zbuf[o] {
+                                let wx: f32 = cam.ex + cur_rx * t_ray
+                                let wz: f32 = cam.ez + cur_rz * t_ray
+                                if wx >= wt.x0 && wx <= wt.x1 && wz >= wt.z0 && wz <= wt.z1 {
+                                    // Quantized 1x1 LEGO stud cell coordinates (scale = 1.25 studs per water plate stud)
+                                    let sx: f32 = wx * 0.80f32
+                                    let sz: f32 = wz * 0.80f32
+                                    let ix: i32 = std.f32.floor(sx).to_i32()
+                                    let iz_i: i32 = std.f32.floor(sz).to_i32()
+                                    let fx_c: f32 = sx - ix.to_f32()
+                                    let fz_c: f32 = sz - iz_i.to_f32()
+                                    let fu: f32 = fx_c - 0.5f32
+                                    let fv: f32 = fz_c - 0.5f32
+                                    let r2: f32 = fu * fu + fv * fv
+
+                                    // Discrete per-stud animated LEGO wave height (brick-stepped swell!)
+                                    let cell_x: f32 = ix.to_f32()
+                                    let cell_z: f32 = iz_i.to_f32()
+                                    let w_a: f32 = std.f32.sin(cell_x * 0.34f32 + wt.time * 2.8f32 + cell_z * 0.19f32)
+                                    let w_b: f32 = std.f32.cos(cell_x * 0.21f32 - cell_z * 0.42f32 + wt.time * 2.1f32)
+                                    let w_val: f32 = (w_a + w_b) * 0.5f32
+
+                                    // Check dynamic brick-impact foam splash rings!
+                                    let ring_foam: f32 = 0.0f32
+                                    for sp_i in 0u64..nsp {
+                                        let sp: SplashRingCmd = splashes[sp_i]
+                                        let ddx: f32 = wx - sp.x
+                                        let ddz: f32 = wz - sp.z
+                                        let dr: f32 = std.f32.sqrt(ddx * ddx + ddz * ddz)
+                                        let ring_d: f32 = std.f32.abs(dr - sp.radius)
+                                        if ring_d < 2.2f32 {
+                                            let rf_k: f32 = (1.0f32 - ring_d * 0.45f32) * sp.strength
+                                            if rf_k > ring_foam { ring_foam = rf_k }
+                                        }
+                                        // Inner churning whitewater studs right at splash center
+                                        if dr < sp.radius * 0.42f32 {
+                                            let cf_k: f32 = sp.strength * 0.72f32
+                                            if cf_k > ring_foam { ring_foam = cf_k }
+                                        }
+                                    }
+
+                                    // Shoreline shallow bathymetry via depth buffer gap to submerged seawall/bed
+                                    let shore_foam: f32 = 0.0f32
+                                    let shallow_k: f32 = 0.0f32
+                                    if zbuf[o] > 0.0f32 {
+                                        let bed_z: f32 = 1.0f32 / zbuf[o]
+                                        let gap: f32 = bed_z - t_ray
+                                        if gap < 6.0f32 {
+                                            shallow_k = rf_clamp(1.0f32 - gap * 0.17f32, 0.0f32, 1.0f32)
+                                        }
+                                        if gap < 2.1f32 {
+                                            shore_foam = rf_clamp(1.0f32 - gap * 0.48f32, 0.0f32, 1.0f32)
+                                        }
+                                    }
+
+                                    // Select glossy translucent LEGO brick water color per quantized stud!
+                                    let is_crest_stud: bool = w_val > 0.66f32 || shore_foam > 0.45f32 || ring_foam > 0.35f32
+                                    let cell_h: u32 = hashi_seed(ix, 3, iz_i, 777)
+                                    let wr: f32 = mid_r; let wg: f32 = mid_g; let wb: f32 = mid_b
+                                    if is_crest_stud {
+                                        // Trans-clear / pearl white foam 1x1 LEGO stud!
+                                        wr = foam_r; wg = foam_g; wb = foam_b
+                                    } else if shallow_k > 0.35f32 || w_val > 0.25f32 {
+                                        // Trans-cyan / trans-light-blue LEGO water plate!
+                                        let blend: f32 = rf_clamp(shallow_k + (w_val - 0.15f32) * 0.6f32, 0.0f32, 1.0f32)
+                                        wr = rf_lerp(mid_r, cyan_r, blend)
+                                        wg = rf_lerp(mid_g, cyan_g, blend)
+                                        wb = rf_lerp(mid_b, cyan_b, blend)
+                                    } else if w_val < -0.25f32 || (cell_h & 3u32) == 0u32 {
+                                        // Trans-dark-blue deep harbor LEGO plate!
+                                        wr = deep_r; wg = deep_g; wb = deep_b
+                                    }
+
+                                    // Crisp LEGO 1x1 round water stud relief + 2x2 plate bevel seams!
+                                    let w_stud_fade: f32 = rf_clamp((165.0f32 - t_ray) * 0.014f32, 0.0f32, 1.0f32)
+                                    let wnx: f32 = w_a * 0.05f32
+                                    let wnz: f32 = w_b * 0.05f32
+                                    let stud_bright: f32 = 1.0f32
+                                    let stud_spec: f32 = 0.0f32
+                                    if w_stud_fade > 0.02f32 {
+                                        if r2 < 0.105f32 {
+                                            // Raised glossy 1x1 round translucent LEGO water stud!
+                                            if r2 > 0.048f32 {
+                                                let inv_r: f32 = 1.0f32 / std.f32.sqrt(r2)
+                                                let ru: f32 = fu * inv_r
+                                                let rv: f32 = fv * inv_r
+                                                wnx += ru * 0.42f32 * w_stud_fade
+                                                wnz += rv * 0.42f32 * w_stud_fade
+                                                let rlit: f32 = ru * sun.dx + rv * sun.dz
+                                                stud_bright += rlit * 0.34f32 * w_stud_fade
+                                                if rlit > 0.25f32 {
+                                                    stud_spec += (rlit - 0.25f32) * 1.10f32 * w_stud_fade
+                                                }
+                                            } else {
+                                                // Sparkling translucent cap of the 1x1 LEGO water stud
+                                                stud_bright += 0.14f32 * w_stud_fade
+                                                stud_spec += 0.24f32 * w_stud_fade
+                                            }
+                                        } else {
+                                            // Base plate seam lines (crisp 1x1 / 2x2 translucent LEGO water plate edges)
+                                            let edge_d: f32 = rf_min(rf_min(fx_c, 1.0f32 - fx_c), rf_min(fz_c, 1.0f32 - fz_c))
+                                            if edge_d < 0.055f32 {
+                                                stud_bright *= rf_lerp(1.0f32, 0.78f32, w_stud_fade)
+                                            } else if r2 < 0.155f32 {
+                                                stud_bright *= rf_lerp(1.0f32, 0.88f32, w_stud_fade)
+                                            }
+                                        }
+                                    }
+
+                                    // Glossy translucent ABS specular glint + sky reflection
+                                    let inv_rl: f32 = 1.0f32 / rf_max(1.0e-5f32, rf_len3(cur_rx, cur_ry, cur_rz))
+                                    let vdx: f32 = -cur_rx * inv_rl
+                                    let vdy: f32 = -cur_ry * inv_rl
+                                    let vdz: f32 = -cur_rz * inv_rl
+                                    let hwx: f32 = sun.dx + vdx; let hwy: f32 = sun.dy + vdy; let hwz: f32 = sun.dz + vdz
+                                    let hwl: f32 = 1.0f32 / rf_max(1.0e-5f32, rf_len3(hwx, hwy, hwz))
+                                    let ndh: f32 = rf_max(0.0f32, (wnx * hwx + hwy + wnz * hwz) * hwl)
+                                    let sp2: f32 = ndh * ndh
+                                    let sp8: f32 = sp2 * sp2 * sp2 * sp2
+                                    let sparkle: f32 = (sp8 * sp8 * 1.45f32 + stud_spec)
+
+                                    let fres: f32 = rf_clamp(0.16f32 + 0.50f32 * (1.0f32 - rf_clamp(vdy, 0.0f32, 1.0f32)) * (1.0f32 - rf_clamp(vdy, 0.0f32, 1.0f32)), 0.16f32, 0.65f32)
+                                    let sh: f32 = if shadow_enabled {
+                                        let (su, sv, sz) = to_shadow(sun, wx, wt.y, wz, 0.0f32, 1.0f32, 0.0f32)
+                                        sample_shadow_pcf(shadow_z, sm_sz, su, sv, sz)
+                                    } else {
+                                        1.0f32
+                                    }
+                                    let lit: f32 = (0.58f32 + 0.42f32 * sh) * stud_bright
+                                    let surf_r: f32 = rf_lerp(wr * lit * (sun.ar + sun.sr * 0.85f32), sun.sky_hor_r * 0.94f32, fres * (if is_crest_stud { 0.35f32 } else { 1.0f32 })) + sun.sr * sparkle * sh
+                                    let surf_g: f32 = rf_lerp(wg * lit * (sun.ag + sun.sg * 0.85f32), sun.sky_hor_g * 0.96f32, fres * (if is_crest_stud { 0.35f32 } else { 1.0f32 })) + sun.sg * sparkle * sh
+                                    let surf_b: f32 = rf_lerp(wb * lit * (sun.ab + sun.sb * 0.85f32), sun.sky_hor_b * 1.04f32, fres * (if is_crest_stud { 0.35f32 } else { 1.0f32 })) + sun.sb * sparkle * sh
+
+                                    // Translucent LEGO plastic alpha (lets submerged bricks & seabed show faintly through!)
+                                    let alpha: f32 = if is_crest_stud { 0.88f32 } else { rf_lerp(0.80f32, 0.64f32, shallow_k) }
+
+                                    if t_ray > sun.fog_start {
+                                        let fog_t: f32 = rf_clamp((t_ray - sun.fog_start) * inv_fog_span, 0.0f32, 0.78f32)
+                                        let fog_s: f32 = fog_t * fog_t * (3.0f32 - 2.0f32 * fog_t)
+                                        surf_r = rf_lerp(surf_r, sun.sky_hor_r, fog_s)
+                                        surf_g = rf_lerp(surf_g, sun.sky_hor_g, fog_s)
+                                        surf_b = rf_lerp(surf_b, sun.sky_hor_b, fog_s)
+                                    }
+
+                                    hdr_r[o] = rf_lerp(hdr_r[o], surf_r, alpha)
+                                    hdr_g[o] = rf_lerp(hdr_g[o], surf_g, alpha)
+                                    hdr_b[o] = rf_lerp(hdr_b[o], surf_b, alpha)
+                                    zbuf[o] = iz_w
+                                }
+                            }
+                        }
+                    }
+                    cur_rx += step_rx
+                    cur_ry += step_ry
+                    cur_rz += step_rz
+                }
+            }
+        }
+    }
+
+    // 4. Additive Volumetric Energy Beams / Plasma Bolts / Thruster Plumes Pass
+    let nbm: u64 = beams.len()
+    if nbm > 0u64 {
+        for bmi in 0u64..nbm {
+            let bm: BeamCmd = beams[bmi]
+            let (acx, acy, acz) = to_cam(cam, bm.ax, bm.ay, bm.az)
+            let (bcx, bcy, bcz) = to_cam(cam, bm.bx, bm.by, bm.bz)
+            if acz < cam.near_z && bcz < cam.near_z { continue }
+            let pax: f32 = acx; let pay: f32 = acy; let paz: f32 = acz
+            let pbx: f32 = bcx; let pby: f32 = bcy; let pbz: f32 = bcz
+            if paz < cam.near_z {
+                let t: f32 = (cam.near_z - paz) / (pbz - paz)
+                pax = rf_lerp(pax, pbx, t); pay = rf_lerp(pay, pby, t); paz = cam.near_z
+            } else if pbz < cam.near_z {
+                let t: f32 = (cam.near_z - pbz) / (paz - pbz)
+                pbx = rf_lerp(pbx, pax, t); pby = rf_lerp(pby, pay, t); pbz = cam.near_z
+            }
+            let iza: f32 = 1.0f32 / paz
+            let izb: f32 = 1.0f32 / pbz
+            let sax: f32 = half_w + pax * focal_px * iza
+            let say: f32 = half_h - pay * focal_px * iza
+            let sbx: f32 = half_w + pbx * focal_px * izb
+            let sby: f32 = half_h - pby * focal_px * izb
+
+            let rad_px: f32 = rf_max(3.5f32, bm.radius * focal_px * rf_max(iza, izb) * 2.6f32)
+            let by0: i32 = ri_max(y_start, std.f32.floor(rf_min(say, sby) - rad_px).to_i32())
+            let by1: i32 = ri_min(y_end, std.f32.ceil(rf_max(say, sby) + rad_px).to_i32())
+            if by0 > by1 { continue }
+            let bx0: i32 = ri_max(0, std.f32.floor(rf_min(sax, sbx) - rad_px).to_i32())
+            let bx1: i32 = ri_min(wi - 1, std.f32.ceil(rf_max(sax, sbx) + rad_px).to_i32())
+            if bx0 > bx1 { continue }
+
+            let cr0: f32 = rgb_r(bm.core_rgb); let cg0: f32 = rgb_g(bm.core_rgb); let cb0: f32 = rgb_b(bm.core_rgb)
+            let hr0: f32 = rgb_r(bm.halo_rgb); let hg0: f32 = rgb_g(bm.halo_rgb); let hb0: f32 = rgb_b(bm.halo_rgb)
+            let abx: f32 = sbx - sax
+            let aby: f32 = sby - say
+            let ab_l2: f32 = abx * abx + aby * aby + 1.0e-5f32
+            let inv_ab_l2: f32 = 1.0f32 / ab_l2
+
+            for py in by0..=by1 {
+                let yf: f32 = py.to_f32() + 0.5f32
+                let row_base: u64 = (py - y_start).to_u64() * wu
+                for px in bx0..=bx1 {
+                    let xf: f32 = px.to_f32() + 0.5f32
+                    let t: f32 = rf_clamp(((xf - sax) * abx + (yf - say) * aby) * inv_ab_l2, 0.0f32, 1.0f32)
+                    let cx_p: f32 = sax + abx * t
+                    let cy_p: f32 = say + aby * t
+                    let iz_p: f32 = rf_lerp(iza, izb, t)
+                    let o: u64 = row_base + px.to_u64()
+                    if iz_p * 1.04f32 >= zbuf[o] {
+                        let r_loc: f32 = rf_max(2.0f32, bm.radius * focal_px * iz_p)
+                        let dx: f32 = xf - cx_p
+                        let dy: f32 = yf - cy_p
+                        let d2: f32 = dx * dx + dy * dy
+                        let h_rad: f32 = r_loc * 2.6f32
+                        if d2 < h_rad * h_rad {
+                            let u: f32 = std.f32.sqrt(d2) / r_loc
+                            let core_k: f32 = rf_clamp(1.0f32 - u * 0.95f32, 0.0f32, 1.0f32)
+                            let halo_k: f32 = rf_clamp(1.0f32 - u * 0.38f32, 0.0f32, 1.0f32)
+                            let core_p: f32 = core_k * core_k * bm.intensity * 1.6f32
+                            let halo_p: f32 = halo_k * halo_k * bm.intensity * 0.85f32
+                            hdr_r[o] += cr0 * core_p + hr0 * halo_p
+                            hdr_g[o] += cg0 * core_p + hg0 * halo_p
+                            hdr_b[o] += cb0 * core_p + hb0 * halo_p
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Filmic Tone-Map & Write Final sRGB RGB24 Output Bytes
+    for p in 0u64..band_px {
+        let base3: u64 = p * 3u64
+        band_rgb[base3] = tonemap_u8(hdr_r[p])
+        band_rgb[base3 + 1u64] = tonemap_u8(hdr_g[p])
+        band_rgb[base3 + 2u64] = tonemap_u8(hdr_b[p])
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Frame Flush: Single-Core (VM / WASM safe) & Multi-Core Parallel (`PoolTasks`)
+// -----------------------------------------------------------------------------
+
+pub fn eb_rend_flush_frame(mut sc: RenderScene, mut rgb: [u8], w: u32, h: u32) {
+    if rgb.len() < (w.to_u64() * h.to_u64() * 3u64) { return }
+    prepare_scene_geometry(mut sc, w, h)
+
+    let nbands: u64 = REND_NUM_BANDS.to_u64()
+    if sc.shadow_enabled {
+        let sm_sz: u32 = sc.sun.sm_size
+        let sh_bh: i32 = ((sm_sz + REND_NUM_BANDS - 1u32) / REND_NUM_BANDS).to_i32()
+        let sm_w_u: u64 = sm_sz.to_u64()
+        for b in 0u64..nbands {
+            let off: u64 = b * sh_bh.to_u64() * sm_w_u
+            let end: u64 = if b + 1u64 == nbands { sc.shadow_z.len() } else { off + sh_bh.to_u64() * sm_w_u }
+            if off < end {
+                raster_shadow_band(
+                    b,
+                    mut sc.shadow_z.items.slice_mut(off, end),
+                    sc.shadow_tris.view_of(),
+                    sc.sh_band_offs.view_of(),
+                    sc.sh_band_indices.view_of(),
+                    sm_sz,
+                    sh_bh,
+                )
+            }
+        }
+    }
+
+    let band_h: i32 = ((h + REND_NUM_BANDS - 1u32) / REND_NUM_BANDS).to_i32()
+    let band_bytes: u64 = w.to_u64() * band_h.to_u64() * 3u64
+    let total_bytes: u64 = w.to_u64() * h.to_u64() * 3u64
+    for b in 0u64..nbands {
+        let off: u64 = b * band_bytes
+        if off >= total_bytes { break }
+        let end: u64 = if off + band_bytes > total_bytes { total_bytes } else { off + band_bytes }
+        raster_color_band(
+            b,
+            mut rgb[off..end],
+            sc.tris.view_of(),
+            sc.band_offs.view_of(),
+            sc.band_indices.view_of(),
+            sc.shadow_z.view_of(),
+            sc.waters.view_of(),
+            sc.splashes.view_of(),
+            sc.beams.view_of(),
+            sc.cam,
+            sc.sun,
+            w,
+            h,
+            band_h,
+            sc.shadow_enabled,
+        )
+    }
+}
+
+pub fn eb_rend_flush_frame_par(mut sc: RenderScene, mut rgb: [u8], w: u32, h: u32) needs { std.tasks.Tasks } {
+    if rgb.len() < (w.to_u64() * h.to_u64() * 3u64) { return }
+    prepare_scene_geometry(mut sc, w, h)
+
+    if sc.shadow_enabled {
+        let sm_sz: u32 = sc.sun.sm_size
+        let sh_bh: i32 = ((sm_sz + REND_NUM_BANDS - 1u32) / REND_NUM_BANDS).to_i32()
+        let sh_chunk: u64 = sh_bh.to_u64() * sm_sz.to_u64()
+        let sh_tris_v: [ShadowTri] = sc.shadow_tris.view_of()
+        let sh_offs_v: [u32] = sc.sh_band_offs.view_of()
+        let sh_idx_v: [u32] = sc.sh_band_indices.view_of()
+        let sh_len: u64 = sc.shadow_z.len()
+        std.tasks.par_for_chunks_mut(mut sc.shadow_z.items.slice_mut(0u64, sh_len), sh_chunk, { band_idx, mut band_z =>
+            raster_shadow_band(band_idx, mut band_z, sh_tris_v, sh_offs_v, sh_idx_v, sm_sz, sh_bh)
+        })
+    }
+
+    let band_h: i32 = ((h + REND_NUM_BANDS - 1u32) / REND_NUM_BANDS).to_i32()
+    let band_bytes: u64 = w.to_u64() * band_h.to_u64() * 3u64
+    let tris_v: [ScreenTri] = sc.tris.view_of()
+    let offs_v: [u32] = sc.band_offs.view_of()
+    let idx_v: [u32] = sc.band_indices.view_of()
+    let sh_z_v: [f32] = sc.shadow_z.view_of()
+    let waters_v: [WaterCmd] = sc.waters.view_of()
+    let splashes_v: [SplashRingCmd] = sc.splashes.view_of()
+    let beams_v: [BeamCmd] = sc.beams.view_of()
+    let sh_en: bool = sc.shadow_enabled
+    let total_bytes: u64 = w.to_u64() * h.to_u64() * 3u64
+    std.tasks.par_for_chunks_mut(mut rgb[0u64..total_bytes], band_bytes, { band_idx, mut band_rgb =>
+        raster_color_band(
+            band_idx,
+            mut band_rgb,
+            tris_v,
+            offs_v,
+            idx_v,
+            sh_z_v,
+            waters_v,
+            splashes_v,
+            beams_v,
+            sc.cam,
+            sc.sun,
+            w,
+            h,
+            band_h,
+            sh_en,
+        )
+    })
+}
+
+// -----------------------------------------------------------------------------
+// Crisp Pure-Blood 5x7 Bitmap HUD Overlay (Zero Font Dependencies)
+// -----------------------------------------------------------------------------
+
+priv fn glyph_5x7(ch: u8, row: u32) -> u8 {
+    match ch {
+        65u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 31u8, 4u32 => 17u8, 5u32 => 17u8, _ => 17u8 },
+        66u8 => match row { 0u32 => 30u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 30u8, 4u32 => 17u8, 5u32 => 17u8, _ => 30u8 },
+        67u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 16u8, 3u32 => 16u8, 4u32 => 16u8, 5u32 => 17u8, _ => 14u8 },
+        68u8 => match row { 0u32 => 28u8, 1u32 => 18u8, 2u32 => 17u8, 3u32 => 17u8, 4u32 => 17u8, 5u32 => 18u8, _ => 28u8 },
+        69u8 => match row { 0u32 => 31u8, 1u32 => 16u8, 2u32 => 16u8, 3u32 => 30u8, 4u32 => 16u8, 5u32 => 16u8, _ => 31u8 },
+        70u8 => match row { 0u32 => 31u8, 1u32 => 16u8, 2u32 => 16u8, 3u32 => 30u8, 4u32 => 16u8, 5u32 => 16u8, _ => 16u8 },
+        71u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 16u8, 3u32 => 23u8, 4u32 => 17u8, 5u32 => 17u8, _ => 15u8 },
+        72u8 => match row { 0u32 => 17u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 31u8, 4u32 => 17u8, 5u32 => 17u8, _ => 17u8 },
+        73u8 => match row { 0u32 => 14u8, 1u32 => 4u8, 2u32 => 4u8, 3u32 => 4u8, 4u32 => 4u8, 5u32 => 4u8, _ => 14u8 },
+        74u8 => match row { 0u32 => 7u8, 1u32 => 2u8, 2u32 => 2u8, 3u32 => 2u8, 4u32 => 18u8, 5u32 => 18u8, _ => 12u8 },
+        75u8 => match row { 0u32 => 17u8, 1u32 => 18u8, 2u32 => 20u8, 3u32 => 24u8, 4u32 => 20u8, 5u32 => 18u8, _ => 17u8 },
+        76u8 => match row { 0u32 => 16u8, 1u32 => 16u8, 2u32 => 16u8, 3u32 => 16u8, 4u32 => 16u8, 5u32 => 16u8, _ => 31u8 },
+        77u8 => match row { 0u32 => 17u8, 1u32 => 27u8, 2u32 => 21u8, 3u32 => 21u8, 4u32 => 17u8, 5u32 => 17u8, _ => 17u8 },
+        78u8 => match row { 0u32 => 17u8, 1u32 => 25u8, 2u32 => 21u8, 3u32 => 19u8, 4u32 => 17u8, 5u32 => 17u8, _ => 17u8 },
+        79u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 17u8, 4u32 => 17u8, 5u32 => 17u8, _ => 14u8 },
+        80u8 => match row { 0u32 => 30u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 30u8, 4u32 => 16u8, 5u32 => 16u8, _ => 16u8 },
+        81u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 17u8, 4u32 => 21u8, 5u32 => 18u8, _ => 13u8 },
+        82u8 => match row { 0u32 => 30u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 30u8, 4u32 => 20u8, 5u32 => 18u8, _ => 17u8 },
+        83u8 => match row { 0u32 => 15u8, 1u32 => 16u8, 2u32 => 16u8, 3u32 => 14u8, 4u32 => 1u8, 5u32 => 1u8, _ => 30u8 },
+        84u8 => match row { 0u32 => 31u8, 1u32 => 4u8, 2u32 => 4u8, 3u32 => 4u8, 4u32 => 4u8, 5u32 => 4u8, _ => 4u8 },
+        85u8 => match row { 0u32 => 17u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 17u8, 4u32 => 17u8, 5u32 => 17u8, _ => 14u8 },
+        86u8 => match row { 0u32 => 17u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 17u8, 4u32 => 17u8, 5u32 => 10u8, _ => 4u8 },
+        87u8 => match row { 0u32 => 17u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 21u8, 4u32 => 21u8, 5u32 => 27u8, _ => 17u8 },
+        88u8 => match row { 0u32 => 17u8, 1u32 => 17u8, 2u32 => 10u8, 3u32 => 4u8, 4u32 => 10u8, 5u32 => 17u8, _ => 17u8 },
+        89u8 => match row { 0u32 => 17u8, 1u32 => 17u8, 2u32 => 10u8, 3u32 => 4u8, 4u32 => 4u8, 5u32 => 4u8, _ => 4u8 },
+        90u8 => match row { 0u32 => 31u8, 1u32 => 1u8, 2u32 => 2u8, 3u32 => 4u8, 4u32 => 8u8, 5u32 => 16u8, _ => 31u8 },
+        48u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 19u8, 3u32 => 21u8, 4u32 => 25u8, 5u32 => 17u8, _ => 14u8 },
+        49u8 => match row { 0u32 => 4u8, 1u32 => 12u8, 2u32 => 4u8, 3u32 => 4u8, 4u32 => 4u8, 5u32 => 4u8, _ => 14u8 },
+        50u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 1u8, 3u32 => 6u8, 4u32 => 8u8, 5u32 => 16u8, _ => 31u8 },
+        51u8 => match row { 0u32 => 30u8, 1u32 => 1u8, 2u32 => 1u8, 3u32 => 14u8, 4u32 => 1u8, 5u32 => 1u8, _ => 30u8 },
+        52u8 => match row { 0u32 => 2u8, 1u32 => 6u8, 2u32 => 10u8, 3u32 => 18u8, 4u32 => 31u8, 5u32 => 2u8, _ => 2u8 },
+        53u8 => match row { 0u32 => 31u8, 1u32 => 16u8, 2u32 => 30u8, 3u32 => 1u8, 4u32 => 1u8, 5u32 => 17u8, _ => 14u8 },
+        54u8 => match row { 0u32 => 14u8, 1u32 => 16u8, 2u32 => 30u8, 3u32 => 17u8, 4u32 => 17u8, 5u32 => 17u8, _ => 14u8 },
+        55u8 => match row { 0u32 => 31u8, 1u32 => 1u8, 2u32 => 2u8, 3u32 => 4u8, 4u32 => 8u8, 5u32 => 8u8, _ => 8u8 },
+        56u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 14u8, 4u32 => 17u8, 5u32 => 17u8, _ => 14u8 },
+        57u8 => match row { 0u32 => 14u8, 1u32 => 17u8, 2u32 => 17u8, 3u32 => 15u8, 4u32 => 1u8, 5u32 => 2u8, _ => 12u8 },
+        45u8 => match row { 3u32 => 14u8, _ => 0u8 },
+        46u8 => match row { 6u32 => 4u8, _ => 0u8 },
+        47u8 => match row { 1u32 => 1u8, 2u32 => 2u8, 3u32 => 4u8, 4u32 => 8u8, 5u32 => 16u8, _ => 0u8 },
+        58u8 => match row { 2u32 => 4u8, 5u32 => 4u8, _ => 0u8 },
+        43u8 => match row { 2u32 => 4u8, 3u32 => 14u8, 4u32 => 4u8, _ => 0u8 },
+        124u8 => 4u8,
+        37u8 => match row { 0u32 => 25u8, 1u32 => 26u8, 2u32 => 2u8, 3u32 => 4u8, 4u32 => 8u8, 5u32 => 11u8, _ => 19u8 },
+        _ => 0u8,
+    }
+}
+
+pub fn eb_rend_draw_hud_pill(
+    mut rgb: [u8],
+    w: u32,
+    h: u32,
+    x0: i32,
+    y0: i32,
+    pw: i32,
+    ph: i32,
+    accent_rgb: u32,
+) {
+    let wi: i32 = w.to_i32()
+    let hi: i32 = h.to_i32()
+    let ar: u8 = ((accent_rgb >> 16u32) & 255u32).to_u8()
+    let ag: u8 = ((accent_rgb >> 8u32) & 255u32).to_u8()
+    let ab: u8 = (accent_rgb & 255u32).to_u8()
+    let cy0: i32 = ri_max(0, y0)
+    let cy1: i32 = ri_min(hi - 1, y0 + ph - 1)
+    let cx0: i32 = ri_max(0, x0)
+    let cx1: i32 = ri_min(wi - 1, x0 + pw - 1)
+    for py in cy0..=cy1 {
+        let row: u64 = py.to_u64() * w.to_u64()
+        for px in cx0..=cx1 {
+            let o: u64 = (row + px.to_u64()) * 3u64
+            if px - x0 < 5 {
+                rgb[o] = ar
+                rgb[o + 1u64] = ag
+                rgb[o + 2u64] = ab
+            } else {
+                rgb[o] = ((rgb[o].to_u32() * 72u32 + 12u32 * 184u32) >> 8u32).to_u8()
+                rgb[o + 1u64] = ((rgb[o + 1u64].to_u32() * 72u32 + 17u32 * 184u32) >> 8u32).to_u8()
+                rgb[o + 2u64] = ((rgb[o + 2u64].to_u32() * 72u32 + 26u32 * 184u32) >> 8u32).to_u8()
+            }
+        }
+    }
+}
+
+pub fn eb_rend_draw_text(
+    mut rgb: [u8],
+    w: u32,
+    h: u32,
+    x0: i32,
+    y0: i32,
+    scale: i32,
+    color_rgb: u32,
+    text: str,
+) {
+    let wi: i32 = w.to_i32()
+    let hi: i32 = h.to_i32()
+    let cr: u8 = ((color_rgb >> 16u32) & 255u32).to_u8()
+    let cg: u8 = ((color_rgb >> 8u32) & 255u32).to_u8()
+    let cb: u8 = (color_rgb & 255u32).to_u8()
+    let n: u64 = text.len()
+    let cur_x: i32 = x0
+    for i in 0u64..n {
+        let raw: u8 = text.byte(i)
+        let ch: u8 = if raw >= 97u8 && raw <= 122u8 { raw - 32u8 } else { raw }
+        for r in 0u32..7u32 {
+            let mask: u8 = glyph_5x7(ch, r)
+            if mask == 0u8 { continue }
+            for c in 0u32..5u32 {
+                if ((mask >> (4u8 - c.to_u8())) & 1u8) != 0u8 {
+                    let px0: i32 = cur_x + c.to_i32() * scale
+                    let py0: i32 = y0 + r.to_i32() * scale
+                    for sy in 0i32..scale {
+                        let py: i32 = py0 + sy
+                        if py < 0 || py >= hi { continue }
+                        let row: u64 = py.to_u64() * w.to_u64()
+                        for sx in 0i32..scale {
+                            let px: i32 = px0 + sx
+                            if px < 0 || px >= wi { continue }
+                            let o: u64 = (row + px.to_u64()) * 3u64
+                            rgb[o] = cr
+                            rgb[o + 1u64] = cg
+                            rgb[o + 2u64] = cb
+                        }
+                    }
+                }
+            }
+        }
+        cur_x += 6 * scale
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pure Blood Unit Tests for the Custom Rasterizer
+// -----------------------------------------------------------------------------
+
+test "fast_renderer frustum culling, shadow map, minifig, and LEGO studded water" {
+    let sc: RenderScene = eb_rend_new_sized(96u32)
+    eb_rend_set_camera(mut sc, 0.0f32, 8.0f32, -16.0f32, 0.0f32, 2.0f32, 0.0f32, 55.0f32, 16.0f32 / 9.0f32)
+    eb_rend_set_shadow_focus(mut sc, 0.0f32, 2.0f32, 0.0f32, 24.0f32)
+
+    eb_rend_submit_aabb(mut sc, 0.0f32, -0.5f32, 0.0f32, 8.0f32, 0.5f32, 8.0f32, 0x5FAF3Fu32, RFLAG_STUDS)
+    eb_rend_submit_minifig(mut sc, 0.0f32, 0.0f32, 0.0f32, 0.4f32, 1.2f32, 0.0f32, 0.0f32, 0xD92B2Bu32, 0x1E5AA8u32, 0xF5F5F0u32, 0x3D4652u32)
+    eb_rend_submit_aabb(mut sc, 0.0f32, 0.0f32, -200.0f32, 1.0f32, 1.0f32, 1.0f32, 0xFF0000u32, RFLAG_NONE)
+    eb_rend_submit_water(mut sc, -20.0f32, 8.0f32, 20.0f32, 40.0f32, -0.2f32, 0.5f32, 0x1888CCu32)
+    eb_rend_submit_splash_ring(mut sc, 2.0f32, 12.0f32, 2.5f32, 0.9f32)
+
+    let w: u32 = 48u32
+    let h: u32 = 24u32
+    let rgb: Vec<u8> = Vec.filled<u8>((w * h * 3u32).to_u64(), 0u8)
+    eb_rend_flush_frame(mut sc, mut rgb.items.slice_mut(0u64, rgb.len()), w, h)
+    eb_rend_draw_hud_pill(mut rgb.items.slice_mut(0u64, rgb.len()), w, h, 2, 2, 40, 12, 0xFAD02Cu32)
+    eb_rend_draw_text(mut rgb.items.slice_mut(0u64, rgb.len()), w, h, 8, 4, 1, 0xFFFFFFu32, "EVERBRICK")
+
+    assert sc.stats.submitted_bricks > 10u32
+    assert sc.stats.culled_bricks >= 1u32
+    assert sc.stats.raster_tris > 20u32
+    assert sc.stats.shadow_tris > 10u32
+
+    let non_zero: u64 = 0u64
+    for i in 0u64..rgb.len() {
+        if rgb[i] > 10u8 { non_zero += 1u64 }
+    }
+    assert non_zero > (rgb.len() / 2u64)
+}

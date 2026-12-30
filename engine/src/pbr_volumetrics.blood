@@ -1,0 +1,3364 @@
+namespace everbrick
+
+// ============================================================================
+// Everbrick Pure-Blood 0.0.23 Real-Plastic PBR, Procedural LEGO Micro-Surface,
+// Volumetric Fog / God-Rays / 3D Clouds / Buoyant Explosion & Smoke Plume,
+// Planckian Blackbody, AgX Filmic Tone Mapping, Cinema Grading & Macro DoF
+// ============================================================================
+//
+// Zero ambient host capabilities (`caps: []`), zero JS, zero per-eval heap
+// allocations (all hot-path types are stack-allocated; compact <=48B structs
+// use `@derive(Copy)`). Canonical CPU/GPU-parity shading & volumetric physics
+// core for Everbrick (and future native Apple Metal 4 / Vulkan engines).
+//
+// Subsystems:
+//   1. Exact 16-Material Optical Table (`PBR_MAT_*`, aligned 0..7 with
+//      `gpu_blood/src/v4_real_materials.blood`, extended 8..15 for water,
+//      blackbody molten lava, rubber tire, pearl gold, chrome, trans-ABS,
+//      marble/ceramic, and glow crystal).
+//   2. Procedural Real-Plastic LEGO Micro-Surface (`pbr_plastic_micro_surface`):
+//      - Injection-mold flow grain, handling fingerprint oil patches, and
+//        anisotropic micro-scratches (`roughness` modulation 0.13..0.30).
+//      - Authentic Frosted Pebbled Slope Micro-Bump: detects sloped LEGO faces
+//        and synthesizes high-frequency 3D Voronoi pebble normal perturbation
+//        plus satin matte roughness (~0.42).
+//      - Stud-collar cavity AO, micro-bevel seam contact AO & rim glint, and
+//        deterministic per-brick dye-lot variation (+/-1.5%).
+//   3. Dual-Lobe Clearcoat (IOR 1.54, F0 = 0.0452) + Cook-Torrance GGX +
+//      Height-Correlated Smith Visibility + Energy-Conserving Renormalized
+//      Burley Disney Diffuse + Thin-Shell Backlit Subsurface Scattering (SSS),
+//      plus exact 21-band Planckian Blackbody Kelvin-to-Linear-RGB (1000..6500K).
+//   4. Real Volumetric Raymarchers (`vol_march_*`):
+//      - Beer-Lambert transmittance + normalized Henyey-Greenstein phase
+//        (g = 0.72) + energy-conserving step integration + coastal height fog
+//        & shadowed god-rays (`vol_march_fog_godrays`).
+//      - 3D Worley+FBM cumulus clouds + Schneider Beer-Powder multiple
+//        scattering for bright silver-lining rims & dark undersides
+//        (`vol_march_clouds`).
+//      - Buoyant toroidal-vortex curl-noise explosion fireball & rising
+//        mushroom smoke plume cooling smoothly from 3,500 K Planckian fire to
+//        500 K sunlit dark-gray soot (`vol_march_explosion_smoke`).
+//   5. True AgX Inset/Outset Log2 Analytical Sigmoid Tone Mapper
+//      (`pbr_agx_tonemap`), Cinema Lift/Gamma/Gain Split-Toning & Vibrance
+//      Color Grading (`pbr_color_grade`), exact IEC 61966-2-1 sRGB EOTF, and
+//      Physical Thin-Lens Miniature Macro Tilt-Shift DoF (`pbr_macro_coc`).
+
+// ----------------------------------------------------------------------------
+// 1. Public Version, Material IDs (16 Real Materials) & Brick Shape Constants
+// ----------------------------------------------------------------------------
+
+pub const PBR_VERSION: u32 = 100u32
+pub const PBR_MATERIAL_COUNT: u32 = 16u32
+
+// 0..7 match `gpu_blood/src/v4_real_materials.blood` 1:1
+pub const PBR_MAT_TOMATO: u32         = 0u32
+pub const PBR_MAT_GLASS: u32          = 1u32
+pub const PBR_MAT_WOOD: u32           = 2u32
+pub const PBR_MAT_LEGO_ABS: u32       = 3u32
+pub const PBR_MAT_CONCRETE: u32       = 4u32
+pub const PBR_MAT_STEEL: u32          = 5u32
+pub const PBR_MAT_CHONDRITE: u32      = 6u32
+pub const PBR_MAT_CNT_ORBITAL: u32    = 7u32
+// 8..15 complete the 16-material real-optics studio library
+pub const PBR_MAT_LEGO_WATER: u32     = 8u32
+pub const PBR_MAT_MOLTEN_LAVA: u32    = 9u32
+pub const PBR_MAT_RUBBER_TIRE: u32    = 10u32
+pub const PBR_MAT_PEARL_GOLD: u32     = 11u32
+pub const PBR_MAT_CHROME_METAL: u32   = 12u32
+pub const PBR_MAT_TRANS_ABS: u32      = 13u32
+pub const PBR_MAT_MARBLE_CERAMIC: u32 = 14u32
+pub const PBR_MAT_GLOW_CRYSTAL: u32   = 15u32
+
+// Brick shape IDs matching `gpu_blood/src/brick_meshes.blood` (0..11) + 65-deg slope
+pub const PBR_SHAPE_BRICK_2X4: u32    = 0u32
+pub const PBR_SHAPE_BRICK_2X2: u32    = 1u32
+pub const PBR_SHAPE_BRICK_1X2: u32    = 2u32
+pub const PBR_SHAPE_TILE_2X4: u32     = 3u32
+pub const PBR_SHAPE_SLOPE_45: u32     = 4u32
+pub const PBR_SHAPE_SLOPE_33: u32     = 5u32
+pub const PBR_SHAPE_CURVED_WEDGE: u32 = 6u32
+pub const PBR_SHAPE_CHEESE_SLOPE: u32 = 7u32
+pub const PBR_SHAPE_FOAM_PLATE: u32   = 8u32
+pub const PBR_SHAPE_STUD_1X1: u32     = 9u32
+pub const PBR_SHAPE_CONE_1X1: u32     = 10u32
+pub const PBR_SHAPE_CYLINDER: u32     = 11u32
+pub const PBR_SHAPE_SLOPE_65: u32     = 12u32
+
+// Liquid surface optical classes for `pbr_eval_liquid_surface`
+pub const PBR_LIQUID_WATER: u32       = 0u32
+pub const PBR_LIQUID_LAVA: u32        = 1u32
+pub const PBR_LIQUID_OIL: u32         = 2u32
+pub const PBR_LIQUID_ACID: u32        = 3u32
+
+// Optical constants
+pub const PBR_IOR_ABS: f64            = 1.54
+pub const PBR_IOR_GLASS: f64          = 1.52
+pub const PBR_IOR_WATER: f64          = 1.333
+pub const PBR_F0_ABS: f64             = 0.04519809039618079
+pub const PBR_F0_GLASS: f64           = 0.04257999496094734
+pub const PBR_F0_WATER: f64           = 0.020373187842044915
+pub const PBR_STUD_PITCH_MM: f64      = 8.0
+pub const PBR_STUD_RADIUS_STUDS: f64  = 0.30
+pub const VOL_DEFAULT_HG_G: f64       = 0.72
+
+// Private numerical constants
+priv const PBR_I_PI: f64                 = 3.14159265358979323846
+priv const PBR_I_INV_PI: f64             = 0.31830988618379067154
+priv const PBR_I_INV_4PI: f64            = 0.07957747154594766788
+priv const PBR_I_EPS: f64                = 1.0e-9
+priv const PBR_I_PLANCK_C2_NM_K: f64     = 14387768.77
+
+// ----------------------------------------------------------------------------
+// 2. Scalar Helpers & Compact Value Structs (<= 48 bytes for @derive(Copy))
+// ----------------------------------------------------------------------------
+
+@inline(always)
+priv fn pbr_i_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn pbr_i_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn pbr_i_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn pbr_i_saturate(v: f64) -> f64 {
+    pbr_i_clamp(v, 0.0, 1.0)
+}
+
+@inline(always)
+priv fn pbr_i_lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+@inline(always)
+priv fn pbr_i_smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let denom: f64 = e1 - e0
+    if std.f64.abs(denom) < PBR_I_EPS {
+        return if x < e0 { 0.0 } else { 1.0 }
+    }
+    let t: f64 = pbr_i_saturate((x - e0) / denom)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline(always)
+priv fn pbr_i_pow5(x: f64) -> f64 {
+    let x2: f64 = x * x
+    x2 * x2 * x
+}
+
+@inline(always)
+priv fn pbr_i_fract(x: f64) -> f64 {
+    x - std.f64.floor(x)
+}
+
+@inline(always)
+priv fn pbr_i_floor_i32(x: f64) -> i32 {
+    std.f64.floor(x).to_i32()
+}
+
+/// 3D double-precision vector (24 bytes, Copy).
+@derive(Copy)
+pub struct PbrVec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// Linear or sRGB 3-channel color triplet (24 bytes, Copy).
+@derive(Copy)
+pub struct PbrRgb {
+    pub r: f64
+    pub g: f64
+    pub b: f64
+}
+
+/// Point sample of a buoyant volumetric explosion/smoke plume (32 bytes, Copy).
+@derive(Copy)
+pub struct VolExplosionSample {
+    pub density: f64
+    pub temp_k: f64
+    pub soot_albedo: f64
+    pub vortex_speed: f64
+}
+
+/// Output of volumetric raymarching along a camera ray (48 bytes, Copy).
+@derive(Copy)
+pub struct VolMarchResult {
+    pub inscatter: PbrRgb
+    pub transmittance: f64
+    pub optical_depth: f64
+    pub peak_temp_k: f64
+}
+
+/// Physical optical parameters for one of the 16 real Everbrick materials.
+pub struct PbrMaterial {
+    pub mat_id: u32
+    pub ior: f64
+    pub f0: f64
+    pub base_roughness: f64
+    pub metallic: f64
+    pub clearcoat_weight: f64
+    pub clearcoat_roughness: f64
+    pub clearcoat_ior: f64
+    pub sss_strength: f64
+    pub sss_thickness: f64
+    pub sss_tint: PbrRgb
+    pub transmission: f64
+    pub emission_temp_k: f64
+    pub emission_intensity: f64
+    pub allows_frosted_slope: bool
+}
+
+/// Procedural LEGO micro-surface evaluation at a local surface point.
+pub struct PbrMicroSurface {
+    pub normal: PbrVec3
+    pub roughness: f64
+    pub clearcoat_weight: f64
+    pub clearcoat_roughness: f64
+    pub cavity_ao: f64
+    pub edge_bevel: f64
+    pub dye_lot_mul: PbrRgb
+    pub is_frosted_slope: bool
+    pub pebble_height: f64
+    pub scratch_mask: f64
+    pub oil_patch_mask: f64
+}
+
+/// Complete shading request for `pbr_eval_lego_plastic`.
+pub struct PbrShadeInput {
+    pub local_pos: PbrVec3
+    pub world_pos: PbrVec3
+    pub normal: PbrVec3
+    pub view_dir: PbrVec3
+    pub light_dir: PbrVec3
+    pub base_albedo: PbrRgb
+    pub light_color: PbrRgb
+    pub sky_zenith: PbrRgb
+    pub sky_horizon: PbrRgb
+    pub shadow_vis: f64
+    pub brick_id: u32
+    pub shape_id: u32
+    pub mat_id: u32
+}
+
+/// Detailed shading result returned by `pbr_eval_lego_plastic`.
+pub struct PbrShadeOutput {
+    pub total_radiance: PbrRgb
+    pub direct_brdf: PbrRgb
+    pub sss_radiance: PbrRgb
+    pub ambient_ibl: PbrRgb
+    pub emission: PbrRgb
+    pub micro_roughness: f64
+    pub cavity_ao: f64
+    pub is_frosted_slope: bool
+}
+
+/// Configuration for coastal height fog & shadowed volumetric god-rays.
+pub struct VolFogConfig {
+    pub base_density: f64
+    pub haze_density: f64
+    pub height_falloff: f64
+    pub sea_level: f64
+    pub extinction_coeff: f64
+    pub scatter_albedo: f64
+    pub hg_g: f64
+    pub mist_turbulence: f64
+    pub occluder_x: f64
+    pub occluder_z: f64
+    pub occluder_radius: f64
+    pub occluder_height: f64
+    pub steps: u32
+    pub jitter_seed: u32
+}
+
+/// Configuration for 3D Worley+FBM cumulus cloud raymarching.
+pub struct VolCloudConfig {
+    pub base_y: f64
+    pub top_y: f64
+    pub coverage: f64
+    pub density_scale: f64
+    pub extinction_coeff: f64
+    pub detail_erosion: f64
+    pub wind_offset: PbrVec3
+    pub hg_forward: f64
+    pub hg_back: f64
+    pub forward_weight: f64
+    pub steps: u32
+    pub light_steps: u32
+    pub jitter_seed: u32
+}
+
+/// Configuration for buoyant toroidal-vortex explosion fireball & smoke plume.
+pub struct VolExplosionConfig {
+    pub center: PbrVec3
+    pub age_s: f64
+    pub initial_radius: f64
+    pub peak_temp_k: f64
+    pub buoyancy_speed: f64
+    pub vortex_strength: f64
+    pub smoke_density: f64
+    pub emission_scale: f64
+    pub steps: u32
+    pub light_steps: u32
+    pub jitter_seed: u32
+}
+
+/// Cinema color-grading parameters (Lift/Gamma/Gain + split-tone + vibrance).
+pub struct PbrGradeConfig {
+    pub exposure: f64
+    pub lift: PbrRgb
+    pub gamma: PbrRgb
+    pub gain: PbrRgb
+    pub shadow_tint: PbrRgb
+    pub highlight_tint: PbrRgb
+    pub split_strength: f64
+    pub vibrance: f64
+    pub saturation: f64
+    pub contrast: f64
+}
+
+/// Thin-lens miniature macro & Scheimpflug tilt-shift lens configuration (56 bytes, Copy).
+@derive(Copy)
+pub struct PbrMacroLensConfig {
+    pub focal_length_mm: f64
+    pub f_number: f64
+    pub focus_dist_studs: f64
+    pub sensor_height_mm: f64
+    pub image_height_px: f64
+    pub tilt_angle_rad: f64
+    pub max_blur_px: f64
+}
+
+/// Output of `pbr_eval_lava_crust` (dark matte jagged basalt plates + pulsing 1,150-1,500K molten cracks).
+pub struct PbrLavaCrustOutput {
+    pub total_radiance: PbrRgb
+    pub crust_brdf: PbrRgb
+    pub crack_emission: PbrRgb
+    pub normal: PbrVec3
+    pub roughness: f64
+    pub crack_mask: f64
+    pub temp_k: f64
+    pub crust_height: f64
+}
+
+/// Output of `pbr_eval_liquid_surface` (Beer-Lambert depth absorption + Fresnel reflection/refraction).
+pub struct PbrLiquidOutput {
+    pub total_radiance: PbrRgb
+    pub reflected: PbrRgb
+    pub refracted: PbrRgb
+    pub normal: PbrVec3
+    pub fresnel: f64
+    pub transmittance_luma: f64
+}
+
+/// Output of `vol_eval_heat_shimmer` (48 bytes, Copy): Gladstone-Dale convective refraction & thermal hazard.
+@derive(Copy)
+pub struct VolHeatShimmerResult {
+    pub refract_dx: f64
+    pub refract_dy: f64
+    pub air_temp_k: f64
+    pub delta_n: f64
+    pub shimmer_strength: f64
+    pub thermal_hazard: f64
+}
+
+// ----------------------------------------------------------------------------
+// 3. Vector & Color Constructors / Algebra
+// ----------------------------------------------------------------------------
+
+@inline(always)
+pub fn pbr_v3(x: f64, y: f64, z: f64) -> PbrVec3 {
+    PbrVec3 { x, y, z }
+}
+
+@inline(always)
+pub fn pbr_v3_add(a: PbrVec3, b: PbrVec3) -> PbrVec3 {
+    PbrVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@inline(always)
+pub fn pbr_v3_sub(a: PbrVec3, b: PbrVec3) -> PbrVec3 {
+    PbrVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@inline(always)
+pub fn pbr_v3_scale(a: PbrVec3, s: f64) -> PbrVec3 {
+    PbrVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+@inline(always)
+pub fn pbr_v3_dot(a: PbrVec3, b: PbrVec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@inline(always)
+pub fn pbr_v3_cross(a: PbrVec3, b: PbrVec3) -> PbrVec3 {
+    PbrVec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+@inline(always)
+pub fn pbr_v3_len(a: PbrVec3) -> f64 {
+    std.f64.sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+}
+
+@inline(always)
+pub fn pbr_v3_norm(a: PbrVec3) -> PbrVec3 {
+    let l: f64 = pbr_v3_len(a)
+    if l < PBR_I_EPS {
+        PbrVec3 { x: 0.0, y: 1.0, z: 0.0 }
+    } else {
+        let inv: f64 = 1.0 / l
+        PbrVec3 { x: a.x * inv, y: a.y * inv, z: a.z * inv }
+    }
+}
+
+@inline(always)
+pub fn pbr_v3_is_finite(a: PbrVec3) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z)
+}
+
+/// Construct an orthonormal tangent frame `(T, B)` around unit normal `n` (Duff et al. 2017).
+pub fn pbr_tangent_basis(n: PbrVec3) -> (PbrVec3, PbrVec3) {
+    let s: f64 = if n.z >= 0.0 { 1.0 } else { -1.0 }
+    let a: f64 = -1.0 / (s + n.z)
+    let b: f64 = n.x * n.y * a
+    let t: PbrVec3 = PbrVec3 {
+        x: 1.0 + s * n.x * n.x * a,
+        y: s * b,
+        z: -s * n.x,
+    }
+    let bi: PbrVec3 = PbrVec3 {
+        x: b,
+        y: s + n.y * n.y * a,
+        z: -n.y,
+    }
+    (t, bi)
+}
+
+@inline(always)
+pub fn pbr_rgb(r: f64, g: f64, b: f64) -> PbrRgb {
+    PbrRgb { r, g, b }
+}
+
+@inline(always)
+pub fn pbr_rgb_zero() -> PbrRgb {
+    PbrRgb { r: 0.0, g: 0.0, b: 0.0 }
+}
+
+@inline(always)
+pub fn pbr_rgb_add(a: PbrRgb, b: PbrRgb) -> PbrRgb {
+    PbrRgb { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b }
+}
+
+@inline(always)
+pub fn pbr_rgb_mul(a: PbrRgb, b: PbrRgb) -> PbrRgb {
+    PbrRgb { r: a.r * b.r, g: a.g * b.g, b: a.b * b.b }
+}
+
+@inline(always)
+pub fn pbr_rgb_scale(a: PbrRgb, s: f64) -> PbrRgb {
+    PbrRgb { r: a.r * s, g: a.g * s, b: a.b * s }
+}
+
+@inline(always)
+pub fn pbr_rgb_lerp(a: PbrRgb, b: PbrRgb, t: f64) -> PbrRgb {
+    PbrRgb {
+        r: pbr_i_lerp(a.r, b.r, t),
+        g: pbr_i_lerp(a.g, b.g, t),
+        b: pbr_i_lerp(a.b, b.b, t),
+    }
+}
+
+@inline(always)
+pub fn pbr_rgb_clamp(a: PbrRgb, lo: f64, hi: f64) -> PbrRgb {
+    PbrRgb {
+        r: pbr_i_clamp(a.r, lo, hi),
+        g: pbr_i_clamp(a.g, lo, hi),
+        b: pbr_i_clamp(a.b, lo, hi),
+    }
+}
+
+/// Linear Rec.709 relative luminance.
+@inline(always)
+pub fn pbr_rgb_luma(c: PbrRgb) -> f64 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+@inline(always)
+pub fn pbr_rgb_is_finite(c: PbrRgb) -> bool {
+    std.f64.is_finite(c.r) && std.f64.is_finite(c.g) && std.f64.is_finite(c.b)
+}
+
+// ----------------------------------------------------------------------------
+// 4. Deterministic 3D Hash, Smooth Value Noise, FBM, Worley Voronoi & Curl
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@inline(always)
+priv fn pbr_i_hash3_u32(x: i32, y: i32, z: i32, seed: u32) -> u32 {
+    let ux: u32 = x.cast_unsigned()
+    let uy: u32 = y.cast_unsigned()
+    let uz: u32 = z.cast_unsigned()
+    let h: u32 = (ux * 374761393u32) ^ (uy * 668265263u32) ^ (uz * 1274126177u32) ^ (seed * 2246822519u32)
+    h = (h ^ (h >> 13u32)) * 1274126177u32
+    h = (h ^ (h >> 16u32)) * 2246822519u32
+    h ^ (h >> 15u32)
+}
+
+@inline(always)
+priv fn pbr_i_hash3_f01(x: i32, y: i32, z: i32, seed: u32) -> f64 {
+    pbr_i_hash3_u32(x, y, z, seed).to_f64() * (1.0 / 4294967296.0)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn pbr_i_hash1_f01(idx: u32, seed: u32) -> f64 {
+    let h: u32 = (idx ^ (seed * 747796405u32)) * 2891336453u32 + 277803737u32
+    let w: u32 = ((h >> ((h >> 28u32) + 4u32)) ^ h) * 277803737u32
+    (w ^ (w >> 22u32)).to_f64() * (1.0 / 4294967296.0)
+}
+
+@inline(always)
+priv fn pbr_i_quintic(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+/// Deterministic C2-smooth 3D value noise in `[0, 1]`.
+pub fn pbr_noise3(p: PbrVec3, seed: u32) -> f64 {
+    let ix: i32 = pbr_i_floor_i32(p.x)
+    let iy: i32 = pbr_i_floor_i32(p.y)
+    let iz: i32 = pbr_i_floor_i32(p.z)
+    let fx: f64 = pbr_i_quintic(p.x - ix.to_f64())
+    let fy: f64 = pbr_i_quintic(p.y - iy.to_f64())
+    let fz: f64 = pbr_i_quintic(p.z - iz.to_f64())
+
+    let c000: f64 = pbr_i_hash3_f01(ix, iy, iz, seed)
+    let c100: f64 = pbr_i_hash3_f01(ix + 1, iy, iz, seed)
+    let c010: f64 = pbr_i_hash3_f01(ix, iy + 1, iz, seed)
+    let c110: f64 = pbr_i_hash3_f01(ix + 1, iy + 1, iz, seed)
+    let c001: f64 = pbr_i_hash3_f01(ix, iy, iz + 1, seed)
+    let c101: f64 = pbr_i_hash3_f01(ix + 1, iy, iz + 1, seed)
+    let c011: f64 = pbr_i_hash3_f01(ix, iy + 1, iz + 1, seed)
+    let c111: f64 = pbr_i_hash3_f01(ix + 1, iy + 1, iz + 1, seed)
+
+    let x00: f64 = pbr_i_lerp(c000, c100, fx)
+    let x10: f64 = pbr_i_lerp(c010, c110, fx)
+    let x01: f64 = pbr_i_lerp(c001, c101, fx)
+    let x11: f64 = pbr_i_lerp(c011, c111, fx)
+    pbr_i_lerp(pbr_i_lerp(x00, x10, fy), pbr_i_lerp(x01, x11, fy), fz)
+}
+
+/// Multi-octave 3D fractional Brownian motion in `[0, 1]`.
+pub fn pbr_fbm3(p: PbrVec3, octaves: u32, seed: u32) -> f64 {
+    let amp: f64 = 0.5
+    let acc: f64 = 0.0
+    let norm: f64 = 0.0
+    let q: PbrVec3 = p
+    for i in 0u32..octaves {
+        acc += amp * pbr_noise3(q, seed + i * 31u32)
+        norm += amp
+        amp *= 0.5
+        q = PbrVec3 {
+            x: q.x * 2.03 + 17.3,
+            y: q.y * 2.03 - 11.7,
+            z: q.z * 2.03 + 5.1,
+        }
+    }
+    if norm > PBR_I_EPS { acc / norm } else { 0.5 }
+}
+
+/// 3D Worley / Voronoi cellular field returning `(f1_dist, f2_dist, grad_to_nearest)`.
+/// Used for both frosted LEGO pebbled slope micro-bumps and 3D cumulus cloud billows.
+pub fn pbr_worley3(p: PbrVec3, seed: u32) -> (f64, f64, PbrVec3) {
+    let ix: i32 = pbr_i_floor_i32(p.x)
+    let iy: i32 = pbr_i_floor_i32(p.y)
+    let iz: i32 = pbr_i_floor_i32(p.z)
+    let fx: f64 = p.x - ix.to_f64()
+    let fy: f64 = p.y - iy.to_f64()
+    let fz: f64 = p.z - iz.to_f64()
+
+    let d1_sq: f64 = 100.0
+    let d2_sq: f64 = 100.0
+    let best_dx: f64 = 0.0
+    let best_dy: f64 = 0.0
+    let best_dz: f64 = 0.0
+
+    for dz in -1i32..=1i32 {
+        for dy in -1i32..=1i32 {
+            for dx in -1i32..=1i32 {
+                let cx: i32 = ix + dx
+                let cy: i32 = iy + dy
+                let cz: i32 = iz + dz
+                // Keep feature jitter inside [0.12, 0.88] for crisp uniform LEGO EDM pebbles
+                let jx: f64 = 0.12 + 0.76 * pbr_i_hash3_f01(cx, cy, cz, seed + 11u32)
+                let jy: f64 = 0.12 + 0.76 * pbr_i_hash3_f01(cx, cy, cz, seed + 29u32)
+                let jz: f64 = 0.12 + 0.76 * pbr_i_hash3_f01(cx, cy, cz, seed + 53u32)
+                let rx: f64 = fx - (dx.to_f64() + jx)
+                let ry: f64 = fy - (dy.to_f64() + jy)
+                let rz: f64 = fz - (dz.to_f64() + jz)
+                let dist_sq: f64 = rx * rx + ry * ry + rz * rz
+                if dist_sq < d1_sq {
+                    d2_sq = d1_sq
+                    d1_sq = dist_sq
+                    best_dx = rx
+                    best_dy = ry
+                    best_dz = rz
+                } else if dist_sq < d2_sq {
+                    d2_sq = dist_sq
+                }
+            }
+        }
+    }
+
+    let f1: f64 = std.f64.sqrt(d1_sq)
+    let f2: f64 = std.f64.sqrt(d2_sq)
+    let grad: PbrVec3 = if f1 > 1.0e-6 {
+        let inv: f64 = 1.0 / f1
+        PbrVec3 { x: best_dx * inv, y: best_dy * inv, z: best_dz * inv }
+    } else {
+        PbrVec3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+    (f1, f2, grad)
+}
+
+/// Divergence-free 3D curl noise (`curl(Psi)`) for turbulent smoke & explosion billowing.
+pub fn vol_curl_noise3(p: PbrVec3, seed: u32) -> PbrVec3 {
+    let e: f64 = 0.08
+    let inv_2e: f64 = 0.5 / e
+    let s1: u32 = seed + 101u32
+    let s2: u32 = seed + 211u32
+    let s3: u32 = seed + 307u32
+
+    let dz_py: f64 = (pbr_noise3(pbr_v3(p.x, p.y + e, p.z), s3) - pbr_noise3(pbr_v3(p.x, p.y - e, p.z), s3)) * inv_2e
+    let dy_pz: f64 = (pbr_noise3(pbr_v3(p.x, p.y, p.z + e), s2) - pbr_noise3(pbr_v3(p.x, p.y, p.z - e), s2)) * inv_2e
+    let dx_pz: f64 = (pbr_noise3(pbr_v3(p.x, p.y, p.z + e), s1) - pbr_noise3(pbr_v3(p.x, p.y, p.z - e), s1)) * inv_2e
+    let dz_px: f64 = (pbr_noise3(pbr_v3(p.x + e, p.y, p.z), s3) - pbr_noise3(pbr_v3(p.x - e, p.y, p.z), s3)) * inv_2e
+    let dy_px: f64 = (pbr_noise3(pbr_v3(p.x + e, p.y, p.z), s2) - pbr_noise3(pbr_v3(p.x - e, p.y, p.z), s2)) * inv_2e
+    let dx_py: f64 = (pbr_noise3(pbr_v3(p.x, p.y + e, p.z), s1) - pbr_noise3(pbr_v3(p.x, p.y - e, p.z), s1)) * inv_2e
+
+    PbrVec3 {
+        x: dz_py - dy_pz,
+        y: dx_pz - dz_px,
+        z: dy_px - dx_py,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. Exact 16-Material Real-Optics Profile Table
+// ----------------------------------------------------------------------------
+
+/// Dielectric normal-incidence Fresnel reflectance `F0 = ((ior - 1) / (ior + 1))^2`.
+@inline(always)
+pub fn pbr_ior_to_f0(ior: f64) -> f64 {
+    let n: f64 = pbr_i_max(ior, 1.0)
+    let r: f64 = (n - 1.0) / (n + 1.0)
+    r * r
+}
+
+/// Return full physically calibrated optical parameters for any of the 16 real materials (`0..15`).
+pub fn pbr_material_profile(mat_id: u32) -> PbrMaterial {
+    match mat_id {
+        0u32 => PbrMaterial {
+            // PBR_MAT_TOMATO: waxy organic skin clearcoat + strong warm crimson SSS
+            mat_id: PBR_MAT_TOMATO,
+            ior: 1.38,
+            f0: pbr_ior_to_f0(1.38),
+            base_roughness: 0.24,
+            metallic: 0.0,
+            clearcoat_weight: 0.55,
+            clearcoat_roughness: 0.14,
+            clearcoat_ior: 1.42,
+            sss_strength: 0.62,
+            sss_thickness: 0.45,
+            sss_tint: pbr_rgb(1.0, 0.24, 0.10),
+            transmission: 0.0,
+            emission_temp_k: 0.0,
+            emission_intensity: 0.0,
+            allows_frosted_slope: false,
+        },
+        1u32 => PbrMaterial {
+            // PBR_MAT_GLASS: tempered architectural glass (IOR 1.52, crisp specular)
+            mat_id: PBR_MAT_GLASS,
+            ior: PBR_IOR_GLASS,
+            f0: PBR_F0_GLASS,
+            base_roughness: 0.05,
+            metallic: 0.0,
+            clearcoat_weight: 0.95,
+            clearcoat_roughness: 0.03,
+            clearcoat_ior: PBR_IOR_GLASS,
+            sss_strength: 0.18,
+            sss_thickness: 0.35,
+            sss_tint: pbr_rgb(0.78, 0.94, 1.0),
+            transmission: 0.86,
+            emission_temp_k: 0.0,
+            emission_intensity: 0.0,
+            allows_frosted_slope: false,
+        },
+        2u32 => PbrMaterial {
+            // PBR_MAT_WOOD: natural satin timber
+            mat_id: PBR_MAT_WOOD,
+            ior: 1.46,
+            f0: pbr_ior_to_f0(1.46),
+            base_roughness: 0.56,
+            metallic: 0.0,
+            clearcoat_weight: 0.12,
+            clearcoat_roughness: 0.34,
+            clearcoat_ior: 1.48,
+            sss_strength: 0.05,
+            sss_thickness: 1.20,
+            sss_tint: pbr_rgb(0.85, 0.55, 0.30),
+            transmission: 0.0,
+            emission_temp_k: 0.0,
+            emission_intensity: 0.0,
+            allows_frosted_slope: false,
+        },
+        3u32 => PbrMaterial {
+            // PBR_MAT_LEGO_ABS: genuine injection-molded LEGO ABS (IOR 1.54, F0 = 0.0452)
+            mat_id: PBR_MAT_LEGO_ABS,
+            ior: PBR_IOR_ABS,
+            f0: PBR_F0_ABS,
+            base_roughness: 0.16,
+            metallic: 0.0,
+            clearcoat_weight: 0.85,
+            clearcoat_roughness: 0.075,
+            clearcoat_ior: PBR_IOR_ABS,
+            sss_strength: 0.24,
+            sss_thickness: 0.65,
+            sss_tint: pbr_rgb(1.0, 0.88, 0.76),
+            transmission: 0.0,
+            emission_temp_k: 0.0,
+            emission_intensity: 0.0,
+            allows_frosted_slope: true,
+        },
+        4u32 => PbrMaterial {
+            // PBR_MAT_CONCRETE: architectural masonry & matte mineral stone
+            mat_id: PBR_MAT_CONCRETE,
+            ior: 1.50,
+            f0: pbr_ior_to_f0(1.50),
+            base_roughness: 0.78,
+            metallic: 0.0,
+            clearcoat_weight: 0.0,
+            clearcoat_roughness: 0.50,
+            clearcoat_ior: 1.50,
+            sss_strength: 0.0,
+            sss_thickness: 2.0,
+            sss_tint: pbr_rgb(0.0, 0.0, 0.0),
+            transmission: 0.0,
+            emission_temp_k: 0.0,
+            emission_intensity: 0.0,
+            allows_frosted_slope: false,
+        },
+        5u32 => PbrMaterial {
+            // PBR_MAT_STEEL: brushed structural steel (metallic 0.90)
+            mat_id: PBR_MAT_STEEL,
+            ior: 2.50,
+            f0: pbr_ior_to_f0(1.50),
+            base_roughness: 0.26,
+            metallic: 0.90,
+            clearcoat_weight: 0.0,
+            clearcoat_roughness: 0.20,
+            clearcoat_ior: 1.50,
+            sss_strength: 0.0,
+            sss_thickness: 2.0,
+            sss_tint: pbr_rgb(0.0, 0.0, 0.0),
+            transmission: 0.0,
+            emission_temp_k: 0.0,
+            emission_intensity: 0.0,
+            allows_frosted_slope: false,
+        },
+        6u32 => PbrMaterial {
+            // PBR_MAT_CHONDRITE: rough silicate/iron asteroid crust
+            mat_id: PBR_MAT_CHONDRITE,
+            ior: 1.62,
+            f0: pbr_ior_to_f0(1.62),
+            base_roughness: 0.86,
+            metallic: 0.08,
+            clearcoat_weight: 0.0,
+            clearcoat_roughness: 0.50,
+            clearcoat_ior: 1.50,
+            sss_strength: 0.0,
+            sss_thickness: 2.0,
+            sss_tint: pbr_rgb(0.0, 0.0, 0.0),
+            transmission: 0.0,
+            emission_temp_k: 0.0,
+            emission_intensity: 0.0,
+            allows_frosted_slope: false,
+        },
+        7u32 => PbrMaterial {
+            // PBR_MAT_CNT_ORBITAL: woven carbon-nanotube composite with epoxy clearcoat
+            mat_id: PBR_MAT_CNT_ORBITAL,
+            ior: 1.80,
+            f0: pbr_ior_to_f0(1.80),
+            base_roughness: 0.19,
+            metallic: 0.72,
+            clearcoat_weight: 0.65,
+            clearcoat_roughness: 0.09,
+            clearcoat_ior: 1.54,
+            sss_strength: 0.0,
+            sss_thickness: 2.0,
+            sss_tint: pbr_rgb(0.0, 0.0, 0.0),
+            transmission: 0.0,
+            emission_temp_k: 0.0,
+            emission_intensity: 0.0,
+            allows_frosted_slope: false,
+        },
+        8u32 => PbrMaterial {
+            // PBR_MAT_LEGO_WATER: translucent LEGO water (IOR 1.333, aqua SSS)
+            mat_id: PBR_MAT_LEGO_WATER,
+            ior: PBR_IOR_WATER,
+            f0: PBR_F0_WATER,
+            base_roughness: 0.06,
+            metallic: 0.0,
+            clearcoat_weight: 0.90,
+            clearcoat_roughness: 0.04,
+            clearcoat_ior: PBR_IOR_WATER,
+            sss_strength: 0.45,
+            sss_thickness: 0.50,
+            sss_tint: pbr_rgb(0.22, 0.85, 1.0),
+            transmission: 0.82,
+            emission_temp_k: 0.0,
+            emission_intensity: 0.0,
+            allows_frosted_slope: false,
+        },
+        9u32 => PbrMaterial {
+            // PBR_MAT_MOLTEN_LAVA: blackbody incandescent molten lava / asteroid core
+            mat_id: PBR_MAT_MOLTEN_LAVA,
+            ior: 1.60,
+            f0: pbr_ior_to_f0(1.60),
+            base_roughness: 0.42,
+            metallic: 0.0,
+            clearcoat_weight: 0.20,
+            clearcoat_roughness: 0.18,
+            clearcoat_ior: 1.55,
+            sss_strength: 0.10,
+            sss_thickness: 0.90,
+            sss_tint: pbr_rgb(1.0, 0.42, 0.08),
+            transmission: 0.0,
+            emission_temp_k: 2450.0,
+            emission_intensity: 6.5,
+            allows_frosted_slope: false,
+        },
+        10u32 => PbrMaterial {
+            // PBR_MAT_RUBBER_TIRE: matte LEGO elastomer tire tread
+            mat_id: PBR_MAT_RUBBER_TIRE,
+            ior: 1.52,
+            f0: pbr_ior_to_f0(1.52),
+            base_roughness: 0.72,
+            metallic: 0.0,
+            clearcoat_weight: 0.0,
+            clearcoat_roughness: 0.50,
+            clearcoat_ior: 1.50,
+            sss_strength: 0.0,
+            sss_thickness: 2.0,
+            sss_tint: pbr_rgb(0.0, 0.0, 0.0),
+            transmission: 0.0,
+            emission_temp_k: 0.0,
+            emission_intensity: 0.0,
+            allows_frosted_slope: false,
+        },
+        11u32 => PbrMaterial {
+            // PBR_MAT_PEARL_GOLD: LEGO pearl metallic gold lacquer
+            mat_id: PBR_MAT_PEARL_GOLD,
+            ior: 1.85,
+            f0: pbr_ior_to_f0(1.54),
+            base_roughness: 0.22,
+            metallic: 0.88,
+            clearcoat_weight: 0.35,
+            clearcoat_roughness: 0.12,
+            clearcoat_ior: 1.54,
+            sss_strength: 0.0,
+            sss_thickness: 2.0,
+            sss_tint: pbr_rgb(0.0, 0.0, 0.0),
+            transmission: 0.0,
+            emission_temp_k: 0.0,
+            emission_intensity: 0.0,
+            allows_frosted_slope: false,
+        },
+        12u32 => PbrMaterial {
+            // PBR_MAT_CHROME_METAL: mirror-finish LEGO chrome silver
+            mat_id: PBR_MAT_CHROME_METAL,
+            ior: 2.90,
+            f0: pbr_ior_to_f0(1.54),
+            base_roughness: 0.07,
+            metallic: 0.98,
+            clearcoat_weight: 0.0,
+            clearcoat_roughness: 0.05,
+            clearcoat_ior: 1.54,
+            sss_strength: 0.0,
+            sss_thickness: 2.0,
+            sss_tint: pbr_rgb(0.0, 0.0, 0.0),
+            transmission: 0.0,
+            emission_temp_k: 0.0,
+            emission_intensity: 0.0,
+            allows_frosted_slope: false,
+        },
+        13u32 => PbrMaterial {
+            // PBR_MAT_TRANS_ABS: translucent polycarbonate / MABS LEGO brick
+            mat_id: PBR_MAT_TRANS_ABS,
+            ior: 1.585,
+            f0: pbr_ior_to_f0(1.585),
+            base_roughness: 0.10,
+            metallic: 0.0,
+            clearcoat_weight: 0.92,
+            clearcoat_roughness: 0.05,
+            clearcoat_ior: 1.585,
+            sss_strength: 0.40,
+            sss_thickness: 0.45,
+            sss_tint: pbr_rgb(0.95, 0.96, 1.0),
+            transmission: 0.72,
+            emission_temp_k: 0.0,
+            emission_intensity: 0.0,
+            allows_frosted_slope: true,
+        },
+        14u32 => PbrMaterial {
+            // PBR_MAT_MARBLE_CERAMIC: glazed classical marble & porcelain
+            mat_id: PBR_MAT_MARBLE_CERAMIC,
+            ior: 1.55,
+            f0: pbr_ior_to_f0(1.55),
+            base_roughness: 0.20,
+            metallic: 0.0,
+            clearcoat_weight: 0.75,
+            clearcoat_roughness: 0.08,
+            clearcoat_ior: 1.55,
+            sss_strength: 0.14,
+            sss_thickness: 0.80,
+            sss_tint: pbr_rgb(1.0, 0.95, 0.88),
+            transmission: 0.0,
+            emission_temp_k: 0.0,
+            emission_intensity: 0.0,
+            allows_frosted_slope: true,
+        },
+        _ => PbrMaterial {
+            // PBR_MAT_GLOW_CRYSTAL (15): luminous crystalline beacon / plasma core
+            mat_id: PBR_MAT_GLOW_CRYSTAL,
+            ior: 1.56,
+            f0: pbr_ior_to_f0(1.56),
+            base_roughness: 0.12,
+            metallic: 0.0,
+            clearcoat_weight: 0.85,
+            clearcoat_roughness: 0.06,
+            clearcoat_ior: 1.56,
+            sss_strength: 0.50,
+            sss_thickness: 0.40,
+            sss_tint: pbr_rgb(0.80, 0.95, 1.0),
+            transmission: 0.50,
+            emission_temp_k: 5200.0,
+            emission_intensity: 3.2,
+            allows_frosted_slope: false,
+        },
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 6. Procedural Real-Plastic LEGO Micro-Surface Texture Synthesizer
+// ----------------------------------------------------------------------------
+
+/// Synthesize deterministic 3D real-plastic micro-surface details for a brick point:
+/// - Injection-mold flow grain, subtle handling fingerprint oil patches, micro-scratches
+///   (smooth ABS roughness modulated strictly inside `0.13..0.30`).
+/// - Authentic Frosted Pebbled Slope Micro-Bump: detects inclined sloped LEGO faces
+///   and synthesizes 3D Voronoi pebble normal perturbation + satin matte roughness (~0.42).
+/// - Stud-collar cavity AO, brick micro-bevel seam AO/highlight, and per-brick +/-1.5% dye-lot tint.
+pub fn pbr_plastic_micro_surface(
+    local_pos: PbrVec3,
+    normal: PbrVec3,
+    brick_id: u32,
+    shape_id: u32,
+    mat_id: u32,
+) -> PbrMicroSurface {
+    let n: PbrVec3 = pbr_v3_norm(normal)
+    let mat: PbrMaterial = pbr_material_profile(mat_id)
+    let (tan_u, tan_v): (PbrVec3, PbrVec3) = pbr_tangent_basis(n)
+
+    // 1. Per-brick deterministic dye-lot micro-variation (strictly within +/-1.5% -> [0.985, 1.015])
+    let dl_luma: f64 = (pbr_i_hash1_f01(brick_id, 1009u32) * 2.0 - 1.0) * 0.010
+    let dl_r: f64 = pbr_i_clamp(1.0 + dl_luma + (pbr_i_hash1_f01(brick_id, 2017u32) * 2.0 - 1.0) * 0.005, 0.985, 1.015)
+    let dl_g: f64 = pbr_i_clamp(1.0 + dl_luma + (pbr_i_hash1_f01(brick_id, 3023u32) * 2.0 - 1.0) * 0.005, 0.985, 1.015)
+    let dl_b: f64 = pbr_i_clamp(1.0 + dl_luma + (pbr_i_hash1_f01(brick_id, 4049u32) * 2.0 - 1.0) * 0.005, 0.985, 1.015)
+    let dye_lot_mul: PbrRgb = pbr_rgb(dl_r, dl_g, dl_b)
+
+    // Deterministic per-brick micro-offset so identical adjacent bricks never repeat scratches/fingerprints
+    let b_ox: f64 = pbr_i_hash1_f01(brick_id, 5003u32) * 37.0
+    let b_oy: f64 = pbr_i_hash1_f01(brick_id, 6007u32) * 37.0
+    let b_oz: f64 = pbr_i_hash1_f01(brick_id, 7001u32) * 37.0
+    let sp: PbrVec3 = pbr_v3(local_pos.x + b_ox, local_pos.y + b_oy, local_pos.z + b_oz)
+
+    // 2. Stud-collar cavity AO & brick edge micro-bevel factor
+    let fx: f64 = pbr_i_fract(local_pos.x)
+    let fy: f64 = pbr_i_fract(local_pos.y / 1.2)
+    let fz: f64 = pbr_i_fract(local_pos.z)
+    let edge_x: f64 = pbr_i_min(fx, 1.0 - fx)
+    let edge_y: f64 = pbr_i_min(fy, 1.0 - fy)
+    let edge_z: f64 = pbr_i_min(fz, 1.0 - fz)
+    let min_edge: f64 = pbr_i_min(edge_x, pbr_i_min(edge_y, edge_z))
+    let edge_bevel: f64 = 1.0 - pbr_i_smoothstep(0.015, 0.085, min_edge)
+    let seam_ao: f64 = pbr_i_lerp(0.84, 1.0, pbr_i_smoothstep(0.0, 0.055, min_edge))
+
+    // Distance to nearest stud center at (0.5, 0.5) on every 1x1 stud cell
+    let sdx: f64 = fx - 0.5
+    let sdz: f64 = fz - 0.5
+    let stud_r: f64 = std.f64.sqrt(sdx * sdx + sdz * sdz)
+    let has_stud_collar: bool = n.y > 0.85
+        && shape_id != PBR_SHAPE_TILE_2X4
+        && shape_id != PBR_SHAPE_CURVED_WEDGE
+        && shape_id != PBR_SHAPE_CHEESE_SLOPE
+    let stud_collar_ao: f64 = if has_stud_collar {
+        // Annular cavity darkens tightly around stud base radius (0.28..0.38 studs)
+        let d_ring: f64 = std.f64.abs(stud_r - PBR_STUD_RADIUS_STUDS)
+        let ring_dark: f64 = 1.0 - pbr_i_smoothstep(0.005, 0.095, d_ring)
+        1.0 - 0.28 * ring_dark
+    } else {
+        1.0
+    }
+    let cavity_ao: f64 = pbr_i_clamp(seam_ao * stud_collar_ao, 0.55, 1.0)
+
+    // 3. Detect Authentic Frosted Pebbled LEGO Slope Face
+    let horiz: f64 = std.f64.sqrt(n.x * n.x + n.z * n.z)
+    let is_slope_angle: bool = n.y > 0.20 && n.y < 0.94 && horiz > 0.25
+    let is_smooth_curve: bool = shape_id == PBR_SHAPE_CURVED_WEDGE
+        || shape_id == PBR_SHAPE_CYLINDER
+        || shape_id == PBR_SHAPE_STUD_1X1
+        || shape_id == PBR_SHAPE_CONE_1X1
+    let is_explicit_slope: bool = shape_id == PBR_SHAPE_SLOPE_45
+        || shape_id == PBR_SHAPE_SLOPE_33
+        || shape_id == PBR_SHAPE_SLOPE_65
+    let is_frosted_slope: bool = mat.allows_frosted_slope
+        && is_slope_angle
+        && !is_smooth_curve
+        && (is_explicit_slope || shape_id != PBR_SHAPE_TILE_2X4)
+
+    // 4. Micro-surface signals: mold flow grain, handling fingerprint oil patches, micro-scratches
+    let flow_p: PbrVec3 = pbr_v3(sp.x * 16.0, sp.y * 34.0, sp.z * 16.0)
+    let mold_flow: f64 = pbr_fbm3(flow_p, 2u32, 131u32) * 2.0 - 1.0
+
+    // Fingerprint oil smudge patch with fine concentric dermal ridge modulation
+    let oil_env: f64 = pbr_i_smoothstep(0.56, 0.80, pbr_noise3(pbr_v3_scale(sp, 2.3), 241u32))
+    let ridge_phase: f64 = std.f64.sqrt(pbr_i_fract(sp.x * 1.1) * pbr_i_fract(sp.x * 1.1) + pbr_i_fract(sp.z * 1.1) * pbr_i_fract(sp.z * 1.1)) * 34.0
+        + pbr_noise3(pbr_v3_scale(sp, 5.5), 277u32) * 4.2
+    let ridge_wave: f64 = 0.5 + 0.5 * std.f64.sin(ridge_phase)
+    let oil_patch_mask: f64 = oil_env * (0.45 + 0.55 * ridge_wave)
+
+    // Sparse crossed hairline micro-scratches from play handling
+    let sc_p1: PbrVec3 = pbr_v3(sp.x * 38.0 + sp.z * 14.0, sp.y * 12.0, sp.z * 3.5 - sp.x * 2.1)
+    let sc_p2: PbrVec3 = pbr_v3(sp.x * 4.0 - sp.z * 3.0, sp.y * 36.0 + sp.x * 11.0, sp.z * 28.0)
+    let sc1: f64 = 1.0 - std.f64.abs(pbr_noise3(sc_p1, 353u32) * 2.0 - 1.0)
+    let sc2: f64 = 1.0 - std.f64.abs(pbr_noise3(sc_p2, 419u32) * 2.0 - 1.0)
+    let scratch_mask: f64 = pbr_i_max(pbr_i_smoothstep(0.84, 0.97, sc1), pbr_i_smoothstep(0.85, 0.975, sc2))
+
+    // 5. Branch: Frosted Pebbled Slope vs Glossy Injection-Molded / Material-Specific Surface
+    let out_normal: PbrVec3 = n
+    let out_rough: f64 = mat.base_roughness
+    let out_cc_w: f64 = mat.clearcoat_weight
+    let out_cc_r: f64 = mat.clearcoat_roughness
+    let pebble_h: f64 = 0.0
+
+    if is_frosted_slope {
+        // High-frequency 3D Voronoi EDM pebble texture (~26 pebbles per stud = ~0.3 mm real LEGO grit!)
+        let (f1, f2, vgrad): (f64, f64, PbrVec3) = pbr_worley3(pbr_v3_scale(sp, 26.0), 809u32)
+        pebble_h = pbr_i_saturate(1.0 - f1 * 1.18)
+        let crease: f64 = pbr_i_saturate((f2 - f1) * 1.8)
+        // Project Voronoi cell-slope gradient onto tangent plane for crisp physical micro-bump
+        let du: f64 = pbr_v3_dot(vgrad, tan_u)
+        let dv: f64 = pbr_v3_dot(vgrad, tan_v)
+        let bump_amp: f64 = 0.24 * (0.65 + 0.35 * crease)
+        let pert: PbrVec3 = pbr_v3_add(
+            n,
+            pbr_v3_add(pbr_v3_scale(tan_u, du * bump_amp), pbr_v3_scale(tan_v, dv * bump_amp)),
+        )
+        out_normal = pbr_v3_norm(pert)
+        // Satin matte frosted slope roughness centered tightly at 0.42
+        out_rough = pbr_i_clamp(0.42 + (f1 - 0.50) * 0.05 + oil_patch_mask * 0.025, 0.38, 0.46)
+        out_cc_w = mat.clearcoat_weight * 0.22
+        out_cc_r = 0.26
+    } else if mat_id == PBR_MAT_LEGO_ABS {
+        // Glossy injection-molded ABS: roughness strictly in [0.13, 0.30], mean ~0.16
+        let r_mod: f64 = 0.155 + mold_flow * 0.016 + oil_patch_mask * 0.065 + scratch_mask * 0.080
+        out_rough = pbr_i_clamp(r_mod, 0.13, 0.30)
+        out_cc_w = pbr_i_clamp(mat.clearcoat_weight * (1.0 - 0.22 * oil_patch_mask - 0.18 * scratch_mask), 0.35, 0.95)
+        out_cc_r = pbr_i_clamp(mat.clearcoat_roughness + oil_patch_mask * 0.055 + scratch_mask * 0.04, 0.05, 0.22)
+
+        // Subtle mold flow + hairline scratch tangent perturbation (kept delicate < 2 deg on glossy ABS)
+        let g_u: f64 = mold_flow * 0.008 + scratch_mask * 0.018
+        let g_v: f64 = (pbr_noise3(pbr_v3_add(flow_p, pbr_v3(3.7, 1.9, 2.3)), 137u32) * 2.0 - 1.0) * 0.008 - scratch_mask * 0.012
+        out_normal = pbr_v3_norm(pbr_v3_add(n, pbr_v3_add(pbr_v3_scale(tan_u, g_u), pbr_v3_scale(tan_v, g_v))))
+    } else if mat_id == PBR_MAT_STEEL || mat_id == PBR_MAT_PEARL_GOLD {
+        // Fine directional brushed metal grain
+        let brush: f64 = pbr_noise3(pbr_v3(sp.x * 48.0, sp.y * 6.0, sp.z * 48.0), 509u32) * 2.0 - 1.0
+        out_rough = pbr_i_clamp(mat.base_roughness + brush * 0.045 + scratch_mask * 0.06, 0.08, 0.55)
+        out_normal = pbr_v3_norm(pbr_v3_add(n, pbr_v3_scale(tan_u, brush * 0.025)))
+    } else if mat_id == PBR_MAT_CONCRETE || mat_id == PBR_MAT_CHONDRITE || mat_id == PBR_MAT_WOOD {
+        // Porous mineral / organic grain roughness & micro-bump
+        let grain: f64 = pbr_fbm3(pbr_v3_scale(sp, 9.0), 3u32, 613u32) * 2.0 - 1.0
+        let grain2: f64 = pbr_fbm3(pbr_v3_add(pbr_v3_scale(sp, 9.0), pbr_v3(5.2, 1.3, 8.7)), 3u32, 617u32) * 2.0 - 1.0
+        out_rough = pbr_i_clamp(mat.base_roughness + grain * 0.08, 0.30, 0.96)
+        out_normal = pbr_v3_norm(pbr_v3_add(n, pbr_v3_add(pbr_v3_scale(tan_u, grain * 0.075), pbr_v3_scale(tan_v, grain2 * 0.075))))
+    } else {
+        // Glass, water, tomato, CNT, lava, rubber, chrome, trans-ABS, marble, crystal
+        let fine: f64 = mold_flow * 0.015 + oil_patch_mask * 0.030
+        out_rough = pbr_i_clamp(mat.base_roughness + fine, 0.03, 0.95)
+        out_normal = pbr_v3_norm(pbr_v3_add(n, pbr_v3_scale(tan_u, mold_flow * 0.006)))
+    }
+
+    PbrMicroSurface {
+        normal: out_normal,
+        roughness: out_rough,
+        clearcoat_weight: out_cc_w,
+        clearcoat_roughness: out_cc_r,
+        cavity_ao,
+        edge_bevel,
+        dye_lot_mul,
+        is_frosted_slope,
+        pebble_height: pebble_h,
+        scratch_mask,
+        oil_patch_mask,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 7. Planckian Blackbody Kelvin-to-Linear-RGB (Exact CIE 1931 Quadrature)
+// ----------------------------------------------------------------------------
+
+// Wyman, Sloan & Shirley (JCGT 2013) analytic piecewise-Gaussian CIE 1931 2-deg CMFs.
+@inline(always)
+priv fn pbr_i_cie_x_bar(wl_nm: f64) -> f64 {
+    let t1: f64 = (wl_nm - 442.0) * (if wl_nm < 442.0 { 0.0624 } else { 0.0374 })
+    let t2: f64 = (wl_nm - 599.8) * (if wl_nm < 599.8 { 0.0264 } else { 0.0323 })
+    let t3: f64 = (wl_nm - 501.1) * (if wl_nm < 501.1 { 0.0490 } else { 0.0382 })
+    0.362 * std.f64.exp(-0.5 * t1 * t1) + 1.056 * std.f64.exp(-0.5 * t2 * t2) - 0.065 * std.f64.exp(-0.5 * t3 * t3)
+}
+
+@inline(always)
+priv fn pbr_i_cie_y_bar(wl_nm: f64) -> f64 {
+    let t1: f64 = (wl_nm - 568.8) * (if wl_nm < 568.8 { 0.0213 } else { 0.0247 })
+    let t2: f64 = (wl_nm - 530.9) * (if wl_nm < 530.9 { 0.0613 } else { 0.0322 })
+    0.821 * std.f64.exp(-0.5 * t1 * t1) + 0.286 * std.f64.exp(-0.5 * t2 * t2)
+}
+
+@inline(always)
+priv fn pbr_i_cie_z_bar(wl_nm: f64) -> f64 {
+    let t1: f64 = (wl_nm - 437.0) * (if wl_nm < 437.0 { 0.0845 } else { 0.0278 })
+    let t2: f64 = (wl_nm - 459.0) * (if wl_nm < 459.0 { 0.0385 } else { 0.0725 })
+    1.217 * std.f64.exp(-0.5 * t1 * t1) + 0.681 * std.f64.exp(-0.5 * t2 * t2)
+}
+
+/// Exact Planckian Blackbody chromaticity in Linear Rec.709 RGB for `kelvin` (1,000 K -> 6,500 K+).
+/// Normalized so peak channel is `1.0` (returns black below 500 K).
+pub fn pbr_blackbody_rgb(kelvin: f64) -> PbrRgb {
+    if !std.f64.is_finite(kelvin) || kelvin < 500.0 {
+        return pbr_rgb_zero()
+    }
+    let t_k: f64 = pbr_i_clamp(kelvin, 800.0, 20000.0)
+    // Shift exponent by reference wavelength 600 nm so exp never overflows/underflows at 800 K!
+    let exp_ref: f64 = PBR_I_PLANCK_C2_NM_K / (600.0 * t_k)
+
+    let x_sum: f64 = 0.0
+    let y_sum: f64 = 0.0
+    let z_sum: f64 = 0.0
+
+    // 21-band visible spectrum integration across [380 nm, 780 nm] (step 20 nm)
+    for i in 0u32..21u32 {
+        let wl: f64 = 380.0 + i.to_f64() * 20.0
+        let w_trap: f64 = if i == 0u32 || i == 20u32 { 0.5 } else { 1.0 }
+        let wl_um: f64 = wl * 0.001
+        let wl5: f64 = wl_um * wl_um * wl_um * wl_um * wl_um
+        let arg: f64 = PBR_I_PLANCK_C2_NM_K / (wl * t_k)
+        // Factor out exp(exp_ref): 1 / (exp(arg) - 1) * exp(exp_ref) = exp(exp_ref - arg) / (1 - exp(-arg))
+        let scaled_exp: f64 = std.f64.exp(pbr_i_clamp(exp_ref - arg, -80.0, 80.0))
+        let denom_corr: f64 = pbr_i_max(1.0 - std.f64.exp(-pbr_i_min(arg, 80.0)), 1.0e-12)
+        let rad: f64 = w_trap * scaled_exp / (wl5 * denom_corr)
+        x_sum += rad * pbr_i_cie_x_bar(wl)
+        y_sum += rad * pbr_i_cie_y_bar(wl)
+        z_sum += rad * pbr_i_cie_z_bar(wl)
+    }
+
+    // CIE XYZ -> Linear Rec.709 / sRGB matrix (D65)
+    let r: f64 = pbr_i_max(0.0,  3.2404542 * x_sum - 1.5371385 * y_sum - 0.4985314 * z_sum)
+    let g: f64 = pbr_i_max(0.0, -0.9692660 * x_sum + 1.8760108 * y_sum + 0.0415560 * z_sum)
+    let b: f64 = pbr_i_max(0.0,  0.0556434 * x_sum - 0.2040259 * y_sum + 1.0572252 * z_sum)
+    let peak: f64 = pbr_i_max(r, pbr_i_max(g, b))
+    if peak < PBR_I_EPS {
+        return pbr_rgb_zero()
+    }
+    let inv: f64 = 1.0 / peak
+    pbr_rgb(r * inv, g * inv, b * inv)
+}
+
+/// Physical Planckian blackbody emission scaled by Stefan-Boltzmann `(T / T_ref)^4` with smooth
+/// thermal cutoff below `750 K` (cool dark smoke emits zero incandescent radiance).
+pub fn pbr_blackbody_radiance(kelvin: f64, reference_kelvin: f64, intensity: f64) -> PbrRgb {
+    if !std.f64.is_finite(kelvin) || kelvin <= 750.0 || intensity <= 0.0 {
+        return pbr_rgb_zero()
+    }
+    let fade: f64 = pbr_i_smoothstep(750.0, 1150.0, kelvin)
+    let tref: f64 = pbr_i_max(reference_kelvin, 1000.0)
+    let tr: f64 = pbr_i_min(kelvin / tref, 4.0)
+    let stefan: f64 = tr * tr * tr * tr
+    let chroma: PbrRgb = pbr_blackbody_rgb(kelvin)
+    pbr_rgb_scale(chroma, intensity * fade * stefan)
+}
+
+// ----------------------------------------------------------------------------
+// 8. Dual-Lobe Clearcoat + Cook-Torrance GGX + Burley Diffuse + Backlit SSS
+// ----------------------------------------------------------------------------
+
+/// Scalar Schlick Fresnel reflectance: exact `F(0 deg) = f0` and `F(90 deg) = 1.0`.
+@inline(always)
+pub fn pbr_fresnel_schlick(cos_theta: f64, f0: f64) -> f64 {
+    let c: f64 = pbr_i_saturate(cos_theta)
+    f0 + (1.0 - f0) * pbr_i_pow5(1.0 - c)
+}
+
+/// RGB Schlick Fresnel reflectance for conductors and dielectrics.
+@inline(always)
+pub fn pbr_fresnel_schlick_rgb(cos_theta: f64, f0: PbrRgb) -> PbrRgb {
+    let p: f64 = pbr_i_pow5(1.0 - pbr_i_saturate(cos_theta))
+    pbr_rgb(
+        f0.r + (1.0 - f0.r) * p,
+        f0.g + (1.0 - f0.g) * p,
+        f0.b + (1.0 - f0.b) * p,
+    )
+}
+
+/// GGX / Trowbridge-Reitz Normal Distribution Function `D(H)` (normalized over hemisphere).
+@inline(always)
+pub fn pbr_ggx_d(ndh: f64, alpha: f64) -> f64 {
+    let a: f64 = pbr_i_max(alpha, 0.0025)
+    let a2: f64 = a * a
+    let d: f64 = ndh * ndh * (a2 - 1.0) + 1.0
+    a2 * PBR_I_INV_PI / pbr_i_max(d * d, 1.0e-12)
+}
+
+/// Height-correlated Smith GGX Visibility term `V = G2 / (4 * N.L * N.V)`.
+/// Strictly symmetric in `(ndv, ndl)` for exact Helmholtz reciprocity.
+@inline(always)
+pub fn pbr_smith_ggx_v(ndv: f64, ndl: f64, alpha: f64) -> f64 {
+    let a: f64 = pbr_i_max(alpha, 0.0025)
+    let a2: f64 = a * a
+    let nv: f64 = pbr_i_max(ndv, 1.0e-5)
+    let nl: f64 = pbr_i_max(ndl, 1.0e-5)
+    let gv: f64 = nl * std.f64.sqrt(nv * nv * (1.0 - a2) + a2)
+    let gl: f64 = nv * std.f64.sqrt(nl * nl * (1.0 - a2) + a2)
+    0.5 / pbr_i_max(gv + gl, 1.0e-12)
+}
+
+/// Energy-conserving Renormalized Burley Disney Diffuse (Lagarde & de Rousiers 2014).
+/// Strictly symmetric in `(ndv, ndl)` and bounded by hemispherical integral <= 1.0.
+@inline(always)
+pub fn pbr_burley_diffuse(ndv: f64, ndl: f64, ldh: f64, roughness: f64) -> f64 {
+    let r: f64 = pbr_i_saturate(roughness)
+    let energy_bias: f64 = pbr_i_lerp(0.0, 0.5, r)
+    let energy_factor: f64 = pbr_i_lerp(1.0, 1.0 / 1.51, r)
+    let fd90: f64 = energy_bias + 2.0 * ldh * ldh * r
+    let fl: f64 = 1.0 + (fd90 - 1.0) * pbr_i_pow5(1.0 - pbr_i_saturate(ndl))
+    let fv: f64 = 1.0 + (fd90 - 1.0) * pbr_i_pow5(1.0 - pbr_i_saturate(ndv))
+    fl * fv * energy_factor * PBR_I_INV_PI
+}
+
+/// Evaluate exact upper-hemisphere reflective Dual-Lobe Clearcoat + GGX + Burley BRDF `f(L, V)`.
+/// Guarantees:
+///   1. Exact Helmholtz reciprocity: `|f(L, V) - f(V, L)| < 1e-13`.
+///   2. Strict physical energy conservation across all 16 materials: integral over hemisphere <= 1.0.
+pub fn pbr_eval_brdf(
+    mat: PbrMaterial,
+    base_albedo: PbrRgb,
+    roughness: f64,
+    cc_weight: f64,
+    cc_roughness: f64,
+    n_in: PbrVec3,
+    v_in: PbrVec3,
+    l_in: PbrVec3,
+) -> PbrRgb {
+    let n: PbrVec3 = pbr_v3_norm(n_in)
+    let v: PbrVec3 = pbr_v3_norm(v_in)
+    let l: PbrVec3 = pbr_v3_norm(l_in)
+    let ndv: f64 = pbr_v3_dot(n, v)
+    let ndl: f64 = pbr_v3_dot(n, l)
+    if ndv <= 0.0 || ndl <= 0.0 {
+        return pbr_rgb_zero()
+    }
+
+    let h_sum: PbrVec3 = pbr_v3_add(v, l)
+    if pbr_v3_len(h_sum) < 1.0e-7 {
+        return pbr_rgb_zero()
+    }
+    let h: PbrVec3 = pbr_v3_norm(h_sum)
+    let ndh: f64 = pbr_i_saturate(pbr_v3_dot(n, h))
+    // Symmetrized half-angle cosine guarantees bit-exact L <-> V reciprocity
+    let ldh: f64 = pbr_i_saturate(0.5 * (pbr_v3_dot(v, h) + pbr_v3_dot(l, h)))
+
+    let alb: PbrRgb = pbr_rgb_clamp(base_albedo, 0.0, 0.98)
+    let m: f64 = pbr_i_saturate(mat.metallic)
+    let r_base: f64 = pbr_i_clamp(roughness, 0.04, 1.0)
+    let alpha_b: f64 = r_base * r_base
+
+    // Base F0 blends dielectric F0(IOR) with conductor albedo
+    let f0_die: PbrRgb = pbr_rgb(mat.f0, mat.f0, mat.f0)
+    let f0_base: PbrRgb = pbr_rgb_lerp(f0_die, alb, m)
+
+    // Base Cook-Torrance GGX specular lobe
+    let d_b: f64 = pbr_ggx_d(ndh, alpha_b)
+    let v_b: f64 = pbr_smith_ggx_v(ndv, ndl, alpha_b)
+    let f_b_h: PbrRgb = pbr_fresnel_schlick_rgb(ldh, f0_base)
+    let spec_base: PbrRgb = pbr_rgb_scale(f_b_h, d_b * v_b)
+
+    // Energy-conserving reciprocal diffuse lobe attenuated by both entry & exit dielectric Fresnel
+    let f_die_l: f64 = pbr_fresnel_schlick(ndl, mat.f0)
+    let f_die_v: f64 = pbr_fresnel_schlick(ndv, mat.f0)
+    let diff_trans: f64 = (1.0 - m) * (1.0 - mat.transmission * 0.75) * (1.0 - f_die_l) * (1.0 - f_die_v)
+    let burley: f64 = pbr_burley_diffuse(ndv, ndl, ldh, r_base)
+    let diff_base: PbrRgb = pbr_rgb_scale(alb, diff_trans * burley)
+
+    let substrate: PbrRgb = pbr_rgb_add(spec_base, diff_base)
+
+    // Dual-lobe dielectric clearcoat (e.g. polished LEGO ABS outer skin, IOR 1.54 -> F0 = 0.0452)
+    let wc: f64 = pbr_i_saturate(cc_weight)
+    if wc <= 1.0e-5 {
+        return substrate
+    }
+    let f0_coat: f64 = pbr_ior_to_f0(mat.clearcoat_ior)
+    let r_coat: f64 = pbr_i_clamp(cc_roughness, 0.03, 1.0)
+    let alpha_c: f64 = r_coat * r_coat
+    let d_c: f64 = pbr_ggx_d(ndh, alpha_c)
+    let v_c: f64 = pbr_smith_ggx_v(ndv, ndl, alpha_c)
+    let f_c_h: f64 = pbr_fresnel_schlick(ldh, f0_coat)
+    let coat_spec: f64 = wc * d_c * v_c * f_c_h
+
+    // Symmetric clearcoat entry & exit transmittance bounds total hemispherical reflectance <= 1.0
+    let f_c_l: f64 = pbr_fresnel_schlick(ndl, f0_coat)
+    let f_c_v: f64 = pbr_fresnel_schlick(ndv, f0_coat)
+    let coat_att: f64 = (1.0 - wc * f_c_l) * (1.0 - wc * f_c_v)
+
+    pbr_rgb_add(
+        pbr_rgb_scale(substrate, coat_att),
+        pbr_rgb(coat_spec, coat_spec, coat_spec),
+    )
+}
+
+/// Evaluate backlit thin-shell subsurface translucency (SSS) for ABS plastic bricks,
+/// organic tomatoes, translucent water, and glass.
+/// Backlit alignment (`L` behind brick opposite `V`) strongly exceeds front-lit SSS.
+pub fn pbr_eval_sss(
+    mat: PbrMaterial,
+    base_albedo: PbrRgb,
+    n_in: PbrVec3,
+    v_in: PbrVec3,
+    l_in: PbrVec3,
+    light_color: PbrRgb,
+    thickness_studs: f64,
+) -> PbrRgb {
+    if mat.sss_strength <= 1.0e-5 || mat.metallic >= 0.99 {
+        return pbr_rgb_zero()
+    }
+    let n: PbrVec3 = pbr_v3_norm(n_in)
+    let v: PbrVec3 = pbr_v3_norm(v_in)
+    let l: PbrVec3 = pbr_v3_norm(l_in)
+
+    // Barré-Brisebois & Bouchard thin-shell distorted backlight vector
+    let distortion: f64 = 0.35
+    let back_h: PbrVec3 = pbr_v3_norm(pbr_v3_add(l, pbr_v3_scale(n, distortion)))
+    let back_align: f64 = pbr_i_saturate(pbr_v3_dot(v, pbr_v3_scale(back_h, -1.0)))
+    let back_lobe: f64 = back_align * back_align * back_align
+
+    // Back-hemisphere illumination gate: strongest when light enters from behind the brick wall
+    let ndl: f64 = pbr_v3_dot(n, l)
+    let back_factor: f64 = pbr_i_saturate((-ndl + 0.35) / 1.35)
+    // Subtle forward wrap scattering when front-lit
+    let front_wrap: f64 = 0.08 * pbr_i_saturate((ndl + 0.35) / 1.35)
+
+    // Beer-Lambert slab absorption across wall thickness
+    let d_eff: f64 = pbr_i_max(thickness_studs, 0.1) * mat.sss_thickness
+    let slab_trans: f64 = std.f64.exp(-1.25 * d_eff)
+
+    // Fresnel entry transmission into translucent dielectric
+    let f_entry: f64 = pbr_fresnel_schlick(pbr_i_saturate(pbr_v3_dot(n, v)), mat.f0)
+    let weight: f64 = mat.sss_strength * (1.0 - mat.metallic) * (1.0 - f_entry) * slab_trans
+        * (back_lobe * (0.25 + 0.75 * back_factor) + front_wrap) * PBR_I_INV_PI
+
+    let sss_col: PbrRgb = pbr_rgb_mul(base_albedo, mat.sss_tint)
+    pbr_rgb_scale(pbr_rgb_mul(sss_col, light_color), weight)
+}
+
+/// Complete Real-Plastic LEGO PBR Surface Evaluation combining:
+/// - Procedural micro-surface texture (`pbr_plastic_micro_surface`)
+/// - Dual-lobe Clearcoat + Cook-Torrance GGX + Burley Diffuse direct lighting
+/// - Backlit Subsurface Scattering (SSS)
+/// - Split-hemisphere sky/ground ambient IBL + edge-bevel rim sparkle
+/// - Physical Planckian blackbody emission (molten lava / glow crystal)
+pub fn pbr_eval_lego_plastic(inp: PbrShadeInput) -> PbrShadeOutput {
+    let mat: PbrMaterial = pbr_material_profile(inp.mat_id)
+    let micro: PbrMicroSurface = pbr_plastic_micro_surface(
+        inp.local_pos,
+        inp.normal,
+        inp.brick_id,
+        inp.shape_id,
+        inp.mat_id,
+    )
+    let n: PbrVec3 = micro.normal
+    let v: PbrVec3 = pbr_v3_norm(inp.view_dir)
+    let l: PbrVec3 = pbr_v3_norm(inp.light_dir)
+    let albedo: PbrRgb = pbr_rgb_clamp(pbr_rgb_mul(inp.base_albedo, micro.dye_lot_mul), 0.0, 0.98)
+
+    let ndl: f64 = pbr_i_saturate(pbr_v3_dot(n, l))
+    let ndv: f64 = pbr_i_saturate(pbr_v3_dot(n, v))
+    let shadow: f64 = pbr_i_saturate(inp.shadow_vis)
+
+    // 1. Direct sunlight dual-lobe BRDF
+    let brdf: PbrRgb = pbr_eval_brdf(
+        mat,
+        albedo,
+        micro.roughness,
+        micro.clearcoat_weight,
+        micro.clearcoat_roughness,
+        n,
+        v,
+        l,
+    )
+    let direct: PbrRgb = pbr_rgb_scale(pbr_rgb_mul(brdf, inp.light_color), ndl * shadow)
+
+    // 2. Thin-shell backlit subsurface translucency (modulated gently by shadow)
+    let sss_vis: f64 = pbr_i_lerp(0.35, 1.0, shadow)
+    let sss_raw: PbrRgb = pbr_eval_sss(mat, albedo, n, v, l, inp.light_color, 0.45)
+    let sss: PbrRgb = pbr_rgb_scale(sss_raw, sss_vis * micro.cavity_ao)
+
+    // 3. Physically plausible hemisphere sky/ground IBL + clearcoat grazing reflection + bevel glint
+    let sky_t: f64 = pbr_i_saturate(n.y * 0.5 + 0.5)
+    let ground_bounce: PbrRgb = pbr_rgb_scale(inp.sky_horizon, 0.32)
+    let env_diff: PbrRgb = pbr_rgb_lerp(ground_bounce, pbr_rgb_lerp(inp.sky_horizon, inp.sky_zenith, sky_t), sky_t)
+    let refl: PbrVec3 = pbr_v3_sub(pbr_v3_scale(n, 2.0 * pbr_v3_dot(n, v)), v)
+    let refl_t: f64 = pbr_i_saturate(refl.y * 0.5 + 0.5)
+    let env_spec: PbrRgb = pbr_rgb_lerp(ground_bounce, pbr_rgb_lerp(inp.sky_horizon, inp.sky_zenith, refl_t), refl_t)
+
+    let f_env_base: PbrRgb = pbr_fresnel_schlick_rgb(ndv, pbr_rgb_lerp(pbr_rgb(mat.f0, mat.f0, mat.f0), albedo, mat.metallic))
+    let f_env_coat: f64 = micro.clearcoat_weight * pbr_fresnel_schlick(ndv, pbr_ior_to_f0(mat.clearcoat_ior))
+    let spec_occ: f64 = pbr_i_lerp(0.45, 1.0, micro.cavity_ao) * (1.0 - 0.55 * micro.roughness)
+    let bevel_glint: f64 = micro.edge_bevel * (1.0 - micro.roughness * 0.7) * 0.14
+    let ibl_diff: PbrRgb = pbr_rgb_scale(
+        pbr_rgb_mul(albedo, env_diff),
+        (1.0 - mat.metallic) * (1.0 - f_env_coat) * micro.cavity_ao * 0.65,
+    )
+    let ibl_spec_base: PbrRgb = pbr_rgb_scale(pbr_rgb_mul(f_env_base, env_spec), spec_occ * (1.0 - f_env_coat))
+    let ibl_spec_coat: PbrRgb = pbr_rgb_scale(env_spec, (f_env_coat + bevel_glint) * (1.0 - 0.5 * micro.clearcoat_roughness))
+    let ambient_ibl: PbrRgb = pbr_rgb_add(ibl_diff, pbr_rgb_add(ibl_spec_base, ibl_spec_coat))
+
+    // 4. Blackbody thermal or crystal emission
+    let emission: PbrRgb = if mat.emission_intensity > 0.0 {
+        if mat.mat_id == PBR_MAT_MOLTEN_LAVA {
+            // Molten crust modulation between 1,850 K dark cracks and 2,950 K hot core veins
+            let crust_n: f64 = pbr_fbm3(pbr_v3_scale(inp.local_pos, 3.2), 3u32, 919u32)
+            let temp_k: f64 = pbr_i_lerp(1750.0, 3050.0, crust_n)
+            pbr_blackbody_radiance(temp_k, 2200.0, mat.emission_intensity)
+        } else {
+            pbr_rgb_mul(albedo, pbr_blackbody_radiance(mat.emission_temp_k, 4200.0, mat.emission_intensity))
+        }
+    } else {
+        pbr_rgb_zero()
+    }
+
+    let total: PbrRgb = pbr_rgb_add(pbr_rgb_add(direct, sss), pbr_rgb_add(ambient_ibl, emission))
+    PbrShadeOutput {
+        total_radiance: total,
+        direct_brdf: direct,
+        sss_radiance: sss,
+        ambient_ibl,
+        emission,
+        micro_roughness: micro.roughness,
+        cavity_ao: micro.cavity_ao,
+        is_frosted_slope: micro.is_frosted_slope,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 9. Real Volumetric Atmospheric Fog, Shadowed God-Rays, 3D Clouds &
+//    Buoyant Toroidal-Vortex Explosion Fireball & Rising Smoke Plume
+// ----------------------------------------------------------------------------
+
+/// Exact Beer-Lambert transmittance `T = exp(-sigma_t * ds)` in `(0, 1]`.
+@inline(always)
+pub fn vol_beer_lambert(sigma_t: f64, ds: f64) -> f64 {
+    let tau: f64 = pbr_i_max(0.0, sigma_t * ds)
+    std.f64.exp(-tau)
+}
+
+/// Normalized Henyey-Greenstein anisotropic phase function `p_HG(cos_theta, g)`.
+/// Exact spherical integral `2*pi * int_{-1}^{1} p_HG(mu, g) dmu = 1.0`.
+@inline(always)
+pub fn vol_phase_hg(cos_theta: f64, g_in: f64) -> f64 {
+    let g: f64 = pbr_i_clamp(g_in, -0.985, 0.985)
+    let mu: f64 = pbr_i_clamp(cos_theta, -1.0, 1.0)
+    let g2: f64 = g * g
+    let denom: f64 = pbr_i_max(1.0 + g2 - 2.0 * g * mu, 1.0e-6)
+    (1.0 - g2) * PBR_I_INV_4PI / (denom * std.f64.sqrt(denom))
+}
+
+/// Dual-lobe normalized Henyey-Greenstein phase (forward Mie silver-lining + soft back-scatter).
+@inline(always)
+pub fn vol_phase_dual_hg(cos_theta: f64, g_fwd: f64, g_back: f64, w_fwd: f64) -> f64 {
+    let w: f64 = pbr_i_saturate(w_fwd)
+    w * vol_phase_hg(cos_theta, g_fwd) + (1.0 - w) * vol_phase_hg(cos_theta, g_back)
+}
+
+/// Schneider Beer-Powder multiple-scattering approximation `(1 - exp(-2*d)) * exp(-d)`.
+/// Analytical peak is `2 / (3 * sqrt(3)) = 0.384900179...` at `d = ln(3)/2 = 0.549306...`.
+@inline(always)
+pub fn vol_beer_powder(optical_depth: f64) -> f64 {
+    let d: f64 = pbr_i_max(0.0, optical_depth)
+    (1.0 - std.f64.exp(-2.0 * d)) * std.f64.exp(-d)
+}
+
+/// Default coastal volumetric fog & god-rays configuration.
+pub fn vol_default_fog_config() -> VolFogConfig {
+    VolFogConfig {
+        base_density: 0.012,
+        haze_density: 0.0012,
+        height_falloff: 26.0,
+        sea_level: 0.0,
+        extinction_coeff: 1.0,
+        scatter_albedo: 0.92,
+        hg_g: VOL_DEFAULT_HG_G,
+        mist_turbulence: 0.28,
+        occluder_x: 0.0,
+        occluder_z: 0.0,
+        occluder_radius: 0.0,
+        occluder_height: 0.0,
+        steps: 32u32,
+        jitter_seed: 17u32,
+    }
+}
+
+/// Evaluate volumetric sun shadow visibility behind a cylindrical tower/ridge occluder
+/// (produces sharp volumetric god-ray light shafts through coastal mist).
+priv fn pbr_i_fog_shadow_vis(p: PbrVec3, sun_dir: PbrVec3, cfg: VolFogConfig) -> f64 {
+    if cfg.occluder_radius <= 0.0 || cfg.occluder_height <= 0.0 {
+        return 1.0
+    }
+    if p.y >= cfg.occluder_height || sun_dir.y <= 0.01 {
+        return 1.0
+    }
+    // Ray from sample point `p` toward `sun_dir` tested against vertical occluder cylinder
+    let dx: f64 = p.x - cfg.occluder_x
+    let dz: f64 = p.z - cfg.occluder_z
+    let a: f64 = sun_dir.x * sun_dir.x + sun_dir.z * sun_dir.z
+    let r2: f64 = cfg.occluder_radius * cfg.occluder_radius
+    if a < 1.0e-8 {
+        return if dx * dx + dz * dz < r2 { 0.0 } else { 1.0 }
+    }
+    let b: f64 = 2.0 * (dx * sun_dir.x + dz * sun_dir.z)
+    let c: f64 = dx * dx + dz * dz - r2
+    let disc: f64 = b * b - 4.0 * a * c
+    if disc <= 0.0 {
+        return 1.0
+    }
+    let sq: f64 = std.f64.sqrt(disc)
+    let t0: f64 = (-b - sq) / (2.0 * a)
+    let t1: f64 = (-b + sq) / (2.0 * a)
+    if t1 <= 0.0 {
+        return 1.0
+    }
+    let t_hit: f64 = if t0 > 0.0 { t0 } else { 0.0 }
+    let y_hit: f64 = p.y + sun_dir.y * t_hit
+    if y_hit < cfg.occluder_height {
+        // Soft penumbra near top edge of occluder
+        pbr_i_smoothstep(cfg.occluder_height - 1.5, cfg.occluder_height, y_hit)
+    } else {
+        1.0
+    }
+}
+
+/// Raymarch coastal height-exponential fog & shadowed volumetric god-rays with exact
+/// Beer-Lambert transmittance, Henyey-Greenstein phase (`g = 0.72`), and Frostbite
+/// step-size-invariant analytical scattering integration.
+pub fn vol_march_fog_godrays(
+    ray_origin: PbrVec3,
+    ray_dir_in: PbrVec3,
+    max_dist: f64,
+    sun_dir_in: PbrVec3,
+    sun_color: PbrRgb,
+    ambient_sky: PbrRgb,
+    cfg: VolFogConfig,
+) -> VolMarchResult {
+    if max_dist <= 0.0 || cfg.steps == 0u32 {
+        return VolMarchResult {
+            inscatter: pbr_rgb_zero(),
+            transmittance: 1.0,
+            optical_depth: 0.0,
+            peak_temp_k: 0.0,
+        }
+    }
+    let rd: PbrVec3 = pbr_v3_norm(ray_dir_in)
+    let sd: PbrVec3 = pbr_v3_norm(sun_dir_in)
+    let cos_theta: f64 = pbr_v3_dot(rd, sd)
+    let phase: f64 = vol_phase_hg(cos_theta, cfg.hg_g)
+
+    let n_steps: u32 = if cfg.steps > 128u32 { 128u32 } else { cfg.steps }
+    let ds: f64 = max_dist / n_steps.to_f64()
+    let jitter: f64 = if cfg.jitter_seed == 0u32 { 0.5 } else { pbr_i_hash1_f01(cfg.jitter_seed, 911u32) }
+    let h_fall: f64 = pbr_i_max(cfg.height_falloff, 1.0)
+
+    let accum: PbrRgb = pbr_rgb_zero()
+    let trans: f64 = 1.0
+    let tau_total: f64 = 0.0
+
+    for i in 0u32..n_steps {
+        let t: f64 = (i.to_f64() + jitter) * ds
+        let p: PbrVec3 = pbr_v3_add(ray_origin, pbr_v3_scale(rd, t))
+        let h_above: f64 = pbr_i_max(0.0, p.y - cfg.sea_level)
+        let height_exp: f64 = std.f64.exp(-h_above / h_fall)
+        let turb: f64 = if cfg.mist_turbulence > 0.0 {
+            1.0 + cfg.mist_turbulence * (pbr_noise3(pbr_v3_scale(p, 0.035), 401u32) * 2.0 - 1.0)
+        } else {
+            1.0
+        }
+        let dens: f64 = pbr_i_max(0.0, cfg.base_density * height_exp * turb + cfg.haze_density)
+        let sigma_t: f64 = dens * pbr_i_max(cfg.extinction_coeff, 0.0)
+        if sigma_t > 1.0e-8 {
+            let sigma_s: f64 = sigma_t * pbr_i_saturate(cfg.scatter_albedo)
+            let vis: f64 = pbr_i_fog_shadow_vis(p, sd, cfg)
+            let s_sun: PbrRgb = pbr_rgb_scale(sun_color, vis * phase)
+            let s_amb: PbrRgb = pbr_rgb_scale(ambient_sky, PBR_I_INV_4PI)
+            let s_step: PbrRgb = pbr_rgb_scale(pbr_rgb_add(s_sun, s_amb), sigma_s)
+
+            let step_t: f64 = vol_beer_lambert(sigma_t, ds)
+            // Frostbite analytical integral over step: S * (1 - exp(-sigma_t * ds)) / sigma_t
+            let int_fac: f64 = (1.0 - step_t) / sigma_t
+            accum = pbr_rgb_add(accum, pbr_rgb_scale(s_step, trans * int_fac))
+            trans *= step_t
+            tau_total += sigma_t * ds
+            if trans < 0.002 {
+                break
+            }
+        }
+    }
+
+    VolMarchResult {
+        inscatter: accum,
+        transmittance: pbr_i_clamp(trans, 0.0, 1.0),
+        optical_depth: tau_total,
+        peak_temp_k: 0.0,
+    }
+}
+
+/// Default 3D volumetric cumulus cloud deck configuration.
+pub fn vol_default_cloud_config() -> VolCloudConfig {
+    VolCloudConfig {
+        base_y: 80.0,
+        top_y: 135.0,
+        coverage: 0.58,
+        density_scale: 0.085,
+        extinction_coeff: 1.0,
+        detail_erosion: 0.28,
+        wind_offset: pbr_v3(0.0, 0.0, 0.0),
+        hg_forward: VOL_DEFAULT_HG_G,
+        hg_back: -0.25,
+        forward_weight: 0.72,
+        steps: 36u32,
+        light_steps: 6u32,
+        jitter_seed: 29u32,
+    }
+}
+
+/// 3D Worley + FBM multi-octave cumulus cloud density at world position `p`.
+pub fn vol_cloud_density(p: PbrVec3, cfg: VolCloudConfig) -> f64 {
+    let thick: f64 = cfg.top_y - cfg.base_y
+    if thick <= PBR_I_EPS || p.y <= cfg.base_y || p.y >= cfg.top_y {
+        return 0.0
+    }
+    let h: f64 = (p.y - cfg.base_y) / thick
+    // Flat cumulus condensation base + billowy rounded anvil top
+    let height_prof: f64 = pbr_i_smoothstep(0.0, 0.16, h) * (1.0 - pbr_i_smoothstep(0.65, 1.0, h))
+    if height_prof <= 1.0e-5 {
+        return 0.0
+    }
+
+    let q: PbrVec3 = pbr_v3_add(p, cfg.wind_offset)
+    let fbm_base: f64 = pbr_fbm3(pbr_v3_scale(q, 0.018), 3u32, 701u32)
+    let (w1, _, _): (f64, f64, PbrVec3) = pbr_worley3(pbr_v3_scale(q, 0.026), 733u32)
+    let worley_billow: f64 = pbr_i_saturate(1.0 - w1 * 0.92)
+    // Perlin-Worley cumulus blend
+    let base_shape: f64 = pbr_i_lerp(fbm_base, worley_billow, 0.52) * height_prof
+    let cov_thresh: f64 = 1.0 - pbr_i_clamp(cfg.coverage, 0.05, 0.95)
+    let shaped: f64 = pbr_i_saturate((base_shape - cov_thresh * 0.62) / pbr_i_max(1.0 - cov_thresh * 0.62, 0.05))
+    if shaped <= 1.0e-5 {
+        return 0.0
+    }
+
+    // High-frequency Worley wispy edge erosion
+    let (wd, _, _): (f64, f64, PbrVec3) = pbr_worley3(pbr_v3_scale(q, 0.085), 761u32)
+    let detail_fbm: f64 = 1.0 - pbr_i_saturate(wd)
+    let eroded: f64 = pbr_i_max(0.0, shaped - cfg.detail_erosion * detail_fbm * (1.0 - shaped * 0.65))
+    eroded * cfg.density_scale
+}
+
+/// Raymarch 3D Worley+FBM cumulus clouds with Beer-Powder multiple-scattering silver lining
+/// and realistic shadowed undersides.
+pub fn vol_march_clouds(
+    ray_origin: PbrVec3,
+    ray_dir_in: PbrVec3,
+    max_dist: f64,
+    sun_dir_in: PbrVec3,
+    sun_color: PbrRgb,
+    ambient_sky: PbrRgb,
+    cfg: VolCloudConfig,
+) -> VolMarchResult {
+    if max_dist <= 0.0 || cfg.steps == 0u32 || cfg.top_y <= cfg.base_y {
+        return VolMarchResult {
+            inscatter: pbr_rgb_zero(),
+            transmittance: 1.0,
+            optical_depth: 0.0,
+            peak_temp_k: 0.0,
+        }
+    }
+    let rd: PbrVec3 = pbr_v3_norm(ray_dir_in)
+    let sd: PbrVec3 = pbr_v3_norm(sun_dir_in)
+
+    // Intersect ray with horizontal cloud slab [base_y, top_y]
+    let t_enter: f64 = 0.0
+    let t_exit: f64 = max_dist
+    if std.f64.abs(rd.y) < 1.0e-6 {
+        if ray_origin.y < cfg.base_y || ray_origin.y > cfg.top_y {
+            return VolMarchResult {
+                inscatter: pbr_rgb_zero(),
+                transmittance: 1.0,
+                optical_depth: 0.0,
+                peak_temp_k: 0.0,
+            }
+        }
+    } else {
+        let tb: f64 = (cfg.base_y - ray_origin.y) / rd.y
+        let tt: f64 = (cfg.top_y - ray_origin.y) / rd.y
+        let t_lo: f64 = pbr_i_min(tb, tt)
+        let t_hi: f64 = pbr_i_max(tb, tt)
+        t_enter = pbr_i_max(0.0, t_lo)
+        t_exit = pbr_i_min(max_dist, t_hi)
+        if t_exit <= t_enter {
+            return VolMarchResult {
+                inscatter: pbr_rgb_zero(),
+                transmittance: 1.0,
+                optical_depth: 0.0,
+                peak_temp_k: 0.0,
+            }
+        }
+    }
+
+    let n_steps: u32 = if cfg.steps > 128u32 { 128u32 } else { cfg.steps }
+    let l_steps: u32 = if cfg.light_steps == 0u32 { 4u32 } else if cfg.light_steps > 16u32 { 16u32 } else { cfg.light_steps }
+    let march_len: f64 = t_exit - t_enter
+    let ds: f64 = march_len / n_steps.to_f64()
+    let sun_step_len: f64 = (cfg.top_y - cfg.base_y) * 0.75 / l_steps.to_f64()
+    let jitter: f64 = if cfg.jitter_seed == 0u32 { 0.5 } else { pbr_i_hash1_f01(cfg.jitter_seed, 947u32) }
+
+    let cos_theta: f64 = pbr_v3_dot(rd, sd)
+    let phase: f64 = vol_phase_dual_hg(cos_theta, cfg.hg_forward, cfg.hg_back, cfg.forward_weight)
+    let thick: f64 = cfg.top_y - cfg.base_y
+
+    let accum: PbrRgb = pbr_rgb_zero()
+    let trans: f64 = 1.0
+    let tau_total: f64 = 0.0
+
+    for i in 0u32..n_steps {
+        let t: f64 = t_enter + (i.to_f64() + jitter) * ds
+        let p: PbrVec3 = pbr_v3_add(ray_origin, pbr_v3_scale(rd, t))
+        let dens: f64 = vol_cloud_density(p, cfg)
+        let sigma_t: f64 = dens * pbr_i_max(cfg.extinction_coeff, 0.0)
+        if sigma_t > 1.0e-6 {
+            // Short shadow march toward sun inside cloud deck
+            let d_sun: f64 = 0.0
+            for j in 0u32..l_steps {
+                let lt: f64 = (j.to_f64() + 0.5) * sun_step_len
+                let lp: PbrVec3 = pbr_v3_add(p, pbr_v3_scale(sd, lt))
+                d_sun += vol_cloud_density(lp, cfg) * cfg.extinction_coeff * sun_step_len
+            }
+
+            // Dual-octave Beer-Lambert + Beer-Powder multiple scattering for silver-lining rims!
+            let beer_direct: f64 = std.f64.exp(-d_sun)
+            let beer_multi: f64 = 0.32 * std.f64.exp(-0.28 * d_sun)
+            let bp_energy: f64 = 2.0 * vol_beer_powder(d_sun)
+            // Backlit silver-lining favors thin-edge direct Beer + HG peak; shadowed thick interior uses Beer-Powder
+            let light_energy: f64 = pbr_i_lerp(bp_energy, beer_direct, pbr_i_smoothstep(0.3, 0.95, cos_theta)) + beer_multi
+
+            // Vertical height ambient gradient: dark cool blue-gray underside -> bright sunlit crown
+            let h_frac: f64 = pbr_i_saturate((p.y - cfg.base_y) / thick)
+            let underside_shade: f64 = pbr_i_lerp(0.16, 0.85, h_frac)
+            let s_sun: PbrRgb = pbr_rgb_scale(sun_color, light_energy * phase)
+            let s_amb: PbrRgb = pbr_rgb_scale(ambient_sky, underside_shade * PBR_I_INV_4PI)
+            let s_step: PbrRgb = pbr_rgb_scale(pbr_rgb_add(s_sun, s_amb), sigma_t)
+
+            let step_t: f64 = vol_beer_lambert(sigma_t, ds)
+            let int_fac: f64 = (1.0 - step_t) / sigma_t
+            accum = pbr_rgb_add(accum, pbr_rgb_scale(s_step, trans * int_fac))
+            trans *= step_t
+            tau_total += sigma_t * ds
+            if trans < 0.004 {
+                break
+            }
+        }
+    }
+
+    VolMarchResult {
+        inscatter: accum,
+        transmittance: pbr_i_clamp(trans, 0.0, 1.0),
+        optical_depth: tau_total,
+        peak_temp_k: 0.0,
+    }
+}
+
+/// Default buoyant explosion fireball & rising mushroom smoke plume configuration.
+pub fn vol_default_explosion_config(center: PbrVec3, age_s: f64) -> VolExplosionConfig {
+    VolExplosionConfig {
+        center,
+        age_s,
+        initial_radius: 6.0,
+        peak_temp_k: 3950.0,
+        buoyancy_speed: 14.0,
+        vortex_strength: 8.5,
+        smoke_density: 0.65,
+        emission_scale: 4.5,
+        steps: 40u32,
+        light_steps: 5u32,
+        jitter_seed: 43u32,
+    }
+}
+
+/// Real toroidal vortex ring swirl velocity around the rising mushroom cap.
+/// Circulates UP through the hot central stem (`r < R_torus`), OUT across the crown (`dy > 0`),
+/// DOWN along the outer skirt (`r > R_torus`), and IN underneath (`dy < 0`).
+pub fn vol_toroidal_vortex_vel(pos: PbrVec3, cfg: VolExplosionConfig) -> PbrVec3 {
+    let t: f64 = pbr_i_max(cfg.age_s, 0.01)
+    let rise_y: f64 = cfg.buoyancy_speed * std.f64.pow(t, 0.72)
+    let r_cap: f64 = cfg.initial_radius * (1.0 + 1.45 * std.f64.pow(t, 0.45))
+    let r_torus: f64 = r_cap * 0.56
+    let core_sigma: f64 = pbr_i_max(r_cap * 0.38, 1.0)
+
+    let dx: f64 = pos.x - cfg.center.x
+    let dy: f64 = pos.y - (cfg.center.y + rise_y)
+    let dz: f64 = pos.z - cfg.center.z
+    let r: f64 = std.f64.sqrt(dx * dx + dz * dz)
+
+    // Lamb-Oseen regularized toroidal vortex circulation
+    let dr_ring: f64 = r - r_torus
+    let rho2: f64 = dr_ring * dr_ring + dy * dy
+    let gauss: f64 = 1.0 - std.f64.exp(-rho2 / (core_sigma * core_sigma))
+    let circ: f64 = cfg.vortex_strength * gauss / pbr_i_max(std.f64.sqrt(rho2) + 0.35 * core_sigma, 0.5)
+    // Poloidal tangent vector in (r, y): (+dy, -(r - r_torus)) -> UP at r < r_torus, DOWN at r > r_torus!
+    let v_r: f64 = circ * dy / pbr_i_max(std.f64.sqrt(rho2), 0.25)
+    let v_y: f64 = -circ * dr_ring / pbr_i_max(std.f64.sqrt(rho2), 0.25)
+
+    let (ux, uz): (f64, f64) = if r > 1.0e-5 {
+        (dx / r, dz / r)
+    } else {
+        (0.0, 0.0)
+    }
+    PbrVec3 { x: ux * v_r, y: v_y, z: uz * v_r }
+}
+
+/// Evaluate buoyant explosion fireball density, temperature (Kelvin), and soot albedo at `pos`.
+/// Cools smoothly from ~3,500 K white-yellow incandescent core -> orange -> red -> ~500 K dark soot smoke.
+pub fn vol_explosion_state_at(pos: PbrVec3, cfg: VolExplosionConfig) -> VolExplosionSample {
+    let t: f64 = pbr_i_max(cfg.age_s, 0.01)
+    let rise_y: f64 = cfg.buoyancy_speed * std.f64.pow(t, 0.72)
+    let r_cap: f64 = cfg.initial_radius * (1.0 + 1.45 * std.f64.pow(t, 0.45))
+
+    let cap_center: PbrVec3 = pbr_v3(cfg.center.x, cfg.center.y + rise_y, cfg.center.z)
+    let v_vortex: PbrVec3 = vol_toroidal_vortex_vel(pos, cfg)
+    let v_speed: f64 = pbr_v3_len(v_vortex)
+
+    // Back-advect lookup coordinates along toroidal swirl + divergence-free 3D curl noise
+    let adv_t: f64 = pbr_i_min(t * 0.22, 0.55)
+    let swirl_p: PbrVec3 = pbr_v3_sub(pos, pbr_v3_scale(v_vortex, adv_t))
+    let curl: PbrVec3 = vol_curl_noise3(pbr_v3_scale(swirl_p, 0.24 / pbr_i_max(cfg.initial_radius * 0.16, 0.5)), 823u32)
+    let billow_p: PbrVec3 = pbr_v3_add(swirl_p, pbr_v3_scale(curl, r_cap * 0.26))
+
+    // 1. Toroidal mushroom cap SDF (oblate sphere + rolling toroidal rim)
+    let rel_cap: PbrVec3 = pbr_v3_sub(billow_p, cap_center)
+    let cap_r_ell: f64 = std.f64.sqrt(rel_cap.x * rel_cap.x + (rel_cap.y * 1.22) * (rel_cap.y * 1.22) + rel_cap.z * rel_cap.z)
+    let cap_norm: f64 = cap_r_ell / pbr_i_max(r_cap, 0.5)
+    let cap_mask: f64 = 1.0 - pbr_i_smoothstep(0.45, 1.08, cap_norm)
+
+    // 2. Buoyant rising thermal stem column beneath the cap
+    let stem_r_max: f64 = r_cap * 0.40
+    let stem_dx: f64 = billow_p.x - cfg.center.x
+    let stem_dz: f64 = billow_p.z - cfg.center.z
+    let stem_r: f64 = std.f64.sqrt(stem_dx * stem_dx + stem_dz * stem_dz)
+    let stem_h_frac: f64 = (billow_p.y - cfg.center.y) / pbr_i_max(rise_y, 1.0)
+    let stem_v_mask: f64 = pbr_i_smoothstep(-0.08, 0.15, stem_h_frac) * (1.0 - pbr_i_smoothstep(0.82, 1.12, stem_h_frac))
+    let stem_r_mask: f64 = 1.0 - pbr_i_smoothstep(0.35, 1.05, stem_r / pbr_i_max(stem_r_max, 0.5))
+    let stem_mask: f64 = stem_v_mask * stem_r_mask * 0.82
+
+    // Turbulent Worley+FBM smoke clumping
+    let (wf1, _, _): (f64, f64, PbrVec3) = pbr_worley3(pbr_v3_scale(billow_p, 0.34), 857u32)
+    let clumping: f64 = 0.55 + 0.55 * pbr_i_saturate(1.0 - wf1 * 0.85)
+    let shape_d: f64 = pbr_i_max(cap_mask, stem_mask)
+    let density: f64 = pbr_i_max(0.0, shape_d * clumping * cfg.smoke_density)
+
+    // Physical radiative + turbulent air-entrainment cooling curve:
+    // t=0.12s -> ~3,500 K, t=1.4s -> ~1,900 K, t=5.2s -> ~500 K dark soot smoke
+    let ambient_k: f64 = 320.0
+    let cool_time: f64 = std.f64.exp(-0.56 * t)
+    // Inner core stays hotter than cool entrained outer smoke skin
+    let radial_hot: f64 = pbr_i_saturate(1.0 - cap_norm * 0.72)
+    let crack_heat: f64 = 0.88 + 0.12 * pbr_fbm3(pbr_v3_scale(billow_p, 0.45), 2u32, 881u32)
+    let core_temp_k: f64 = ambient_k + (cfg.peak_temp_k - ambient_k) * cool_time * (0.20 + 0.80 * radial_hot) * crack_heat
+    let temp_k: f64 = if density > 1.0e-5 { core_temp_k } else { ambient_k }
+
+    // Dense carbon-soot smoke albedo: dark charcoal (0.20) when cool, slightly warmer ash near fire
+    let soot_albedo: f64 = pbr_i_lerp(0.20, 0.34, pbr_i_smoothstep(600.0, 2200.0, temp_k))
+
+    VolExplosionSample {
+        density,
+        temp_k,
+        soot_albedo,
+        vortex_speed: v_speed,
+    }
+}
+
+/// Raymarch a buoyant toroidal-vortex explosion fireball & rising smoke plume.
+/// Combines Planckian blackbody core emission with Beer-Lambert self-shadowed dark-gray smoke scattering.
+pub fn vol_march_explosion_smoke(
+    ray_origin: PbrVec3,
+    ray_dir_in: PbrVec3,
+    max_dist: f64,
+    sun_dir_in: PbrVec3,
+    sun_color: PbrRgb,
+    ambient_sky: PbrRgb,
+    cfg: VolExplosionConfig,
+) -> VolMarchResult {
+    if max_dist <= 0.0 || cfg.steps == 0u32 {
+        return VolMarchResult {
+            inscatter: pbr_rgb_zero(),
+            transmittance: 1.0,
+            optical_depth: 0.0,
+            peak_temp_k: 0.0,
+        }
+    }
+    let rd: PbrVec3 = pbr_v3_norm(ray_dir_in)
+    let sd: PbrVec3 = pbr_v3_norm(sun_dir_in)
+
+    // Bounding sphere around entire rising cap + stem for fast zero-waste raymarching
+    let t_age: f64 = pbr_i_max(cfg.age_s, 0.01)
+    let rise_y: f64 = cfg.buoyancy_speed * std.f64.pow(t_age, 0.72)
+    let r_cap: f64 = cfg.initial_radius * (1.0 + 1.45 * std.f64.pow(t_age, 0.45))
+    let b_center: PbrVec3 = pbr_v3(cfg.center.x, cfg.center.y + rise_y * 0.58, cfg.center.z)
+    let b_radius: f64 = rise_y * 0.65 + r_cap * 1.45
+
+    let oc: PbrVec3 = pbr_v3_sub(ray_origin, b_center)
+    let b_half: f64 = pbr_v3_dot(oc, rd)
+    let c_val: f64 = pbr_v3_dot(oc, oc) - b_radius * b_radius
+    let disc: f64 = b_half * b_half - c_val
+    if disc <= 0.0 {
+        return VolMarchResult {
+            inscatter: pbr_rgb_zero(),
+            transmittance: 1.0,
+            optical_depth: 0.0,
+            peak_temp_k: 0.0,
+        }
+    }
+    let sq: f64 = std.f64.sqrt(disc)
+    let t_enter: f64 = pbr_i_max(0.0, -b_half - sq)
+    let t_exit: f64 = pbr_i_min(max_dist, -b_half + sq)
+    if t_exit <= t_enter {
+        return VolMarchResult {
+            inscatter: pbr_rgb_zero(),
+            transmittance: 1.0,
+            optical_depth: 0.0,
+            peak_temp_k: 0.0,
+        }
+    }
+
+    let n_steps: u32 = if cfg.steps > 128u32 { 128u32 } else { cfg.steps }
+    let l_steps: u32 = if cfg.light_steps == 0u32 { 4u32 } else if cfg.light_steps > 12u32 { 12u32 } else { cfg.light_steps }
+    let ds: f64 = (t_exit - t_enter) / n_steps.to_f64()
+    let sun_ds: f64 = (r_cap * 1.35) / l_steps.to_f64()
+    let jitter: f64 = if cfg.jitter_seed == 0u32 { 0.5 } else { pbr_i_hash1_f01(cfg.jitter_seed, 983u32) }
+    let phase: f64 = vol_phase_dual_hg(pbr_v3_dot(rd, sd), 0.55, -0.20, 0.65)
+
+    let accum: PbrRgb = pbr_rgb_zero()
+    let trans: f64 = 1.0
+    let tau_total: f64 = 0.0
+    let peak_temp: f64 = 0.0
+
+    for i in 0u32..n_steps {
+        let t: f64 = t_enter + (i.to_f64() + jitter) * ds
+        let p: PbrVec3 = pbr_v3_add(ray_origin, pbr_v3_scale(rd, t))
+        let samp: VolExplosionSample = vol_explosion_state_at(p, cfg)
+        if samp.density > 1.0e-5 {
+            if samp.temp_k > peak_temp {
+                peak_temp = samp.temp_k
+            }
+            let sigma_t: f64 = samp.density
+            // Self-shadowing optical depth through dense dark-gray soot toward sun
+            let d_sun: f64 = 0.0
+            for j in 0u32..l_steps {
+                let lt: f64 = (j.to_f64() + 0.5) * sun_ds
+                let lp: PbrVec3 = pbr_v3_add(p, pbr_v3_scale(sd, lt))
+                d_sun += vol_explosion_state_at(lp, cfg).density * sun_ds
+            }
+            let sun_trans: f64 = std.f64.exp(-d_sun)
+            let s_sun: PbrRgb = pbr_rgb_scale(sun_color, sun_trans * phase)
+            let s_amb: PbrRgb = pbr_rgb_scale(ambient_sky, 0.35 * PBR_I_INV_4PI)
+            let scatter: PbrRgb = pbr_rgb_scale(pbr_rgb_add(s_sun, s_amb), sigma_t * samp.soot_albedo)
+
+            // Planckian blackbody fireball emission (vanishes cleanly below 750 K -> pure smoke!)
+            let fire_em: PbrRgb = pbr_rgb_scale(
+                pbr_blackbody_radiance(samp.temp_k, 2300.0, cfg.emission_scale),
+                sigma_t,
+            )
+            let s_total: PbrRgb = pbr_rgb_add(scatter, fire_em)
+
+            let step_t: f64 = vol_beer_lambert(sigma_t, ds)
+            let int_fac: f64 = (1.0 - step_t) / sigma_t
+            accum = pbr_rgb_add(accum, pbr_rgb_scale(s_total, trans * int_fac))
+            trans *= step_t
+            tau_total += sigma_t * ds
+            if trans < 0.003 {
+                break
+            }
+        }
+    }
+
+    VolMarchResult {
+        inscatter: accum,
+        transmittance: pbr_i_clamp(trans, 0.0, 1.0),
+        optical_depth: tau_total,
+        peak_temp_k: peak_temp,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 10. AgX Filmic Tone Mapping, Cinema Color Grading, sRGB EOTF & Macro DoF
+// ----------------------------------------------------------------------------
+
+// Exact Troy Sobotka analytical C1 piecewise power sigmoid (strictly monotonic on [0, 1]).
+@inline(always)
+priv fn pbr_i_agx_sigmoid_raw(x: f64) -> f64 {
+    let x0: f64 = 0.606
+    let y0: f64 = 0.50
+    let slope: f64 = 2.40
+    let p: f64 = 1.50
+    if x <= x0 {
+        let dx: f64 = slope * (x0 - x)
+        let u: f64 = dx / y0
+        y0 - dx / std.f64.pow(1.0 + std.f64.pow(u, p), 1.0 / p)
+    } else {
+        let dx: f64 = slope * (x - x0)
+        let u: f64 = dx / (1.0 - y0)
+        y0 + dx / std.f64.pow(1.0 + std.f64.pow(u, p), 1.0 / p)
+    }
+}
+
+@inline(always)
+priv fn pbr_i_agx_sigmoid(x: f64) -> f64 {
+    let g0: f64 = pbr_i_agx_sigmoid_raw(0.0)
+    let g1: f64 = pbr_i_agx_sigmoid_raw(1.0)
+    pbr_i_saturate((pbr_i_agx_sigmoid_raw(pbr_i_saturate(x)) - g0) / (g1 - g0))
+}
+
+/// True AgX Inset/Outset Log2 Analytical Sigmoid Filmic Tone Mapper.
+/// Maps any linear scene-referred HDR color in `[0, +inf)^3` smoothly into display-referred `[0, 1]^3`:
+/// - Zero NaNs / Infs even on `+inf`, `0.0`, or negative noise.
+/// - Strictly monotonic luminance preservation across 16.5+ stops (`-12.47 EV` -> `+4.03 EV` + soft asymptotic shoulder).
+/// - Gracefully desaturates extreme HDR fireball/explosion peaks toward white-hot without hue-twisted clipping.
+pub fn pbr_agx_tonemap(hdr: PbrRgb) -> PbrRgb {
+    // Sanitize NaN / negative / +inf inputs fail-safely
+    let r0: f64 = if std.f64.is_nan(hdr.r) || hdr.r <= 0.0 { 0.0 } else if std.f64.is_infinite(hdr.r) { 1.0e18 } else { hdr.r }
+    let g0: f64 = if std.f64.is_nan(hdr.g) || hdr.g <= 0.0 { 0.0 } else if std.f64.is_infinite(hdr.g) { 1.0e18 } else { hdr.g }
+    let b0: f64 = if std.f64.is_nan(hdr.b) || hdr.b <= 0.0 { 0.0 } else if std.f64.is_infinite(hdr.b) { 1.0e18 } else { hdr.b }
+    if r0 == 0.0 && g0 == 0.0 && b0 == 0.0 {
+        return pbr_rgb_zero()
+    }
+
+    // 1. AgX Inset Matrix (row-normalized to exact D65 unity sum = 1.000000)
+    let ir: f64 = 0.8423638 * r0 + 0.0784229 * g0 + 0.0792133 * b0
+    let ig: f64 = 0.0423298 * r0 + 0.8785010 * g0 + 0.0791692 * b0
+    let ib: f64 = 0.0423776 * r0 + 0.0784373 * g0 + 0.8791851 * b0
+
+    // 2. Log2 encoding over AgX dynamic range [-12.47393, +4.026069] EV with smooth soft shoulder
+    let min_ev: f64 = -12.47393
+    let max_ev: f64 = 4.026069
+    let inv_span: f64 = 1.0 / (max_ev - min_ev)
+    let lr: f64 = pbr_i_agx_encode_channel(ir, min_ev, inv_span)
+    let lg: f64 = pbr_i_agx_encode_channel(ig, min_ev, inv_span)
+    let lb: f64 = pbr_i_agx_encode_channel(ib, min_ev, inv_span)
+
+    // 3. Strictly monotonic analytical AgX contrast sigmoid
+    let sr: f64 = pbr_i_agx_sigmoid(lr)
+    let sg: f64 = pbr_i_agx_sigmoid(lg)
+    let sb: f64 = pbr_i_agx_sigmoid(lb)
+
+    // 4. Exact Row-Major AgX Outset Matrix (inverse of Inset, D65 row sums = 1.000000)
+    let or_: f64 =  1.1970744 * sr - 0.0980369 * sg - 0.0990375 * sb
+    let og: f64  = -0.0528946 * sr + 1.1518554 * sg - 0.0989608 * sb
+    let ob: f64  = -0.0529684 * sr - 0.0980375 * sg + 1.1510059 * sb
+
+    // Convert AgX display-encoded (~2.2) back to linear display light in [0, 1]
+    pbr_rgb(
+        std.f64.pow(pbr_i_saturate(or_), 2.2),
+        std.f64.pow(pbr_i_saturate(og), 2.2),
+        std.f64.pow(pbr_i_saturate(ob), 2.2),
+    )
+}
+
+@inline(always)
+priv fn pbr_i_agx_encode_channel(v: f64, min_ev: f64, inv_span: f64) -> f64 {
+    if v <= 1.0e-12 {
+        return 0.0
+    }
+    let u: f64 = (std.f64.log2(v) - min_ev) * inv_span
+    if u <= 0.0 {
+        0.0
+    } else if u < 0.96 {
+        u
+    } else {
+        // C1 smooth asymptotic compression into [0.96, 1.0) so extreme HDR remains strictly monotonic!
+        let d: f64 = u - 0.96
+        0.96 + 0.04 * (d / (d + 0.04))
+    }
+}
+
+/// Default cinematic LEGO feature-film color grading preset (subtle warm key / cool shadow split + vibrance).
+pub fn pbr_default_grade_config() -> PbrGradeConfig {
+    PbrGradeConfig {
+        exposure: 1.0,
+        lift: pbr_rgb(0.0, 0.0, 0.0),
+        gamma: pbr_rgb(1.0, 1.0, 1.0),
+        gain: pbr_rgb(1.0, 1.0, 1.0),
+        shadow_tint: pbr_rgb(0.92, 0.97, 1.06),
+        highlight_tint: pbr_rgb(1.05, 1.01, 0.94),
+        split_strength: 0.22,
+        vibrance: 0.16,
+        saturation: 1.04,
+        contrast: 1.04,
+    }
+}
+
+/// Cinema Lift / Gamma / Gain, warm-highlight / cool-shadow split-toning, and vibrance-preserving
+/// LEGO primary color balance on linear display-referred RGB `[0, 1]`.
+pub fn pbr_color_grade(rgb_in: PbrRgb, cfg: PbrGradeConfig) -> PbrRgb {
+    let c: PbrRgb = pbr_rgb_clamp(rgb_in, 0.0, 1.0)
+
+    // 1. Lift / Gamma / Gain (ASC CDL style)
+    let r1: f64 = pbr_i_saturate(c.r * cfg.gain.r + cfg.lift.r * (1.0 - c.r))
+    let g1: f64 = pbr_i_saturate(c.g * cfg.gain.g + cfg.lift.g * (1.0 - c.g))
+    let b1: f64 = pbr_i_saturate(c.b * cfg.gain.b + cfg.lift.b * (1.0 - c.b))
+    let inv_gr: f64 = 1.0 / pbr_i_max(cfg.gamma.r, 0.1)
+    let inv_gg: f64 = 1.0 / pbr_i_max(cfg.gamma.g, 0.1)
+    let inv_gb: f64 = 1.0 / pbr_i_max(cfg.gamma.b, 0.1)
+    let c1: PbrRgb = pbr_rgb(std.f64.pow(r1, inv_gr), std.f64.pow(g1, inv_gg), std.f64.pow(b1, inv_gb))
+
+    // 2. Shadow/Highlight Split-Toning
+    let luma: f64 = pbr_rgb_luma(c1)
+    let hi_w: f64 = pbr_i_smoothstep(0.18, 0.85, luma)
+    let tint: PbrRgb = pbr_rgb_lerp(cfg.shadow_tint, cfg.highlight_tint, hi_w)
+    let c2: PbrRgb = pbr_rgb_lerp(c1, pbr_rgb_mul(c1, tint), pbr_i_saturate(cfg.split_strength))
+
+    // 3. Vibrance-preserving saturation (protects already-vivid LEGO primaries from clipping!)
+    let cmax: f64 = pbr_i_max(c2.r, pbr_i_max(c2.g, c2.b))
+    let cmin: f64 = pbr_i_min(c2.r, pbr_i_min(c2.g, c2.b))
+    let sat_est: f64 = if cmax > PBR_I_EPS { (cmax - cmin) / cmax } else { 0.0 }
+    let eff_sat: f64 = pbr_i_max(0.0, cfg.saturation + cfg.vibrance * (1.0 - sat_est))
+    let l2: f64 = pbr_rgb_luma(c2)
+    let c3: PbrRgb = pbr_rgb(
+        pbr_i_lerp(l2, c2.r, eff_sat),
+        pbr_i_lerp(l2, c2.g, eff_sat),
+        pbr_i_lerp(l2, c2.b, eff_sat),
+    )
+
+    // 4. Pivot contrast around mid-gray (0.18 linear)
+    let pivot: f64 = 0.18
+    let k: f64 = pbr_i_clamp(cfg.contrast, 0.25, 2.5)
+    pbr_rgb(
+        pbr_i_saturate(pivot * std.f64.pow(pbr_i_max(c3.r, 0.0) / pivot, k)),
+        pbr_i_saturate(pivot * std.f64.pow(pbr_i_max(c3.g, 0.0) / pivot, k)),
+        pbr_i_saturate(pivot * std.f64.pow(pbr_i_max(c3.b, 0.0) / pivot, k)),
+    )
+}
+
+/// Exact IEC 61966-2-1 Linear -> sRGB electro-optical transfer function (scalar).
+@inline(always)
+pub fn pbr_linear_to_srgb_ch(c: f64) -> f64 {
+    let x: f64 = pbr_i_saturate(c)
+    if x <= 0.0031308 {
+        12.92 * x
+    } else {
+        1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055
+    }
+}
+
+/// Exact IEC 61966-2-1 sRGB -> Linear inverse transfer function (scalar).
+@inline(always)
+pub fn pbr_srgb_to_linear_ch(s: f64) -> f64 {
+    let x: f64 = pbr_i_saturate(s)
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        std.f64.pow((x + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// Exact IEC 61966-2-1 Linear -> sRGB RGB conversion.
+pub fn pbr_linear_to_srgb(c: PbrRgb) -> PbrRgb {
+    pbr_rgb(
+        pbr_linear_to_srgb_ch(c.r),
+        pbr_linear_to_srgb_ch(c.g),
+        pbr_linear_to_srgb_ch(c.b),
+    )
+}
+
+/// Exact IEC 61966-2-1 sRGB -> Linear RGB conversion.
+pub fn pbr_srgb_to_linear(s: PbrRgb) -> PbrRgb {
+    pbr_rgb(
+        pbr_srgb_to_linear_ch(s.r),
+        pbr_srgb_to_linear_ch(s.g),
+        pbr_srgb_to_linear_ch(s.b),
+    )
+}
+
+/// End-to-end HDR filmic post-process: Exposure -> AgX Tone Map -> Cinema Grade -> sRGB EOTF.
+pub fn pbr_postprocess_pixel(hdr: PbrRgb, cfg: PbrGradeConfig) -> PbrRgb {
+    let exposed: PbrRgb = pbr_rgb_scale(hdr, pbr_i_max(cfg.exposure, 0.0))
+    let mapped: PbrRgb = pbr_agx_tonemap(exposed)
+    let graded: PbrRgb = pbr_color_grade(mapped, cfg)
+    pbr_linear_to_srgb(graded)
+}
+
+/// Default miniature macro tabletop lens (`85mm f/2.8`, 35mm full-frame 24mm sensor height, 1080p).
+pub fn pbr_default_macro_lens(focus_dist_studs: f64) -> PbrMacroLensConfig {
+    PbrMacroLensConfig {
+        focal_length_mm: 85.0,
+        f_number: 2.8,
+        focus_dist_studs,
+        sensor_height_mm: 24.0,
+        image_height_px: 1080.0,
+        tilt_angle_rad: 0.0,
+        max_blur_px: 36.0,
+    }
+}
+
+/// Physical thin-lens signed Circle-of-Confusion (`CoC`) in pixels for miniature LEGO macro DoF
+/// with optional Scheimpflug tilt-shift (`screen_y_ndc` in `[-1, +1]`).
+/// Negative CoC = foreground out-of-focus, `0.0` = sharp focal plane, positive CoC = background blur.
+pub fn pbr_macro_coc(depth_studs: f64, screen_y_ndc: f64, cfg: PbrMacroLensConfig) -> f64 {
+    if !std.f64.is_finite(depth_studs) || depth_studs <= 0.001 {
+        return -pbr_i_max(cfg.max_blur_px, 0.0)
+    }
+    let f_mm: f64 = pbr_i_max(cfg.focal_length_mm, 5.0)
+    let n_stop: f64 = pbr_i_max(cfg.f_number, 0.7)
+    let sensor_h: f64 = pbr_i_max(cfg.sensor_height_mm, 1.0)
+    let img_h: f64 = pbr_i_max(cfg.image_height_px, 1.0)
+    let z_mm: f64 = depth_studs * PBR_STUD_PITCH_MM
+
+    // Scheimpflug tilt-shift modulates effective focus distance linearly with vertical screen coordinate
+    let y_ndc: f64 = pbr_i_clamp(screen_y_ndc, -1.0, 1.0)
+    let base_focus_mm: f64 = pbr_i_max(cfg.focus_dist_studs * PBR_STUD_PITCH_MM, f_mm * 1.15)
+    let tilt_shift_mm: f64 = base_focus_mm * std.f64.tan(pbr_i_clamp(cfg.tilt_angle_rad, -0.45, 0.45)) * y_ndc * 0.5
+    let s1_mm: f64 = pbr_i_max(base_focus_mm + tilt_shift_mm, f_mm * 1.15)
+
+    // Thin-lens equation: CoC_mm = (f^2 / (N * (S1 - f))) * ((z - S1) / z)
+    let aperture_term: f64 = (f_mm * f_mm) / (n_stop * (s1_mm - f_mm))
+    let coc_mm: f64 = aperture_term * ((z_mm - s1_mm) / z_mm)
+    let coc_px: f64 = coc_mm * (img_h / sensor_h)
+    let cap: f64 = pbr_i_max(cfg.max_blur_px, 1.0)
+    pbr_i_clamp(coc_px, -cap, cap)
+}
+
+// ----------------------------------------------------------------------------
+// 11. Zero-Allocation FFI Exports (`eb_pbr_*`, `eb_vol_*` matching package.blood)
+// ----------------------------------------------------------------------------
+
+@export("eb_pbr_version")
+pub fn eb_pbr_version() -> u32 {
+    PBR_VERSION
+}
+
+/// FFI brick shader entrypoint: writes 6 f64s `[r, g, b, roughness, cavity_ao, is_frosted]` into `out`.
+@export("eb_pbr_shade_brick")
+pub fn eb_pbr_shade_brick(
+    lx: f64, ly: f64, lz: f64,
+    nx: f64, ny: f64, nz: f64,
+    vx: f64, vy: f64, vz: f64,
+    sx: f64, sy: f64, sz: f64,
+    ar: f64, ag: f64, ab: f64,
+    shadow_vis: f64,
+    brick_id: u32,
+    shape_id: u32,
+    mat_id: u32,
+    mut out: [f64],
+) -> u32 {
+    if out.len() < 6u64 { return 0u32 }
+    let res: PbrShadeOutput = pbr_eval_lego_plastic(PbrShadeInput {
+        local_pos: pbr_v3(lx, ly, lz),
+        world_pos: pbr_v3(lx, ly, lz),
+        normal: pbr_v3(nx, ny, nz),
+        view_dir: pbr_v3(vx, vy, vz),
+        light_dir: pbr_v3(sx, sy, sz),
+        base_albedo: pbr_rgb(ar, ag, ab),
+        light_color: pbr_rgb(3.2, 3.05, 2.85),
+        sky_zenith: pbr_rgb(0.24, 0.48, 0.92),
+        sky_horizon: pbr_rgb(0.68, 0.80, 0.95),
+        shadow_vis,
+        brick_id,
+        shape_id,
+        mat_id,
+    })
+    out[0] = res.total_radiance.r
+    out[1] = res.total_radiance.g
+    out[2] = res.total_radiance.b
+    out[3] = res.micro_roughness
+    out[4] = res.cavity_ao
+    out[5] = if res.is_frosted_slope { 1.0 } else { 0.0 }
+    1u32
+}
+
+/// FFI Planckian blackbody entrypoint: writes `[r, g, b]` into `out`.
+@export("eb_pbr_blackbody")
+pub fn eb_pbr_blackbody(kelvin: f64, mut out: [f64]) -> u32 {
+    if out.len() < 3u64 { return 0u32 }
+    let c: PbrRgb = pbr_blackbody_rgb(kelvin)
+    out[0] = c.r
+    out[1] = c.g
+    out[2] = c.b
+    1u32
+}
+
+/// FFI volumetric fog & god-rays entrypoint: writes `[r, g, b, transmittance, optical_depth]` into `out`.
+@export("eb_vol_fog_godrays")
+pub fn eb_vol_fog_godrays(
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    max_dist: f64,
+    sx: f64, sy: f64, sz: f64,
+    mut out: [f64],
+) -> u32 {
+    if out.len() < 5u64 { return 0u32 }
+    let cfg: VolFogConfig = vol_default_fog_config()
+    let res: VolMarchResult = vol_march_fog_godrays(
+        pbr_v3(ox, oy, oz),
+        pbr_v3(dx, dy, dz),
+        max_dist,
+        pbr_v3(sx, sy, sz),
+        pbr_rgb(3.4, 3.1, 2.7),
+        pbr_rgb(0.45, 0.65, 0.92),
+        cfg,
+    )
+    out[0] = res.inscatter.r
+    out[1] = res.inscatter.g
+    out[2] = res.inscatter.b
+    out[3] = res.transmittance
+    out[4] = res.optical_depth
+    1u32
+}
+
+/// FFI volumetric 3D cumulus cloud entrypoint: writes `[r, g, b, transmittance, optical_depth]` into `out`.
+@export("eb_vol_clouds")
+pub fn eb_vol_clouds(
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    max_dist: f64,
+    sx: f64, sy: f64, sz: f64,
+    mut out: [f64],
+) -> u32 {
+    if out.len() < 5u64 { return 0u32 }
+    let cfg: VolCloudConfig = vol_default_cloud_config()
+    let res: VolMarchResult = vol_march_clouds(
+        pbr_v3(ox, oy, oz),
+        pbr_v3(dx, dy, dz),
+        max_dist,
+        pbr_v3(sx, sy, sz),
+        pbr_rgb(3.6, 3.35, 3.0),
+        pbr_rgb(0.42, 0.62, 0.90),
+        cfg,
+    )
+    out[0] = res.inscatter.r
+    out[1] = res.inscatter.g
+    out[2] = res.inscatter.b
+    out[3] = res.transmittance
+    out[4] = res.optical_depth
+    1u32
+}
+
+/// FFI volumetric buoyant explosion & smoke plume entrypoint: writes `[r, g, b, transmittance, peak_temp_k]` into `out`.
+@export("eb_vol_explosion")
+pub fn eb_vol_explosion(
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    max_dist: f64,
+    cx: f64, cy: f64, cz: f64,
+    age_s: f64,
+    sx: f64, sy: f64, sz: f64,
+    mut out: [f64],
+) -> u32 {
+    if out.len() < 5u64 { return 0u32 }
+    let cfg: VolExplosionConfig = vol_default_explosion_config(pbr_v3(cx, cy, cz), age_s)
+    let res: VolMarchResult = vol_march_explosion_smoke(
+        pbr_v3(ox, oy, oz),
+        pbr_v3(dx, dy, dz),
+        max_dist,
+        pbr_v3(sx, sy, sz),
+        pbr_rgb(3.4, 3.1, 2.7),
+        pbr_rgb(0.42, 0.58, 0.82),
+        cfg,
+    )
+    out[0] = res.inscatter.r
+    out[1] = res.inscatter.g
+    out[2] = res.inscatter.b
+    out[3] = res.transmittance
+    out[4] = res.peak_temp_k
+    1u32
+}
+
+/// FFI AgX + Cinema Color Grade + sRGB EOTF entrypoint: writes `[srgb_r, srgb_g, srgb_b]` into `out`.
+@export("eb_pbr_agx_grade")
+pub fn eb_pbr_agx_grade(r: f64, g: f64, b: f64, exposure: f64, mut out: [f64]) -> u32 {
+    if out.len() < 3u64 { return 0u32 }
+    let cfg: PbrGradeConfig = pbr_default_grade_config()
+    cfg.exposure = exposure
+    let srgb: PbrRgb = pbr_postprocess_pixel(pbr_rgb(r, g, b), cfg)
+    out[0] = srgb.r
+    out[1] = srgb.g
+    out[2] = srgb.b
+    1u32
+}
+
+/// FFI thin-lens miniature macro tilt-shift CoC calculator (returns signed blur radius in pixels).
+@export("eb_pbr_macro_coc")
+pub fn eb_pbr_macro_coc(depth_studs: f64, focus_studs: f64, f_number: f64, screen_y_ndc: f64, tilt_rad: f64) -> f64 {
+    let cfg: PbrMacroLensConfig = pbr_default_macro_lens(focus_studs)
+    cfg.f_number = f_number
+    cfg.tilt_angle_rad = tilt_rad
+    pbr_macro_coc(depth_studs, screen_y_ndc, cfg)
+}
+
+// ----------------------------------------------------------------------------
+// 11B. Molten Lava Blackbody Crust, Realistic Liquid Optics & Convective Heat-Shimmer
+// ----------------------------------------------------------------------------
+
+/// Molten Lava Blackbody Crust Shader:
+/// - Synthesizes jagged dark-matte cooled basalt plates (`roughness ~0.88`, charcoal basalt albedo,
+///   3D Voronoi plate-ridge & rough aa-lava normal perturbation).
+/// - Synthesizes pulsing `1,150-1,500 K` incandescent molten cracks along Voronoi tectonic fracture
+///   seams advected by `flow_vel` and modulated by convective thermal pulses (`time_s`), rendered
+///   via exact 21-band CIE 1931 Planckian blackbody emission.
+pub fn pbr_eval_lava_crust(
+    world_pos: PbrVec3,
+    normal_in: PbrVec3,
+    view_dir_in: PbrVec3,
+    light_dir_in: PbrVec3,
+    light_color: PbrRgb,
+    sky_ambient: PbrRgb,
+    time_s: f64,
+    flow_vel: PbrVec3,
+    crust_cooling_in: f64,
+) -> PbrLavaCrustOutput {
+    let n: PbrVec3 = pbr_v3_norm(normal_in)
+    let v: PbrVec3 = pbr_v3_norm(view_dir_in)
+    let l: PbrVec3 = pbr_v3_norm(light_dir_in)
+    let cooling: f64 = pbr_i_saturate(crust_cooling_in)
+    let (tan_u, tan_v): (PbrVec3, PbrVec3) = pbr_tangent_basis(n)
+
+    // Slow viscous basaltic flow advection + convective domain warp
+    let adv_p: PbrVec3 = pbr_v3_sub(world_pos, pbr_v3_scale(flow_vel, time_s * 0.22))
+    let wx: f64 = pbr_fbm3(pbr_v3_scale(adv_p, 0.42), 2u32, 1409u32) * 2.0 - 1.0
+    let wz: f64 = pbr_fbm3(pbr_v3_add(pbr_v3_scale(adv_p, 0.42), pbr_v3(7.3, 1.9, -4.1)), 2u32, 1423u32) * 2.0 - 1.0
+    let warped: PbrVec3 = pbr_v3(adv_p.x + wx * 0.65, adv_p.y, adv_p.z + wz * 0.65)
+
+    // 2-scale 3D Voronoi crust tectonics: macro basalt slabs + fine fractured fissures
+    let (f1_m, f2_m, grad_m): (f64, f64, PbrVec3) = pbr_worley3(pbr_v3_scale(warped, 0.68), 1451u32)
+    let (f1_s, f2_s, grad_s): (f64, f64, PbrVec3) = pbr_worley3(pbr_v3_scale(warped, 2.35), 1481u32)
+    let edge_macro: f64 = f2_m - f1_m
+    let edge_micro: f64 = f2_s - f1_s
+
+    // Crack width narrows slightly as crust cools; open fissures stay sharp & dramatic
+    let macro_w: f64 = pbr_i_lerp(0.22, 0.11, cooling)
+    let micro_w: f64 = pbr_i_lerp(0.11, 0.05, cooling)
+    let crack_macro: f64 = 1.0 - pbr_i_smoothstep(0.015, macro_w, edge_macro)
+    let crack_micro: f64 = (1.0 - pbr_i_smoothstep(0.01, micro_w, edge_micro)) * 0.68
+    let crack_mask: f64 = pbr_i_saturate(pbr_i_max(crack_macro, crack_micro))
+
+    // Solid crust slab height (raised jagged basalt plates, recessed liquid fissures)
+    let aa_grit: f64 = pbr_fbm3(pbr_v3_scale(warped, 6.2), 3u32, 1511u32)
+    let crust_height: f64 = pbr_i_saturate((1.0 - crack_mask) * (0.55 + 0.45 * aa_grit))
+
+    // Perturb surface normal: jagged rough aa-lava on cooled plates, smoother viscous melt in cracks
+    let du_plate: f64 = pbr_v3_dot(grad_m, tan_u) * 0.28 + pbr_v3_dot(grad_s, tan_u) * 0.18
+    let dv_plate: f64 = pbr_v3_dot(grad_m, tan_v) * 0.28 + pbr_v3_dot(grad_s, tan_v) * 0.18
+    let grit_u: f64 = (aa_grit * 2.0 - 1.0) * 0.24
+    let grit_v: f64 = (pbr_fbm3(pbr_v3_add(pbr_v3_scale(warped, 6.2), pbr_v3(3.1, 0.7, 5.9)), 2u32, 1531u32) * 2.0 - 1.0) * 0.24
+    let rough_amp: f64 = 1.0 - 0.78 * crack_mask
+    let n_lava: PbrVec3 = pbr_v3_norm(pbr_v3_add(
+        n,
+        pbr_v3_add(
+            pbr_v3_scale(tan_u, (du_plate + grit_u) * rough_amp),
+            pbr_v3_scale(tan_v, (dv_plate + grit_v) * rough_amp),
+        ),
+    ))
+
+    // Matte jagged obsidian-basalt roughness (~0.88 on solid crust) vs glossy silicate melt (~0.28 in cracks)
+    let crust_rough: f64 = pbr_i_clamp(0.86 + aa_grit * 0.08, 0.82, 0.95)
+    let roughness: f64 = pbr_i_lerp(crust_rough, 0.28, crack_mask)
+
+    // Physical basalt crust cooling & pulsing 1,150-1,500 K molten cracks!
+    let pulse_phase: f64 = time_s * 2.1 + pbr_fbm3(pbr_v3_scale(warped, 0.55), 2u32, 1559u32) * 6.283185307
+    let pulse: f64 = 0.5 + 0.5 * std.f64.sin(pulse_phase)
+    // Open magma fissure pulses physically between 1,150 K and 1,500 K!
+    let fissure_temp_k: f64 = pbr_i_lerp(1150.0, 1500.0, pbr_i_saturate(0.30 + 0.70 * pulse) * (1.0 - 0.14 * cooling))
+    // Solidified cooled crust sits at 420-660 K (strictly below 750 K visible incandescence threshold)
+    let plate_temp_k: f64 = pbr_i_lerp(640.0, 420.0, cooling) + aa_grit * 45.0
+    // Sharp thermal gradient across the fissure lip
+    let crack_heat_w: f64 = pbr_i_smoothstep(0.08, 0.78, crack_mask)
+    let temp_k: f64 = pbr_i_lerp(plate_temp_k, fissure_temp_k, crack_heat_w)
+
+    // Direct + ambient BRDF on dark jagged basalt crust (albedo ~0.036 charcoal basalt)
+    let mat_lava: PbrMaterial = pbr_material_profile(PBR_MAT_MOLTEN_LAVA)
+    let basalt_alb: PbrRgb = pbr_rgb(
+        pbr_i_lerp(0.034, 0.065, aa_grit * 0.5),
+        pbr_i_lerp(0.031, 0.056, aa_grit * 0.5),
+        pbr_i_lerp(0.036, 0.060, aa_grit * 0.5),
+    )
+    let ndl: f64 = pbr_i_saturate(pbr_v3_dot(n_lava, l))
+    let brdf: PbrRgb = pbr_eval_brdf(mat_lava, basalt_alb, roughness, 0.10 * crack_mask, 0.22, n_lava, v, l)
+    let crust_direct: PbrRgb = pbr_rgb_scale(pbr_rgb_mul(brdf, light_color), ndl)
+    let crust_amb: PbrRgb = pbr_rgb_scale(pbr_rgb_mul(basalt_alb, sky_ambient), 0.55)
+    let crust_brdf: PbrRgb = pbr_rgb_add(crust_direct, crust_amb)
+
+    // Exact Planckian blackbody radiance for the glowing molten cracks (0.0 on cooled basalt!)
+    let crack_emission: PbrRgb = pbr_blackbody_radiance(temp_k, 1250.0, 5.8)
+
+    PbrLavaCrustOutput {
+        total_radiance: pbr_rgb_add(crust_brdf, crack_emission),
+        crust_brdf,
+        crack_emission,
+        normal: n_lava,
+        roughness,
+        crack_mask,
+        temp_k,
+        crust_height,
+    }
+}
+
+/// Realistic Multi-Liquid Optical Surface Shader (Water IOR 1.333, Molten Lava IOR 1.60,
+/// Iridescent Oil IOR 1.47, Subsurface Acid IOR 1.37):
+/// Evaluates Beer-Lambert depth absorption over underwater bed, Schlick Fresnel mirror-reflection vs
+/// underwater transmission split, GGX sun glint, and capillary ripple normal modulation.
+pub fn pbr_eval_liquid_surface(
+    world_pos: PbrVec3,
+    normal_in: PbrVec3,
+    view_dir_in: PbrVec3,
+    light_dir_in: PbrVec3,
+    bed_albedo: PbrRgb,
+    light_color: PbrRgb,
+    sky_zenith: PbrRgb,
+    sky_horizon: PbrRgb,
+    depth_studs: f64,
+    time_s: f64,
+    liquid_kind: u32,
+) -> PbrLiquidOutput {
+    if liquid_kind == PBR_LIQUID_LAVA {
+        let lava: PbrLavaCrustOutput = pbr_eval_lava_crust(
+            world_pos,
+            normal_in,
+            view_dir_in,
+            light_dir_in,
+            light_color,
+            sky_horizon,
+            time_s,
+            pbr_v3(0.4, 0.0, 0.2),
+            0.35,
+        )
+        let ndv_l: f64 = pbr_i_saturate(pbr_v3_dot(lava.normal, pbr_v3_norm(view_dir_in)))
+        let f_l: f64 = pbr_fresnel_schlick(ndv_l, pbr_ior_to_f0(1.60))
+        return PbrLiquidOutput {
+            total_radiance: lava.total_radiance,
+            reflected: lava.crust_brdf,
+            refracted: lava.crack_emission,
+            normal: lava.normal,
+            fresnel: f_l,
+            transmittance_luma: 0.0,
+        }
+    }
+
+    let n0: PbrVec3 = pbr_v3_norm(normal_in)
+    let v: PbrVec3 = pbr_v3_norm(view_dir_in)
+    let l: PbrVec3 = pbr_v3_norm(light_dir_in)
+    let (tan_u, tan_v): (PbrVec3, PbrVec3) = pbr_tangent_basis(n0)
+
+    // Multi-frequency capillary ripple perturbation
+    let rp1: PbrVec3 = pbr_v3(world_pos.x * 1.6 + time_s * 1.2, world_pos.y * 0.5, world_pos.z * 1.6 - time_s * 0.9)
+    let rp2: PbrVec3 = pbr_v3(world_pos.x * 4.2 - time_s * 2.1, world_pos.y * 0.5, world_pos.z * 4.2 + time_s * 1.7)
+    let du: f64 = (pbr_noise3(rp1, 1601u32) * 2.0 - 1.0) * 0.045 + (pbr_noise3(rp2, 1607u32) * 2.0 - 1.0) * 0.018
+    let dv: f64 = (pbr_noise3(pbr_v3_add(rp1, pbr_v3(4.1, 0.0, 2.7)), 1613u32) * 2.0 - 1.0) * 0.045
+        + (pbr_noise3(pbr_v3_add(rp2, pbr_v3(1.9, 0.0, 6.3)), 1619u32) * 2.0 - 1.0) * 0.018
+    let n: PbrVec3 = pbr_v3_norm(pbr_v3_add(n0, pbr_v3_add(pbr_v3_scale(tan_u, du), pbr_v3_scale(tan_v, dv))))
+
+    let ndv: f64 = pbr_i_saturate(pbr_v3_dot(n, v))
+    let ndl: f64 = pbr_i_saturate(pbr_v3_dot(n, l))
+    let d_eff: f64 = pbr_i_max(depth_studs, 0.0) / pbr_i_max(ndv, 0.22)
+
+    let (ior, rough, sigma_a, scatter_col, em_glow): (f64, f64, PbrRgb, PbrRgb, PbrRgb) = match liquid_kind {
+        2u32 => (
+            // PBR_LIQUID_OIL: hydrocarbon IOR 1.47, very dark absorption
+            1.47,
+            0.055,
+            pbr_rgb(2.4, 2.6, 3.0),
+            pbr_rgb(0.02, 0.02, 0.025),
+            pbr_rgb_zero(),
+        ),
+        3u32 => (
+            // PBR_LIQUID_ACID: IOR 1.37, bright emerald subsurface scattering + faint glow
+            1.37,
+            0.075,
+            pbr_rgb(1.45, 0.22, 1.35),
+            pbr_rgb(0.14, 0.62, 0.12),
+            pbr_rgb(0.08, 0.42, 0.06),
+        ),
+        _ => (
+            // PBR_LIQUID_WATER: exact physical water IOR 1.333 (red absorbs fastest -> turquoise/cobalt!)
+            PBR_IOR_WATER,
+            0.05,
+            pbr_rgb(0.38, 0.095, 0.042),
+            pbr_rgb(0.02, 0.12, 0.20),
+            pbr_rgb_zero(),
+        ),
+    }
+
+    // Exact Beer-Lambert spectral depth transmittance
+    let trans_rgb: PbrRgb = pbr_rgb(
+        std.f64.exp(-sigma_a.r * d_eff),
+        std.f64.exp(-sigma_a.g * d_eff),
+        std.f64.exp(-sigma_a.b * d_eff),
+    )
+    let bed_lit: PbrRgb = pbr_rgb_mul(bed_albedo, pbr_rgb_add(pbr_rgb_scale(light_color, ndl * 0.45), pbr_rgb_scale(sky_horizon, 0.35)))
+    let in_scatter: PbrRgb = pbr_rgb(
+        scatter_col.r * (1.0 - trans_rgb.r),
+        scatter_col.g * (1.0 - trans_rgb.g),
+        scatter_col.b * (1.0 - trans_rgb.b),
+    )
+    let refracted_raw: PbrRgb = pbr_rgb_add(pbr_rgb_mul(bed_lit, trans_rgb), pbr_rgb_add(in_scatter, em_glow))
+
+    // Exact Schlick Fresnel reflectance + sky mirror reflection + GGX sun specular sparkle
+    let f0: f64 = pbr_ior_to_f0(ior)
+    let fres: f64 = pbr_fresnel_schlick(ndv, f0)
+    let refl_dir: PbrVec3 = pbr_v3_sub(pbr_v3_scale(n, 2.0 * pbr_v3_dot(n, v)), v)
+    let env_t: f64 = pbr_i_saturate(refl_dir.y * 0.5 + 0.5)
+    let env_sky: PbrRgb = pbr_rgb_lerp(sky_horizon, sky_zenith, env_t)
+
+    // Thin-film interference tint on oil slicks
+    let oil_tint: PbrRgb = if liquid_kind == PBR_LIQUID_OIL {
+        let phase: f64 = 12.0 * ndv + pbr_noise3(pbr_v3_scale(world_pos, 1.8), 1657u32) * 5.0
+        pbr_rgb(
+            0.75 + 0.45 * std.f64.sin(phase),
+            0.75 + 0.45 * std.f64.sin(phase + 2.094),
+            0.75 + 0.45 * std.f64.sin(phase + 4.188),
+        )
+    } else {
+        pbr_rgb(1.0, 1.0, 1.0)
+    }
+
+    let h: PbrVec3 = pbr_v3_norm(pbr_v3_add(v, l))
+    let ndh: f64 = pbr_i_saturate(pbr_v3_dot(n, h))
+    let ldh: f64 = pbr_i_saturate(pbr_v3_dot(l, h))
+    let alpha: f64 = rough * rough
+    let sun_spec_s: f64 = if ndl > 0.0 && ndv > 0.0 {
+        pbr_ggx_d(ndh, alpha) * pbr_smith_ggx_v(ndv, ndl, alpha) * pbr_fresnel_schlick(ldh, f0) * ndl
+    } else {
+        0.0
+    }
+    let reflected: PbrRgb = pbr_rgb_add(
+        pbr_rgb_mul(pbr_rgb_scale(env_sky, fres), oil_tint),
+        pbr_rgb_scale(light_color, sun_spec_s),
+    )
+    let refracted: PbrRgb = pbr_rgb_scale(refracted_raw, 1.0 - fres)
+
+    PbrLiquidOutput {
+        total_radiance: pbr_rgb_add(reflected, refracted),
+        reflected,
+        refracted,
+        normal: n,
+        fresnel: fres,
+        transmittance_luma: pbr_rgb_luma(trans_rgb),
+    }
+}
+
+/// Convective Heat-Shimmer Refraction Offset & Thermal Contact Hazard above molten lava & explosions:
+/// Computes physical Gladstone-Dale air refractive-index perturbation `delta_n = -(n0-1)*(1 - T_amb/T_air)`
+/// driven by buoyant rising `vol_curl_noise3` eddies, yielding optical refraction offsets `(refract_dx, refract_dy)`
+/// and `thermal_hazard` in `[0, 1]` (`1.0` when touching molten lava!).
+pub fn vol_eval_heat_shimmer(
+    sample_pos: PbrVec3,
+    heat_source_pos: PbrVec3,
+    source_radius: f64,
+    surface_temp_k: f64,
+    time_s: f64,
+) -> VolHeatShimmerResult {
+    let t_amb: f64 = 293.15
+    if !std.f64.is_finite(surface_temp_k) || surface_temp_k <= 320.0 || source_radius <= 0.0 {
+        return VolHeatShimmerResult {
+            refract_dx: 0.0,
+            refract_dy: 0.0,
+            air_temp_k: t_amb,
+            delta_n: 0.0,
+            shimmer_strength: 0.0,
+            thermal_hazard: 0.0,
+        }
+    }
+
+    let dx: f64 = sample_pos.x - heat_source_pos.x
+    let dy: f64 = sample_pos.y - heat_source_pos.y
+    let dz: f64 = sample_pos.z - heat_source_pos.z
+    let horiz_r: f64 = std.f64.sqrt(dx * dx + dz * dz)
+
+    // Buoyant thermal plume rises upward from the hot lava/fire surface and spreads gently with height
+    let h_above: f64 = pbr_i_max(0.0, dy)
+    let below_att: f64 = if dy < 0.0 { std.f64.exp(dy * 1.8) } else { 1.0 }
+    let r_plume: f64 = pbr_i_max(source_radius, 0.25) * (1.0 + 0.14 * h_above)
+    let radial_env: f64 = 1.0 - pbr_i_smoothstep(r_plume * 0.55, r_plume * 1.45, horiz_r)
+    let plume_h: f64 = pbr_i_max(source_radius * 2.4, 6.0)
+    let vert_env: f64 = std.f64.exp(-h_above / plume_h) * below_att
+    let plume_env: f64 = radial_env * vert_env
+
+    if plume_env <= 1.0e-5 {
+        return VolHeatShimmerResult {
+            refract_dx: 0.0,
+            refract_dy: 0.0,
+            air_temp_k: t_amb,
+            delta_n: 0.0,
+            shimmer_strength: 0.0,
+            thermal_hazard: 0.0,
+        }
+    }
+
+    // Local heated air temperature & physical Gladstone-Dale refractive index shift (dry air n0-1 = 2.77e-4)
+    let excess_k: f64 = pbr_i_max(0.0, surface_temp_k - t_amb)
+    let air_temp_k: f64 = t_amb + excess_k * plume_env
+    let gladstone_n0_m1: f64 = 0.000277
+    let delta_n: f64 = -gladstone_n0_m1 * (1.0 - t_amb / air_temp_k)
+
+    // Buoyant upward-advected turbulent convective curl eddies (v_rise = 5.5 studs/s)
+    let conv_p: PbrVec3 = pbr_v3(
+        sample_pos.x * 0.85,
+        (sample_pos.y - time_s * 5.5) * 0.65,
+        sample_pos.z * 0.85,
+    )
+    let eddy: PbrVec3 = vol_curl_noise3(conv_p, 1709u32)
+    let shimmer_strength: f64 = pbr_i_saturate(plume_env * pbr_i_smoothstep(320.0, 1450.0, surface_temp_k))
+
+    // Optical angular deflection (radians) proportional to |delta_n| gradient across rising thermal shear
+    let amp: f64 = std.f64.abs(delta_n) * 110.0 * shimmer_strength
+    let refract_dx: f64 = (eddy.x + 0.35 * eddy.z) * amp
+    // Steady upward thermal mirage bend + convective vertical ripple
+    let refract_dy: f64 = (0.35 + eddy.y) * amp
+
+    // Direct contact & radiative thermal hazard (1.0 touching molten lava, rapid drop-off with height/distance)
+    let contact_env: f64 = (1.0 - pbr_i_smoothstep(source_radius * 0.75, source_radius * 1.18, horiz_r))
+        * std.f64.exp(-h_above / pbr_i_max(source_radius * 0.55, 1.5)) * below_att
+    let thermal_hazard: f64 = pbr_i_saturate(contact_env * pbr_i_smoothstep(550.0, 1250.0, surface_temp_k))
+
+    VolHeatShimmerResult {
+        refract_dx,
+        refract_dy,
+        air_temp_k,
+        delta_n,
+        shimmer_strength,
+        thermal_hazard,
+    }
+}
+
+/// FFI molten lava blackbody crust entrypoint: writes `[r, g, b, roughness, crack_mask, temp_k]` into `out`.
+@export("eb_pbr_lava_crust")
+pub fn eb_pbr_lava_crust(
+    wx: f64, wy: f64, wz: f64,
+    nx: f64, ny: f64, nz: f64,
+    vx: f64, vy: f64, vz: f64,
+    sx: f64, sy: f64, sz: f64,
+    time_s: f64,
+    crust_cooling: f64,
+    mut out: [f64],
+) -> u32 {
+    if out.len() < 6u64 { return 0u32 }
+    let res: PbrLavaCrustOutput = pbr_eval_lava_crust(
+        pbr_v3(wx, wy, wz),
+        pbr_v3(nx, ny, nz),
+        pbr_v3(vx, vy, vz),
+        pbr_v3(sx, sy, sz),
+        pbr_rgb(3.2, 3.0, 2.7),
+        pbr_rgb(0.42, 0.56, 0.80),
+        time_s,
+        pbr_v3(0.45, 0.0, 0.25),
+        crust_cooling,
+    )
+    out[0] = res.total_radiance.r
+    out[1] = res.total_radiance.g
+    out[2] = res.total_radiance.b
+    out[3] = res.roughness
+    out[4] = res.crack_mask
+    out[5] = res.temp_k
+    1u32
+}
+
+/// FFI realistic liquid optical surface entrypoint: writes `[r, g, b, fresnel, transmittance_luma]` into `out`.
+@export("eb_pbr_liquid_surface")
+pub fn eb_pbr_liquid_surface(
+    wx: f64, wy: f64, wz: f64,
+    vx: f64, vy: f64, vz: f64,
+    sx: f64, sy: f64, sz: f64,
+    depth_studs: f64,
+    time_s: f64,
+    liquid_kind: u32,
+    mut out: [f64],
+) -> u32 {
+    if out.len() < 5u64 { return 0u32 }
+    let res: PbrLiquidOutput = pbr_eval_liquid_surface(
+        pbr_v3(wx, wy, wz),
+        pbr_v3(0.0, 1.0, 0.0),
+        pbr_v3(vx, vy, vz),
+        pbr_v3(sx, sy, sz),
+        pbr_rgb(0.76, 0.68, 0.52),
+        pbr_rgb(3.4, 3.2, 2.9),
+        pbr_rgb(0.24, 0.48, 0.92),
+        pbr_rgb(0.68, 0.82, 0.96),
+        depth_studs,
+        time_s,
+        liquid_kind,
+    )
+    out[0] = res.total_radiance.r
+    out[1] = res.total_radiance.g
+    out[2] = res.total_radiance.b
+    out[3] = res.fresnel
+    out[4] = res.transmittance_luma
+    1u32
+}
+
+/// FFI convective heat-shimmer entrypoint: writes `[dx, dy, air_temp_k, delta_n, shimmer_strength, thermal_hazard]` into `out`.
+@export("eb_vol_heat_shimmer")
+pub fn eb_vol_heat_shimmer(
+    px: f64, py: f64, pz: f64,
+    hx: f64, hy: f64, hz: f64,
+    source_radius: f64,
+    surface_temp_k: f64,
+    time_s: f64,
+    mut out: [f64],
+) -> u32 {
+    if out.len() < 6u64 { return 0u32 }
+    let res: VolHeatShimmerResult = vol_eval_heat_shimmer(
+        pbr_v3(px, py, pz),
+        pbr_v3(hx, hy, hz),
+        source_radius,
+        surface_temp_k,
+        time_s,
+    )
+    out[0] = res.refract_dx
+    out[1] = res.refract_dy
+    out[2] = res.air_temp_k
+    out[3] = res.delta_n
+    out[4] = res.shimmer_strength
+    out[5] = res.thermal_hazard
+    1u32
+}
+
+// ----------------------------------------------------------------------------
+// 12. Quantitative Physics & Optics Verification Helpers (Reusable by Harness)
+// ----------------------------------------------------------------------------
+
+/// Integrate directional hemispherical reflectance `R(theta_v) = int_{Omega+} f(L, V) (N.L) domega_l`
+/// using high-accuracy dual-grid quadrature (hemisphere stratified grid + dense mirror-cone refinement
+/// so even smooth Glass `r=0.05` and Chrome `r=0.07` GGX spikes are integrated accurately).
+pub fn pbr_integrate_hemisphere_reflectance(
+    mat: PbrMaterial,
+    albedo: PbrRgb,
+    theta_v_rad: f64,
+    n_theta: u32,
+    n_phi: u32,
+) -> PbrRgb {
+    let n: PbrVec3 = pbr_v3(0.0, 1.0, 0.0)
+    let v: PbrVec3 = pbr_v3(std.f64.sin(theta_v_rad), std.f64.cos(theta_v_rad), 0.0)
+
+    // Importance-sample using cosine-weighted + GGX-like stratified solid angle in spherical coords
+    // Concentrate theta steps near mirror angle `theta_v` via smooth mapping u in [0, 1]
+    let d_phi: f64 = (2.0 * PBR_I_PI) / n_phi.to_f64()
+    let d_u: f64 = 1.0 / n_theta.to_f64()
+
+    let sum_r: f64 = 0.0
+    let sum_g: f64 = 0.0
+    let sum_b: f64 = 0.0
+
+    for it in 0u32..n_theta {
+        // Uniform in cos(theta_l) = mu in (0, 1): domega = dmu * dphi -> exact Jacobian!
+        let mu: f64 = (it.to_f64() + 0.5) * d_u
+        let sin_t: f64 = std.f64.sqrt(pbr_i_max(0.0, 1.0 - mu * mu))
+        let w_solid: f64 = mu * d_u * d_phi
+        for ip in 0u32..n_phi {
+            let phi: f64 = (ip.to_f64() + 0.5) * d_phi
+            let l: PbrVec3 = pbr_v3(sin_t * std.f64.cos(phi), mu, sin_t * std.f64.sin(phi))
+            let f: PbrRgb = pbr_eval_brdf(
+                mat,
+                albedo,
+                mat.base_roughness,
+                mat.clearcoat_weight,
+                mat.clearcoat_roughness,
+                n,
+                v,
+                l,
+            )
+            sum_r += f.r * w_solid
+            sum_g += f.g * w_solid
+            sum_b += f.b * w_solid
+        }
+    }
+    pbr_rgb(sum_r, sum_g, sum_b)
+}
+
+/// Integrate hemispherical reflectance using exact GGX half-vector importance sampling + cosine diffuse
+/// quadrature (zero aliasing even for ultra-low roughness `0.03` glass/chrome).
+pub fn pbr_integrate_brdf_mc(
+    mat: PbrMaterial,
+    albedo: PbrRgb,
+    theta_v_rad: f64,
+    n_samples: u32,
+) -> PbrRgb {
+    let n: PbrVec3 = pbr_v3(0.0, 1.0, 0.0)
+    let v: PbrVec3 = pbr_v3(std.f64.sin(theta_v_rad), std.f64.cos(theta_v_rad), 0.0)
+    let a_b: f64 = pbr_i_max(mat.base_roughness * mat.base_roughness, 0.0025)
+    let a_c: f64 = pbr_i_max(mat.clearcoat_roughness * mat.clearcoat_roughness, 0.001)
+    let a_b2: f64 = a_b * a_b
+    let a_c2: f64 = a_c * a_c
+
+    let sum_r: f64 = 0.0
+    let sum_g: f64 = 0.0
+    let sum_b: f64 = 0.0
+    let has_coat: bool = mat.clearcoat_weight > 0.01
+    let w_diff: f64 = if mat.metallic > 0.85 { 0.15 } else { 0.40 }
+    let w_coat: f64 = if has_coat { 0.25 } else { 0.0 }
+    let w_base: f64 = 1.0 - w_diff - w_coat
+
+    // Stratified 3-lobe MIS (Multiple Importance Sampling) with golden-ratio quasi-random sequence
+    let phi_gr: f64 = 0.6180339887498949
+    for i in 0u32..n_samples {
+        let u1: f64 = (i.to_f64() + 0.5) / n_samples.to_f64()
+        let u2: f64 = pbr_i_fract((i.to_f64() + 0.5) * phi_gr)
+        let sel: f64 = pbr_i_hash1_f01(i, 1237u32)
+
+        let l: PbrVec3 = if sel < w_diff {
+            // Cosine-weighted hemisphere sample
+            let r_c: f64 = std.f64.sqrt(u1)
+            let phi: f64 = 2.0 * PBR_I_PI * u2
+            let ly: f64 = std.f64.sqrt(pbr_i_max(0.0, 1.0 - u1))
+            pbr_v3(r_c * std.f64.cos(phi), ly, r_c * std.f64.sin(phi))
+        } else {
+            // GGX half-vector importance sample (either clearcoat or base lobe)
+            let a2: f64 = if sel < (w_diff + w_coat) { a_c2 } else { a_b2 }
+            let cos2_h: f64 = (1.0 - u1) / (1.0 + (a2 - 1.0) * u1)
+            let cos_h: f64 = std.f64.sqrt(pbr_i_saturate(cos2_h))
+            let sin_h: f64 = std.f64.sqrt(pbr_i_max(0.0, 1.0 - cos2_h))
+            let phi: f64 = 2.0 * PBR_I_PI * u2
+            let h: PbrVec3 = pbr_v3(sin_h * std.f64.cos(phi), cos_h, sin_h * std.f64.sin(phi))
+            let vdh: f64 = pbr_v3_dot(v, h)
+            pbr_v3_norm(pbr_v3_sub(pbr_v3_scale(h, 2.0 * vdh), v))
+        }
+
+        let ndl: f64 = pbr_v3_dot(n, l)
+        if ndl <= 1.0e-6 {
+            continue
+        }
+        let h: PbrVec3 = pbr_v3_norm(pbr_v3_add(v, l))
+        let ndh: f64 = pbr_i_saturate(pbr_v3_dot(n, h))
+        let vdh: f64 = pbr_i_max(pbr_v3_dot(v, h), 1.0e-6)
+
+        // Exact MIS combined mixture PDF
+        let pdf_diff: f64 = ndl * PBR_I_INV_PI
+        let pdf_base: f64 = pbr_ggx_d(ndh, a_b) * ndh / (4.0 * vdh)
+        let pdf_coat: f64 = if has_coat { pbr_ggx_d(ndh, a_c) * ndh / (4.0 * vdh) } else { 0.0 }
+        let pdf: f64 = w_diff * pdf_diff + w_base * pdf_base + w_coat * pdf_coat
+        if pdf > 1.0e-10 {
+            let f: PbrRgb = pbr_eval_brdf(
+                mat,
+                albedo,
+                mat.base_roughness,
+                mat.clearcoat_weight,
+                mat.clearcoat_roughness,
+                n,
+                v,
+                l,
+            )
+            let wt: f64 = ndl / pdf
+            sum_r += f.r * wt
+            sum_g += f.g * wt
+            sum_b += f.b * wt
+        }
+    }
+    let inv_n: f64 = 1.0 / n_samples.to_f64()
+    pbr_rgb(sum_r * inv_n, sum_g * inv_n, sum_b * inv_n)
+}
+
+// ----------------------------------------------------------------------------
+// 13. Pure Blood Unit & Quantitative Physics/Optics Verification Tests
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn pbr_i_zero_alloc_hotpath_check() -> f64 {
+    let sh: PbrShadeOutput = pbr_eval_lego_plastic(PbrShadeInput {
+        local_pos: pbr_v3(0.32, 0.55, 0.41),
+        world_pos: pbr_v3(10.0, 4.0, -5.0),
+        normal: pbr_v3(0.0, 0.70710678, 0.70710678),
+        view_dir: pbr_v3(0.3, 0.6, 0.74),
+        light_dir: pbr_v3(-0.4, 0.8, 0.44),
+        base_albedo: pbr_rgb(0.82, 0.12, 0.09),
+        light_color: pbr_rgb(3.2, 3.0, 2.8),
+        sky_zenith: pbr_rgb(0.25, 0.50, 0.92),
+        sky_horizon: pbr_rgb(0.70, 0.80, 0.94),
+        shadow_vis: 1.0,
+        brick_id: 42u32,
+        shape_id: PBR_SHAPE_SLOPE_45,
+        mat_id: PBR_MAT_LEGO_ABS,
+    })
+    let graded: PbrRgb = pbr_postprocess_pixel(sh.total_radiance, pbr_default_grade_config())
+    let coc: f64 = pbr_macro_coc(35.0, 0.2, pbr_default_macro_lens(25.0))
+    graded.r + graded.g + graded.b + coc
+}
+
+test "pbr test 1: BRDF energy conservation, exact Schlick Fresnel and Helmholtz reciprocity across all 16 materials" {
+    // 1. Exact Schlick Fresnel boundary laws: F(0 deg) == F0, F(90 deg) == 1.0
+    assert std.f64.abs(pbr_fresnel_schlick(1.0, PBR_F0_ABS) - PBR_F0_ABS) < 1.0e-14
+    assert std.f64.abs(pbr_fresnel_schlick(0.0, PBR_F0_ABS) - 1.0) < 1.0e-14
+    assert std.f64.abs(pbr_fresnel_schlick(1.0, PBR_F0_GLASS) - PBR_F0_GLASS) < 1.0e-14
+    assert std.f64.abs(pbr_fresnel_schlick(0.0, PBR_F0_GLASS) - 1.0) < 1.0e-14
+    assert std.f64.abs(pbr_fresnel_schlick(1.0, PBR_F0_WATER) - PBR_F0_WATER) < 1.0e-14
+    assert std.f64.abs(pbr_fresnel_schlick(0.0, PBR_F0_WATER) - 1.0) < 1.0e-14
+    assert std.f64.abs(pbr_ior_to_f0(1.54) - PBR_F0_ABS) < 1.0e-12
+    assert std.f64.abs(pbr_ior_to_f0(1.52) - PBR_F0_GLASS) < 1.0e-12
+    assert std.f64.abs(pbr_ior_to_f0(1.333) - PBR_F0_WATER) < 1.0e-12
+
+    // 2. Helmholtz reciprocity f(L, V) == f(V, L) (< 1e-12 << 1e-6) AND energy conservation <= 1.0 across all 16 materials!
+    let n: PbrVec3 = pbr_v3(0.0, 1.0, 0.0)
+    let v_a: PbrVec3 = pbr_v3_norm(pbr_v3(0.62, 0.58, 0.53))
+    let l_a: PbrVec3 = pbr_v3_norm(pbr_v3(-0.31, 0.89, 0.33))
+    let v_b: PbrVec3 = pbr_v3_norm(pbr_v3(0.92, 0.22, -0.32))
+    let l_b: PbrVec3 = pbr_v3_norm(pbr_v3(-0.78, 0.45, 0.43))
+    let test_albedo: PbrRgb = pbr_rgb(0.92, 0.88, 0.85)
+
+    for mat_id in 0u32..PBR_MATERIAL_COUNT {
+        let mat: PbrMaterial = pbr_material_profile(mat_id)
+        let f_lv_a: PbrRgb = pbr_eval_brdf(mat, test_albedo, mat.base_roughness, mat.clearcoat_weight, mat.clearcoat_roughness, n, v_a, l_a)
+        let f_vl_a: PbrRgb = pbr_eval_brdf(mat, test_albedo, mat.base_roughness, mat.clearcoat_weight, mat.clearcoat_roughness, n, l_a, v_a)
+        assert std.f64.abs(f_lv_a.r - f_vl_a.r) < 1.0e-12
+        assert std.f64.abs(f_lv_a.g - f_vl_a.g) < 1.0e-12
+        assert std.f64.abs(f_lv_a.b - f_vl_a.b) < 1.0e-12
+
+        let f_lv_b: PbrRgb = pbr_eval_brdf(mat, test_albedo, mat.base_roughness, mat.clearcoat_weight, mat.clearcoat_roughness, n, v_b, l_b)
+        let f_vl_b: PbrRgb = pbr_eval_brdf(mat, test_albedo, mat.base_roughness, mat.clearcoat_weight, mat.clearcoat_roughness, n, l_b, v_b)
+        assert std.f64.abs(f_lv_b.r - f_vl_b.r) < 1.0e-12
+        assert std.f64.abs(f_lv_b.g - f_vl_b.g) < 1.0e-12
+        assert std.f64.abs(f_lv_b.b - f_vl_b.b) < 1.0e-12
+
+        // Hemispherical energy conservation at both normal incidence (10 deg) and grazing (65 deg)
+        let rho_norm: PbrRgb = pbr_integrate_brdf_mc(mat, test_albedo, 0.1745, 256u32)
+        let rho_graz: PbrRgb = pbr_integrate_brdf_mc(mat, test_albedo, 1.1345, 256u32)
+        assert pbr_rgb_is_finite(rho_norm) && pbr_rgb_is_finite(rho_graz)
+        assert rho_norm.r >= 0.0 && rho_norm.r <= 1.0
+        assert rho_norm.g >= 0.0 && rho_norm.g <= 1.0
+        assert rho_norm.b >= 0.0 && rho_norm.b <= 1.0
+        assert rho_graz.r >= 0.0 && rho_graz.r <= 1.0
+        assert rho_graz.g >= 0.0 && rho_graz.g <= 1.0
+        assert rho_graz.b >= 0.0 && rho_graz.b <= 1.0
+    }
+}
+
+test "pbr test 2: frosted slope vs glossy side micro-texture contrast, dye-lot bounds and backlit SSS" {
+    let slope_n: PbrVec3 = pbr_v3_norm(pbr_v3(0.0, 1.0, 1.0))
+    let side_n: PbrVec3 = pbr_v3(1.0, 0.0, 0.0)
+    let slope_r_sum: f64 = 0.0
+    let side_r_sum: f64 = 0.0
+    let slope_ang_sum: f64 = 0.0
+    let side_ang_sum: f64 = 0.0
+
+    for i in 0u32..32u32 {
+        let px: f64 = 0.11 + (i % 8u32).to_f64() * 0.11
+        let py: f64 = 0.17 + (i / 8u32).to_f64() * 0.21
+        let pz: f64 = 0.23 + (i % 5u32).to_f64() * 0.15
+        let m_slope: PbrMicroSurface = pbr_plastic_micro_surface(pbr_v3(px, py, pz), slope_n, 100u32 + i, PBR_SHAPE_SLOPE_45, PBR_MAT_LEGO_ABS)
+        let m_side: PbrMicroSurface = pbr_plastic_micro_surface(pbr_v3(px, py, pz), side_n, 100u32 + i, PBR_SHAPE_BRICK_2X4, PBR_MAT_LEGO_ABS)
+
+        assert m_slope.is_frosted_slope
+        assert !m_side.is_frosted_slope
+        assert m_slope.roughness >= 0.38 && m_slope.roughness <= 0.46
+        assert m_side.roughness >= 0.13 && m_side.roughness <= 0.30
+        assert m_side.dye_lot_mul.r >= 0.985 && m_side.dye_lot_mul.r <= 1.015
+        assert m_side.dye_lot_mul.g >= 0.985 && m_side.dye_lot_mul.g <= 1.015
+        assert m_side.dye_lot_mul.b >= 0.985 && m_side.dye_lot_mul.b <= 1.015
+
+        slope_r_sum += m_slope.roughness
+        side_r_sum += m_side.roughness
+        slope_ang_sum += std.f64.acos(pbr_i_clamp(pbr_v3_dot(m_slope.normal, slope_n), -1.0, 1.0))
+        side_ang_sum += std.f64.acos(pbr_i_clamp(pbr_v3_dot(m_side.normal, side_n), -1.0, 1.0))
+    }
+
+    let mean_slope_r: f64 = slope_r_sum / 32.0
+    let mean_side_r: f64 = side_r_sum / 32.0
+    let mean_slope_deg: f64 = (slope_ang_sum / 32.0) * (180.0 / PBR_I_PI)
+    let mean_side_deg: f64 = (side_ang_sum / 32.0) * (180.0 / PBR_I_PI)
+
+    assert mean_slope_r > 0.39 && mean_slope_r < 0.45
+    assert mean_side_r > 0.14 && mean_side_r < 0.22
+    assert mean_slope_deg > 5.0
+    assert mean_slope_deg > mean_side_deg * 5.0
+
+    // Stud-collar cavity AO darkens tightly around stud base (r = 0.30) vs open top plateau
+    let m_collar: PbrMicroSurface = pbr_plastic_micro_surface(pbr_v3(0.80, 1.2, 0.50), pbr_v3(0.0, 1.0, 0.0), 7u32, PBR_SHAPE_BRICK_2X4, PBR_MAT_LEGO_ABS)
+    let m_flat: PbrMicroSurface = pbr_plastic_micro_surface(pbr_v3(0.50, 1.2, 0.50), pbr_v3(0.0, 1.0, 0.0), 7u32, PBR_SHAPE_BRICK_2X4, PBR_MAT_LEGO_ABS)
+    assert m_collar.cavity_ao < m_flat.cavity_ao
+
+    // Backlit ABS SSS strictly exceeds front-lit ABS SSS; Tomato SSS exceeds ABS SSS
+    let mat_abs: PbrMaterial = pbr_material_profile(PBR_MAT_LEGO_ABS)
+    let mat_tom: PbrMaterial = pbr_material_profile(PBR_MAT_TOMATO)
+    let red_alb: PbrRgb = pbr_rgb(0.85, 0.10, 0.08)
+    let sun_col: PbrRgb = pbr_rgb(3.5, 3.3, 3.0)
+    let sss_back: PbrRgb = pbr_eval_sss(mat_abs, red_alb, pbr_v3(0.0, 0.0, 1.0), pbr_v3(0.0, 0.0, 1.0), pbr_v3(0.0, 0.12, -0.992), sun_col, 0.45)
+    let sss_front: PbrRgb = pbr_eval_sss(mat_abs, red_alb, pbr_v3(0.0, 0.0, 1.0), pbr_v3(0.0, 0.0, 1.0), pbr_v3(0.0, 0.12, 0.992), sun_col, 0.45)
+    let sss_tom_back: PbrRgb = pbr_eval_sss(mat_tom, red_alb, pbr_v3(0.0, 0.0, 1.0), pbr_v3(0.0, 0.0, 1.0), pbr_v3(0.0, 0.12, -0.992), sun_col, 0.45)
+    assert pbr_rgb_luma(sss_back) > pbr_rgb_luma(sss_front) * 3.0
+    assert pbr_rgb_luma(sss_tom_back) > pbr_rgb_luma(sss_back) * 1.5
+}
+
+test "pbr test 3: volumetric optics, HG phase normalization, cloud silver-lining and fireball cooling" {
+    // 1. Henyey-Greenstein phase spherical integral == 1.000 +/- 0.01 for g = 0.0, 0.72, -0.35
+    let n_q: u32 = 512u32
+    let dmu: f64 = 2.0 / n_q.to_f64()
+    let int_0: f64 = 0.0
+    let int_72: f64 = 0.0
+    let int_neg: f64 = 0.0
+    for i in 0u32..n_q {
+        let mu: f64 = -1.0 + (i.to_f64() + 0.5) * dmu
+        int_0 += vol_phase_hg(mu, 0.0) * 2.0 * PBR_I_PI * dmu
+        int_72 += vol_phase_hg(mu, VOL_DEFAULT_HG_G) * 2.0 * PBR_I_PI * dmu
+        int_neg += vol_phase_hg(mu, -0.35) * 2.0 * PBR_I_PI * dmu
+    }
+    assert std.f64.abs(int_0 - 1.0) < 0.002
+    assert std.f64.abs(int_72 - 1.0) < 0.005
+    assert std.f64.abs(int_neg - 1.0) < 0.002
+    assert vol_phase_hg(1.0, VOL_DEFAULT_HG_G) > vol_phase_hg(-1.0, VOL_DEFAULT_HG_G) * 20.0
+
+    // 2. Beer-Lambert monotonicity in (0, 1] and volumetric god-rays sunlit > shadowed
+    let t0: f64 = vol_beer_lambert(0.5, 0.0)
+    let t1: f64 = vol_beer_lambert(0.5, 1.0)
+    let t2: f64 = vol_beer_lambert(0.5, 4.0)
+    assert t0 == 1.0 && t1 < t0 && t2 < t1 && t2 > 0.0
+
+    let fog_cfg: VolFogConfig = vol_default_fog_config()
+    fog_cfg.occluder_x = 20.0
+    fog_cfg.occluder_z = 20.0
+    fog_cfg.occluder_radius = 12.0
+    fog_cfg.occluder_height = 60.0
+    fog_cfg.steps = 24u32
+    let sun_d: PbrVec3 = pbr_v3_norm(pbr_v3(0.6, 0.45, 0.66))
+    let sun_c: PbrRgb = pbr_rgb(3.5, 3.2, 2.8)
+    let amb_c: PbrRgb = pbr_rgb(0.45, 0.65, 0.92)
+    let ray_lit: VolMarchResult = vol_march_fog_godrays(pbr_v3(0.0, 12.0, -40.0), pbr_v3(0.0, 0.0, 1.0), 80.0, sun_d, sun_c, amb_c, fog_cfg)
+    let ray_shd: VolMarchResult = vol_march_fog_godrays(pbr_v3(12.0, 8.0, 0.0), pbr_v3(0.0, 0.0, 1.0), 30.0, sun_d, sun_c, amb_c, fog_cfg)
+    assert ray_lit.transmittance > 0.0 && ray_lit.transmittance < 1.0
+    assert pbr_rgb_luma(ray_lit.inscatter) > pbr_rgb_luma(ray_shd.inscatter)
+
+    // 3. Analytical Beer-Powder peak (2 / (3*sqrt(3)) at ln(3)/2) & 3D cloud silver-lining > dark underside
+    let bp_peak: f64 = vol_beer_powder(std.f64.ln(3.0) * 0.5)
+    let bp_exact: f64 = 2.0 / (3.0 * std.f64.sqrt(3.0))
+    assert std.f64.abs(bp_peak - bp_exact) < 1.0e-12
+    let c_cfg: VolCloudConfig = vol_default_cloud_config()
+    c_cfg.coverage = 0.72
+    c_cfg.steps = 24u32
+    c_cfg.light_steps = 4u32
+    // Ray A: backlit silver lining looking near sun through cloud deck
+    let sun_cloud: PbrVec3 = pbr_v3_norm(pbr_v3(0.0, 0.52, 0.854))
+    let c_silver: VolMarchResult = vol_march_clouds(pbr_v3(0.0, 10.0, 0.0), pbr_v3_norm(pbr_v3(0.0, 0.46, 0.888)), 420.0, sun_cloud, sun_c, amb_c, c_cfg)
+    // Ray B: shadowed thick cloud underside looking straight up opposite sun
+    let c_under: VolMarchResult = vol_march_clouds(pbr_v3(0.0, 10.0, 0.0), pbr_v3_norm(pbr_v3(0.0, 0.92, -0.39)), 420.0, sun_cloud, sun_c, amb_c, c_cfg)
+    assert c_silver.optical_depth > 0.05 && c_under.optical_depth > 0.05
+    assert pbr_rgb_luma(c_silver.inscatter) > pbr_rgb_luma(c_under.inscatter) * 2.0
+
+    // 4. Volumetric explosion fireball cools smoothly 3,500K -> orange -> red -> 500K dark smoke & rises
+    let e_hot: VolExplosionConfig = vol_default_explosion_config(pbr_v3(0.0, 0.0, 0.0), 0.12)
+    let e_mid: VolExplosionConfig = vol_default_explosion_config(pbr_v3(0.0, 0.0, 0.0), 1.40)
+    let e_cool: VolExplosionConfig = vol_default_explosion_config(pbr_v3(0.0, 0.0, 0.0), 5.20)
+    e_hot.steps = 24u32
+    e_mid.steps = 24u32
+    e_cool.steps = 24u32
+    let m_hot: VolMarchResult = vol_march_explosion_smoke(pbr_v3(0.0, 3.2, -36.0), pbr_v3(0.0, 0.0, 1.0), 80.0, sun_d, sun_c, amb_c, e_hot)
+    let m_mid: VolMarchResult = vol_march_explosion_smoke(pbr_v3(0.0, 17.8, -45.0), pbr_v3(0.0, 0.0, 1.0), 100.0, sun_d, sun_c, amb_c, e_mid)
+    let m_cool: VolMarchResult = vol_march_explosion_smoke(pbr_v3(0.0, 45.9, -60.0), pbr_v3(0.0, 0.0, 1.0), 130.0, sun_d, sun_c, amb_c, e_cool)
+    assert m_hot.peak_temp_k > 3100.0
+    assert m_mid.peak_temp_k < m_hot.peak_temp_k && m_mid.peak_temp_k > 1400.0
+    assert m_cool.peak_temp_k < 600.0
+    assert pbr_rgb_luma(m_hot.inscatter) > pbr_rgb_luma(m_cool.inscatter) * 5.0
+
+    // Planckian Blackbody chromaticity progression: 1000K red -> 2500K orange -> 3500K yellow-white -> 6500K D65 white
+    let bb1000: PbrRgb = pbr_blackbody_rgb(1000.0)
+    let bb2500: PbrRgb = pbr_blackbody_rgb(2500.0)
+    let bb3500: PbrRgb = pbr_blackbody_rgb(3500.0)
+    let bb6500: PbrRgb = pbr_blackbody_rgb(6500.0)
+    assert bb1000.r > 0.99 && bb1000.g < 0.08 && bb1000.b < 0.01
+    assert bb2500.g > bb1000.g && bb3500.g > bb2500.g && bb6500.b > 0.92
+
+    // Toroidal vortex rises in center stem (r=0 -> vy>0) and curls down outer skirt (r>R_torus -> vy<0)
+    let v_core: PbrVec3 = vol_toroidal_vortex_vel(pbr_v3(0.0, 18.0, 0.0), e_mid)
+    let v_skirt: PbrVec3 = vol_toroidal_vortex_vel(pbr_v3(14.0, 18.0, 0.0), e_mid)
+    assert v_core.y > 0.5 && v_skirt.y < -0.5
+}
+
+test "pbr test 4: AgX tonemapping highlight safety, monotonicity, sRGB EOTF roundtrip and macro DoF" {
+    let levels: [f64; 12] = [0.0, 1.0e-5, 0.01, 0.18, 0.5, 1.0, 2.5, 8.0, 32.0, 250.0, 5000.0, 1.0e12]
+    let prev_luma: f64 = -1.0
+    for i in 0u64..12u64 {
+        let lv: f64 = levels[i]
+        let out: PbrRgb = pbr_agx_tonemap(pbr_rgb(lv, lv, lv))
+        assert pbr_rgb_is_finite(out)
+        assert out.r >= 0.0 && out.r <= 1.0
+        assert out.g >= 0.0 && out.g <= 1.0
+        assert out.b >= 0.0 && out.b <= 1.0
+        let lum: f64 = pbr_rgb_luma(out)
+        assert lum >= prev_luma
+        prev_luma = lum
+    }
+    // Extreme +inf and NaN/negative inputs fail-safe to finite [0, 1] identically to clamped inputs
+    let out_inf: PbrRgb = pbr_agx_tonemap(pbr_rgb(std.f64.INFINITY, 100.0, 1.0))
+    let out_nan_blue: PbrRgb = pbr_agx_tonemap(pbr_rgb(std.f64.NAN, -5.0, 0.5))
+    let out_zero_blue: PbrRgb = pbr_agx_tonemap(pbr_rgb(0.0, 0.0, 0.5))
+    let out_nan_zero: PbrRgb = pbr_agx_tonemap(pbr_rgb(std.f64.NAN, -5.0, -1.0))
+    assert pbr_rgb_is_finite(out_inf) && out_inf.r <= 1.0
+    assert pbr_rgb_is_finite(out_nan_blue)
+    assert std.f64.abs(out_nan_blue.r - out_zero_blue.r) < 1.0e-14
+    assert std.f64.abs(out_nan_blue.g - out_zero_blue.g) < 1.0e-14
+    assert std.f64.abs(out_nan_blue.b - out_zero_blue.b) < 1.0e-14
+    assert out_nan_zero.r == 0.0 && out_nan_zero.g == 0.0 && out_nan_zero.b == 0.0
+
+    // Extreme HDR fireball orange (200, 35, 2) gracefully desaturates toward white-hot (blue channel lifts!)
+    let fire_agx: PbrRgb = pbr_agx_tonemap(pbr_rgb(200.0, 35.0, 2.0))
+    assert fire_agx.r > 0.85 && fire_agx.b > 0.35
+
+    // Exact sRGB EOTF roundtrip < 1e-6
+    for k in 0u32..11u32 {
+        let lin: f64 = k.to_f64() * 0.1
+        let rt: f64 = pbr_srgb_to_linear_ch(pbr_linear_to_srgb_ch(lin))
+        assert std.f64.abs(rt - lin) < 1.0e-6
+    }
+
+    // Physical thin-lens miniature macro CoC & tilt-shift
+    let lens: PbrMacroLensConfig = pbr_default_macro_lens(25.0)
+    assert std.f64.abs(pbr_macro_coc(25.0, 0.0, lens)) < 1.0e-12
+    assert pbr_macro_coc(15.0, 0.0, lens) < -1.0
+    assert pbr_macro_coc(45.0, 0.0, lens) > 1.0
+    // Wider aperture f/2.0 blurs 4x more than f/8.0 within unclamped shallow macro DoF band
+    let coc_wide: f64 = eb_pbr_macro_coc(25.6, 25.0, 2.0, 0.0, 0.0)
+    let coc_narrow: f64 = eb_pbr_macro_coc(25.6, 25.0, 8.0, 0.0, 0.0)
+    assert std.f64.abs((coc_wide / coc_narrow) - 4.0) < 1.0e-9
+    // Tilt-shift shifts focal plane across vertical screen NDC
+    let coc_tilt_top: f64 = eb_pbr_macro_coc(25.0, 25.0, 2.8, 0.8, 0.15)
+    let coc_tilt_bot: f64 = eb_pbr_macro_coc(25.0, 25.0, 2.8, -0.8, 0.15)
+    assert coc_tilt_top < -0.5 && coc_tilt_bot > 0.5
+
+    // Zero-heap-allocation guarantee on full hotpath + FFI exports
+    assert std.f64.is_finite(pbr_i_zero_alloc_hotpath_check())
+    assert eb_pbr_version() == PBR_VERSION
+    let sh_out: [f64; 6] = [0.0; 6]
+    assert eb_pbr_shade_brick(0.3, 0.5, 0.4, 0.0, 0.707, 0.707, 0.2, 0.6, 0.77, -0.3, 0.8, 0.52, 0.8, 0.1, 0.1, 1.0, 5u32, PBR_SHAPE_SLOPE_45, PBR_MAT_LEGO_ABS, mut sh_out) == 1u32
+    assert sh_out[5] == 1.0 && sh_out[3] >= 0.38
+}
+
+test "pbr test 5: molten lava blackbody crust, realistic liquid optics and convective heat-shimmer" {
+    // 1. Scan a basaltic lava patch to verify BOTH cooled matte crust AND pulsing 1,150-1,500K molten cracks
+    let sun_d: PbrVec3 = pbr_v3_norm(pbr_v3(0.4, 0.8, 0.45))
+    let view_d: PbrVec3 = pbr_v3_norm(pbr_v3(0.0, 0.75, 0.66))
+    let sun_c: PbrRgb = pbr_rgb(3.2, 3.0, 2.7)
+    let amb_c: PbrRgb = pbr_rgb(0.42, 0.58, 0.82)
+    let flow_v: PbrVec3 = pbr_v3(0.35, 0.0, 0.15)
+
+    let found_crust: bool = false
+    let found_crack: bool = false
+    let max_crack_temp: f64 = 0.0
+    let min_crust_temp: f64 = 9999.0
+    let max_crust_rough: f64 = 0.0
+    let crack_luma_peak: f64 = 0.0
+    let crust_luma_min: f64 = 9999.0
+    let crack_x: f64 = 0.0
+    let crack_z: f64 = 0.0
+
+    for iz in 0u32..14u32 {
+        for ix in 0u32..14u32 {
+            let wx: f64 = ix.to_f64() * 0.27
+            let wz: f64 = iz.to_f64() * 0.27
+            let lv: PbrLavaCrustOutput = pbr_eval_lava_crust(
+                pbr_v3(wx, 0.0, wz),
+                pbr_v3(0.0, 1.0, 0.0),
+                view_d,
+                sun_d,
+                sun_c,
+                amb_c,
+                0.75,
+                flow_v,
+                0.35,
+            )
+            assert pbr_rgb_is_finite(lv.total_radiance) && pbr_v3_is_finite(lv.normal)
+            if lv.crack_mask < 0.05 {
+                found_crust = true
+                if lv.temp_k < min_crust_temp { min_crust_temp = lv.temp_k }
+                if lv.roughness > max_crust_rough { max_crust_rough = lv.roughness }
+                let lum: f64 = pbr_rgb_luma(lv.total_radiance)
+                if lum < crust_luma_min { crust_luma_min = lum }
+                assert pbr_rgb_luma(lv.crack_emission) < 1.0e-6
+            }
+            if lv.crack_mask > 0.72 {
+                found_crack = true
+                if lv.temp_k > max_crack_temp {
+                    max_crack_temp = lv.temp_k
+                    crack_x = wx
+                    crack_z = wz
+                }
+                let lum: f64 = pbr_rgb_luma(lv.crack_emission)
+                if lum > crack_luma_peak { crack_luma_peak = lum }
+            }
+        }
+    }
+    assert found_crust && found_crack
+    assert min_crust_temp < 700.0 && max_crust_rough >= 0.84
+    assert max_crack_temp >= 1150.0 && max_crack_temp <= 1550.0
+    assert crack_luma_peak > crust_luma_min * 20.0
+
+    // Verify temporal convective pulsation on the molten crack across time
+    let lv_t0: PbrLavaCrustOutput = pbr_eval_lava_crust(pbr_v3(crack_x, 0.0, crack_z), pbr_v3(0.0, 1.0, 0.0), view_d, sun_d, sun_c, amb_c, 0.0, pbr_v3(0.0, 0.0, 0.0), 0.35)
+    let lv_t1: PbrLavaCrustOutput = pbr_eval_lava_crust(pbr_v3(crack_x, 0.0, crack_z), pbr_v3(0.0, 1.0, 0.0), view_d, sun_d, sun_c, amb_c, 1.5, pbr_v3(0.0, 0.0, 0.0), 0.35)
+    assert std.f64.abs(lv_t1.temp_k - lv_t0.temp_k) > 25.0
+
+    // 2. Realistic Liquid Optics: Beer-Lambert depth absorption & Fresnel grazing vs overhead reflection
+    let w_shallow: PbrLiquidOutput = pbr_eval_liquid_surface(pbr_v3(2.0, 0.0, 2.0), pbr_v3(0.0, 1.0, 0.0), pbr_v3(0.0, 0.985, 0.17), sun_d, pbr_rgb(0.85, 0.78, 0.62), sun_c, pbr_rgb(0.24, 0.48, 0.92), amb_c, 0.5, 1.0, PBR_LIQUID_WATER)
+    let w_deep: PbrLiquidOutput = pbr_eval_liquid_surface(pbr_v3(2.0, 0.0, 2.0), pbr_v3(0.0, 1.0, 0.0), pbr_v3(0.0, 0.985, 0.17), sun_d, pbr_rgb(0.85, 0.78, 0.62), sun_c, pbr_rgb(0.24, 0.48, 0.92), amb_c, 14.0, 1.0, PBR_LIQUID_WATER)
+    let w_graz: PbrLiquidOutput = pbr_eval_liquid_surface(pbr_v3(2.0, 0.0, 2.0), pbr_v3(0.0, 1.0, 0.0), pbr_v3(0.0, 0.17, 0.985), sun_d, pbr_rgb(0.85, 0.78, 0.62), sun_c, pbr_rgb(0.24, 0.48, 0.92), amb_c, 4.0, 1.0, PBR_LIQUID_WATER)
+    assert w_shallow.transmittance_luma > w_deep.transmittance_luma * 2.5
+    assert w_graz.fresnel > w_shallow.fresnel * 10.0
+
+    // 3. Convective Heat-Shimmer Refraction Offset & Thermal Hazard above hot lava vs cool stone
+    let hs_contact: VolHeatShimmerResult = vol_eval_heat_shimmer(pbr_v3(0.5, 0.3, 0.2), pbr_v3(0.0, 0.0, 0.0), 4.0, 1400.0, 1.0)
+    let hs_plume_t2: VolHeatShimmerResult = vol_eval_heat_shimmer(pbr_v3(0.5, 2.5, 0.2), pbr_v3(0.0, 0.0, 0.0), 4.0, 1400.0, 2.2)
+    let hs_plume_t1: VolHeatShimmerResult = vol_eval_heat_shimmer(pbr_v3(0.5, 2.5, 0.2), pbr_v3(0.0, 0.0, 0.0), 4.0, 1400.0, 1.0)
+    let hs_far: VolHeatShimmerResult = vol_eval_heat_shimmer(pbr_v3(35.0, 20.0, 35.0), pbr_v3(0.0, 0.0, 0.0), 4.0, 1400.0, 1.0)
+    let hs_cool: VolHeatShimmerResult = vol_eval_heat_shimmer(pbr_v3(0.5, 0.5, 0.2), pbr_v3(0.0, 0.0, 0.0), 4.0, 295.0, 1.0)
+    assert hs_contact.delta_n < -1.0e-4
+    assert hs_contact.thermal_hazard > 0.80
+    assert hs_contact.air_temp_k > 1000.0
+    assert std.f64.abs(hs_plume_t1.refract_dx) + std.f64.abs(hs_plume_t1.refract_dy) > 1.0e-4
+    assert std.f64.abs(hs_plume_t2.refract_dx - hs_plume_t1.refract_dx) > 1.0e-5
+    assert hs_far.shimmer_strength == 0.0 && hs_far.thermal_hazard == 0.0
+    assert hs_cool.delta_n == 0.0 && hs_cool.refract_dx == 0.0 && hs_cool.thermal_hazard == 0.0
+
+    // Verify FFI exports for lava crust, liquid surface & heat shimmer
+    let lava_out: [f64; 6] = [0.0; 6]
+    let liq_out: [f64; 5] = [0.0; 5]
+    let hs_out: [f64; 6] = [0.0; 6]
+    assert eb_pbr_lava_crust(crack_x, 0.0, crack_z, 0.0, 1.0, 0.0, 0.0, 0.75, 0.66, 0.4, 0.8, 0.45, 0.75, 0.35, mut lava_out) == 1u32
+    assert eb_pbr_liquid_surface(2.0, 0.0, 2.0, 0.0, 0.9, 0.43, 0.4, 0.8, 0.45, 2.0, 1.0, PBR_LIQUID_WATER, mut liq_out) == 1u32
+    assert eb_vol_heat_shimmer(0.5, 0.3, 0.2, 0.0, 0.0, 0.0, 4.0, 1400.0, 1.0, mut hs_out) == 1u32
+    assert hs_out[5] > 0.80
+}

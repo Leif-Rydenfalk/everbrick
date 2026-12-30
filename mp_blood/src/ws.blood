@@ -1,0 +1,240 @@
+namespace everbrick_mp
+
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+pub const WS_OP_CONT: u8 = 0x0
+pub const WS_OP_TEXT: u8 = 0x1
+pub const WS_OP_BINARY: u8 = 0x2
+pub const WS_OP_CLOSE: u8 = 0x8
+pub const WS_OP_PING: u8 = 0x9
+pub const WS_OP_PONG: u8 = 0xA
+
+pub enum WsParseResult {
+    Incomplete,
+    Frame {
+        opcode: u8,
+        fin: bool,
+        payload: Vec<u8>,
+        consumed: u64,
+    },
+    ProtocolError {
+        close_code: u16,
+        reason: str,
+    },
+}
+
+/// Compute RFC-6455 Sec-WebSocket-Accept = Base64(SHA-1(trim(key) + WS_GUID)).
+pub fn ws_accept_key(client_key: str) -> str {
+    let key = client_key.trim()
+    let raw = std.bytes.Bytes.with_capacity(key.len() + WS_GUID.len())
+    raw.push_str(key)
+    raw.push_str(WS_GUID)
+    let digest = std.crypto.sha1(raw.view_of())
+    std.enc.base64_str(digest, std.enc.Base64.Standard)
+}
+
+/// MAX_FRAME_BYTES limits client input. A room snapshot can combine many inputs.
+priv fn ws_encode_header(opcode: u8, plen: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(0x80u8 | (opcode & 0x0Fu8))
+    if plen < 126 {
+        out.push_byte(plen.to_u8())
+    } else if plen <= 65535 {
+        out.push_byte(126u8)
+        out.push_u16_be(plen.to_u16())
+    } else {
+        out.push_byte(127u8)
+        out.push_u64_be(plen)
+    }
+}
+
+/// Append an unmasked, final server frame. Control frames cannot use extended lengths.
+pub fn ws_encode_frame(opcode: u8, payload: [u8], mut out: std.bytes.Bytes) {
+    if (opcode & 0x08u8) != 0u8 && payload.len > 125 {
+        return
+    }
+    ws_encode_header(opcode, payload.len, mut out)
+    out.push_bytes(payload)
+}
+
+pub fn ws_encode_text(text: str, mut out: std.bytes.Bytes) {
+    ws_encode_header(WS_OP_TEXT, text.len(), mut out)
+    out.push_str(text)
+}
+
+test "ws_server_snapshot_length_boundaries" {
+    let text = ""
+    for _i in 0..4096 {
+        text.push("0123456789abcdef")
+    }
+    let out = std.bytes.Bytes.new()
+    ws_encode_text(text[0..65535], mut out)
+    assert(out.len() == 65535 + 4)
+    assert(out.view_of()[1] == 126u8)
+    assert(out.view_of()[2] == 255u8 && out.view_of()[3] == 255u8)
+
+    out.clear()
+    ws_encode_text(text, mut out)
+    assert(out.len() == 65536 + 10)
+    assert(out.view_of()[1] == 127u8)
+    assert(out.view_of()[7] == 1u8 && out.view_of()[8] == 0u8 && out.view_of()[9] == 0u8)
+
+    // Welcome frames are appended to the upgrade response in the same buffer.
+    out.clear()
+    out.push_str("\r\n\r\n")
+    text.push("!")
+    ws_encode_text(text, mut out)
+    assert(out.len() == 4 + 10 + 65537)
+    let wire = out.view_of()
+    assert(wire[3] == 10u8 && wire[4] == 0x81u8 && wire[5] == 127u8)
+    for i in 6..11 {
+        assert(wire[i] == 0u8)
+    }
+    assert(wire[11] == 1u8 && wire[12] == 0u8 && wire[13] == 1u8)
+    assert(wire[14] == 48u8 && wire[wire.len - 1] == 33u8)
+}
+
+pub fn ws_encode_pong(payload: [u8], mut out: std.bytes.Bytes) {
+    let capped = if payload.len > 125 { payload[0..125] } else { payload }
+    ws_encode_frame(WS_OP_PONG, capped, mut out)
+}
+
+pub fn ws_encode_ping(mut out: std.bytes.Bytes) {
+    let empty: [u8; 0] = []
+    ws_encode_frame(WS_OP_PING, empty, mut out)
+}
+
+pub fn ws_encode_close(code: u16, mut out: std.bytes.Bytes) {
+    let b = std.bytes.Bytes.with_capacity(2)
+    b.push_u16_be(code)
+    ws_encode_frame(WS_OP_CLOSE, b.view_of(), mut out)
+}
+
+/// Build an HTTP 101 Switching Protocols response for a validated RFC-6455 upgrade.
+pub fn ws_build_handshake_response(client_key: str) -> std.bytes.Bytes {
+    let accept = ws_accept_key(client_key)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\n")
+    out.push_str("Upgrade: websocket\r\n")
+    out.push_str("Connection: Upgrade\r\n")
+    out.push_str("Sec-WebSocket-Accept: ")
+    out.push_str(accept)
+    out.push_str("\r\nServer: ")
+    out.push_str(SERVER_BANNER)
+    out.push_str("\r\nX-Everbrick-Engine: ")
+    out.push_str(ENGINE_TAG)
+    out.push_str("\r\n\r\n")
+    out
+}
+
+/// Parse one RFC-6455 client->server WebSocket frame from `buf`.
+/// Strictly fail-closed:
+/// - rejects non-zero RSV bits (1002)
+/// - rejects unmasked client frames per RFC-6455 §5.1 (1002)
+/// - rejects unknown opcodes or fragmented/oversized control frames (1002)
+/// - rejects payload_len > MAX_FRAME_BYTES (1009) immediately before buffering
+/// - zero panics on any arbitrary byte sequence.
+pub fn ws_try_decode_frame(buf: [u8]) -> WsParseResult {
+    let n = buf.len
+    if n < 2 {
+        return .Incomplete
+    }
+    let b0 = buf[0]
+    let b1 = buf[1]
+
+    // RSV1/2/3 must be 0 (no negotiated extensions)
+    if (b0 & 0x70u8) != 0u8 {
+        return .ProtocolError { close_code: 1002, reason: "NonZeroRsvBits" }
+    }
+    let fin = (b0 & 0x80u8) != 0u8
+    let opcode = b0 & 0x0Fu8
+
+    // Valid opcodes: 0, 1, 2, 8, 9, 10
+    if opcode != WS_OP_CONT
+        && opcode != WS_OP_TEXT
+        && opcode != WS_OP_BINARY
+        && opcode != WS_OP_CLOSE
+        && opcode != WS_OP_PING
+        && opcode != WS_OP_PONG
+    {
+        return .ProtocolError { close_code: 1002, reason: "InvalidOpcode" }
+    }
+
+    let is_control = opcode >= 0x8u8
+    if is_control && !fin {
+        return .ProtocolError { close_code: 1002, reason: "FragmentedControlFrame" }
+    }
+
+    // Client->Server frames MUST be masked per RFC-6455 §5.1
+    let masked = (b1 & 0x80u8) != 0u8
+    if !masked {
+        return .ProtocolError { close_code: 1002, reason: "UnmaskedClientFrame" }
+    }
+
+    let len7 = (b1 & 0x7Fu8).to_u64()
+    let pos: u64 = 2
+    let payload_len: u64 = 0
+
+    if len7 < 126 {
+        payload_len = len7
+    } else if len7 == 126 {
+        if n < 4 {
+            return .Incomplete
+        }
+        payload_len = (buf[2].to_u64() << 8) | buf[3].to_u64()
+        pos = 4
+    } else {
+        // 64-bit extended length
+        if n < 10 {
+            return .Incomplete
+        }
+        // RFC 6455 requires MSB = 0; also enforce MAX_FRAME_BYTES immediately
+        if (buf[2] & 0x80u8) != 0u8 {
+            return .ProtocolError { close_code: 1002, reason: "InvalidExtendedLen" }
+        }
+        let hi_nonzero = buf[2] != 0u8 || buf[3] != 0u8 || buf[4] != 0u8 || buf[5] != 0u8
+        if hi_nonzero {
+            return .ProtocolError { close_code: 1009, reason: "FrameTooLarge" }
+        }
+        payload_len = (buf[6].to_u64() << 24)
+            | (buf[7].to_u64() << 16)
+            | (buf[8].to_u64() << 8)
+            | buf[9].to_u64()
+        pos = 10
+    }
+
+    if is_control && payload_len > 125 {
+        return .ProtocolError { close_code: 1002, reason: "OversizedControlFrame" }
+    }
+    if payload_len > MAX_FRAME_BYTES {
+        return .ProtocolError { close_code: 1009, reason: "FrameTooLarge" }
+    }
+
+    let header_len = pos + 4
+    let total_len = header_len + payload_len
+    if n < total_len {
+        return .Incomplete
+    }
+
+    let m0 = buf[pos]
+    let m1 = buf[pos + 1]
+    let m2 = buf[pos + 2]
+    let m3 = buf[pos + 3]
+
+    let payload: Vec<u8> = Vec.with_capacity(payload_len)
+    for i in 0..payload_len {
+        let mask_byte = match i & 3 {
+            0 => m0,
+            1 => m1,
+            2 => m2,
+            _ => m3,
+        }
+        payload.push(buf[header_len + i] ^ mask_byte)
+    }
+
+    .Frame {
+        opcode: opcode,
+        fin: fin,
+        payload: move payload,
+        consumed: total_len,
+    }
+}

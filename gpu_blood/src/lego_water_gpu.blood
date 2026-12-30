@@ -1,0 +1,206 @@
+namespace everbrick_gpu
+
+// Pure Blood 0.0.26 V6 Mass-Conserving Wet/Dry Shallow-Water Ocean + City Flood & Multi-Material Telemetry
+// Grid: 240 x 240 = 57,600 Finite-Volume Wet/Dry SWE cells covering [-192, +192] x [-192, +192] (pitch 1.6 studs)
+// Covers BOTH the entire harbor bay (z < 18) AND Grand Harbor Boulevard (z=34..46) + Central Avenue (z=46..118)
+// + downtown side streets so the mass-conserving tsunami PHYSICALLY OVERTOPS the seawall & FLOODS THE CITY!
+
+pub const WATER_MIN_X: f32  = -192.0f32
+pub const WATER_MIN_Z: f32  = -192.0f32
+pub const WATER_MIN_XZ: f32 = -192.0f32
+pub const WATER_PITCH: f32  = 1.6f32
+
+// Stats SSBO layout (64 x u32 in 256-byte stats_buf):
+//  [0] collisions (this step)
+//  [1] active_dynamic_bricks
+//  [2] water_impacts
+//  [3] nan_count
+//  [4] splash_ring_head (persistent)
+//  [5] active_splashes (all 3D LEGO particles)
+//  [6] surface_tiles
+//  [7] wall_tiles
+//  [8] slopes_1x2
+//  [9] funnel_cells
+// [10] bolt_segments
+// [11] clear_wisps
+// [12] foam_studs
+// [13] off_grid
+// [14] splash_studs
+// [15] reserved
+// [16] total_rendered_opaque
+// [17] total_rendered_translucent
+// [18] standing_intact_bricks
+// [19] rigid_chunk_bricks
+// [20] loose_fracture_bricks
+// [21] broken_clutch_bonds (cumulative)
+// [22] stationary_drift_um (max micron drift among anchored chunks — MUST be 0!)
+// [23] active_chunk_count
+// [24] asteroid_impacted (count of fragment impacts, persistent)
+// [25] impact_pos_x_bits (primary impact, persistent)
+// [26] impact_pos_y_bits (primary impact, persistent)
+// [27] impact_pos_z_bits (primary impact, persistent)
+// [28] impact_time_bits  (primary impact, persistent)
+// [29] tsunami_pulse_cnt (persistent)
+// [30] peak_tsunami_cm   (max water surface elevation eta in cm, per-frame)
+// [31] outer_ocean_tiles (horizon ring count, per-frame)
+// [32] tomato_squished   (MAT_TOMATO bricks deformed under real vertical weight stress!)
+// [33] tomato_burst      (MAT_TOMATO bricks ruptured into persistent pulp studs!)
+// [34] midair_fragments  (Chondrite sub-chunks fractured IN MID-AIR by P_ram > sigma_t!)
+// [35] glass_shattered   (MAT_GLASS skyscraper windows shattered FIRST by Friedlander pressure wave!)
+// [36] swe_water_mass    (exact sum of uint(h * 100.0) across all 57,600 SWE cells!)
+// [37] airborne_mass     (exact sum of airborne water splash stud volumes * 100!)
+// [38] flooded_streets   (count of dry-origin city street cells on z >= 24 with h > 0.08!)
+// [39] max_street_cm     (peak flood depth in cm flowing through downtown city streets!)
+// [40] fire_smoke_bricks (active thermally buoyant 3D LEGO fireball & smoke bricks!)
+// [42] maximum post-projection overlap in studs (positive IEEE float bits)
+// [43..44] detached terrain bricks, peak count of phase-locked gears
+// [45..49] iron event flag, time, x, z, incident speed (last four float bits)
+// [50..51] SWE ticks since impact, reserved water particle cursor
+// [52..54] peak spray, wet street reach and bridge surface in centi-studs
+// [60..61] maximum inland Z for the container ship and tug, in centi-studs
+// [62] fire cursor, [63] sum of part, color and grid pose fingerprints
+// [55..59] jam frame + 1, impact candidate + 1, pyro latch, jam request, dropped draws
+// [41] steel_bent_chunks (MAT_STEEL bridge/crane chunks plastically yielded!)
+
+pub struct GpuTelemetry {
+    pub collisions: u32
+    pub active_bricks: u32
+    pub water_impacts: u32
+    pub nan_count: u32
+    pub active_splashes: u32
+    pub surface_tiles: u32
+    pub wall_tiles: u32
+    pub slopes_1x2: u32
+    pub funnel_cells: u32
+    pub bolt_segments: u32
+    pub clear_wisps: u32
+    pub foam_studs: u32
+    pub off_grid: u32
+    pub splash_studs: u32
+    pub pose_sum: u32
+    pub opaque_drawn: u32
+    pub trans_drawn: u32
+    pub standing_intact: u32
+    pub rigid_chunk_bricks: u32
+    pub loose_bricks: u32
+    pub broken_bonds: u32
+    pub drift_um: u32
+    pub active_chunks: u32
+    pub asteroid_impacted: u32
+    pub peak_tsunami_cm: u32
+    pub outer_ocean_tiles: u32
+    pub tomato_squished: u32
+    pub tomato_burst: u32
+    pub midair_fragments: u32
+    pub glass_shattered: u32
+    pub swe_water_mass: u32
+    pub airborne_mass: u32
+    pub flooded_streets: u32
+    pub max_street_cm: u32
+    pub fire_smoke_bricks: u32
+    pub steel_bent_chunks: u32
+    pub max_pen_studs: f32
+    pub crater_bricks_excavated: u32
+    pub gears_meshed: u32
+    pub iron_impacted: u32
+    pub iron_speed: f32
+    pub splash_peak: f32
+    pub flood_reach: f32
+    pub bridge_peak: f32
+    pub jam_frame_plus_one: u32
+    pub dropped_draws: u32
+    pub ship_z: f32
+    pub tug_z: f32
+}
+
+// Exact lake-at-rest Wet/Dry SWE initial state:
+//   water_state[idx] = vec4(h_depth, hu, hv, foam)
+//   Ocean bay (z_bed < 0): h = -z_bed (surface eta = 0.0 exactly!)
+//   Dry city land / seawall / streets (z_bed >= 0): h = 0.0 (100% dry until tsunami overtops seawall!)
+pub fn build_initial_water_state() -> Vec<f32> {
+    let total: u64 = WATER_CELLS.to_u64() * 4u64
+    let data: Vec<f32> = Vec.filled(total, 0.0f32)
+    for gz in 0u32..WATER_N {
+        let wz: f32 = WATER_MIN_Z + (gz.to_f32() + 0.5f32) * WATER_PITCH
+        for gx in 0u32..WATER_N {
+            let wx: f32 = WATER_MIN_X + (gx.to_f32() + 0.5f32) * WATER_PITCH
+            let z_bed: f32 = ultra_city_terrain_height(wx, wz)
+            let h0: f32 = if z_bed < 0.0f32 { -z_bed } else { 0.0f32 }
+            let shore_foam: f32 = if h0 > 0.05f32 && h0 < 1.6f32 { 0.65f32 } else { 0.0f32 }
+            let base: u64 = (gz.to_u64() * WATER_N.to_u64() + gx.to_u64()) * 4u64
+            data[base + 0u64] = h0
+            data[base + 1u64] = 0.0f32
+            data[base + 2u64] = 0.0f32
+            data[base + 3u64] = shore_foam
+        }
+    }
+    data
+}
+
+// Clean empty 49,152-slot 3D LEGO physical particle pool (zero pre-seeded fake water mass!)
+pub fn build_initial_splash_pool() -> Vec<f32> {
+    let total: u64 = MAX_SPLASH.to_u64() * 16u64
+    Vec.filled(total, 0.0f32)
+}
+
+pub fn read_gpu_telemetry(eng: GpuEngine) -> GpuTelemetry needs { CMem } {
+    let raw: Vec<u32> = Vec.filled(64u64, 0u32)
+    let _ = CMem.copy_raw_to_u32(mut raw, eng.stats_buf.mapped, 256u64)
+    GpuTelemetry {
+        collisions: raw[0u64],
+        active_bricks: raw[1u64],
+        water_impacts: raw[2u64],
+        nan_count: raw[3u64],
+        active_splashes: raw[5u64],
+        surface_tiles: raw[6u64],
+        wall_tiles: raw[7u64],
+        slopes_1x2: raw[8u64],
+        funnel_cells: raw[9u64],
+        bolt_segments: raw[10u64],
+        clear_wisps: raw[11u64],
+        foam_studs: raw[12u64],
+        off_grid: raw[13u64],
+        splash_studs: raw[14u64],
+        pose_sum: raw[63u64],
+        opaque_drawn: raw[16u64],
+        trans_drawn: raw[17u64],
+        standing_intact: raw[18u64],
+        rigid_chunk_bricks: raw[19u64],
+        loose_bricks: raw[20u64],
+        broken_bonds: raw[21u64],
+        drift_um: raw[22u64],
+        active_chunks: raw[23u64],
+        asteroid_impacted: raw[24u64],
+        peak_tsunami_cm: raw[30u64],
+        outer_ocean_tiles: raw[31u64],
+        tomato_squished: raw[32u64],
+        tomato_burst: raw[33u64],
+        midair_fragments: raw[34u64],
+        glass_shattered: raw[35u64],
+        swe_water_mass: raw[36u64],
+        airborne_mass: raw[37u64],
+        flooded_streets: raw[38u64],
+        max_street_cm: raw[39u64],
+        fire_smoke_bricks: raw[40u64],
+        steel_bent_chunks: raw[41u64],
+        max_pen_studs: std.f32.from_bits(raw[42u64]),
+        crater_bricks_excavated: raw[43u64],
+        gears_meshed: raw[44u64],
+        iron_impacted: raw[45u64],
+        iron_speed: std.f32.from_bits(raw[49u64]),
+        splash_peak: raw[52u64].to_f32() * 0.01f32,
+        flood_reach: raw[53u64].to_f32() * 0.01f32,
+        bridge_peak: raw[54u64].to_f32() * 0.01f32,
+        jam_frame_plus_one: raw[55u64],
+        dropped_draws: raw[59u64],
+        ship_z: raw[60u64].to_f32() * 0.01f32,
+        tug_z: raw[61u64].to_f32() * 0.01f32,
+    }
+}
+
+pub fn format_water_telemetry(frame: u32, t: GpuTelemetry) -> str {
+    let wave_m: f32 = t.peak_tsunami_cm.to_f32() * 0.01f32
+    let st_m: f32 = t.max_street_cm.to_f32() * 0.01f32
+    let tot_mass: u64 = t.swe_water_mass.to_u64() + t.airborne_mass.to_u64()
+    "F$frame | stand=${t.standing_intact} chk=${t.active_chunks}(${t.rigid_chunk_bricks}b) drift=${t.drift_um}um NaN=${t.nan_count} | V6(pen=${t.max_pen_studs} crater=${t.crater_bricks_excavated} gears=${t.gears_meshed} tom_sq=${t.tomato_squished} tom_brk=${t.tomato_burst} air_frag=${t.midair_fragments} glass=${t.glass_shattered} fire=${t.fire_smoke_bricks} steel=${t.steel_bent_chunks}) | grid(tiles=${t.surface_tiles} walls=${t.wall_tiles} slopes=${t.slopes_1x2} foam=${t.foam_studs} spray=${t.splash_studs} tornado=${t.funnel_cells} bolt=${t.bolt_segments} clear=${t.clear_wisps} bad=${t.off_grid}) SWE(mass=$tot_mass wave=${wave_m} flood_cells=${t.flooded_streets} st_depth=${st_m})"
+}

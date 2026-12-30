@@ -1,0 +1,6 @@
+Package {
+    name: "everbrick_mp"
+    version: "1.0.0"
+    entry: "everbrick_mp.main"
+    caps: [.Net, .Env, .Stdio, .Clock, .Scheduler]
+}

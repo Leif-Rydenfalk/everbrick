@@ -1,0 +1,87 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Everbrick • Offline audio check</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body{max-width:42rem;margin:6vh auto;padding:0 1rem;background:#102237;color:#f8efd9;font:1rem/1.5 system-ui}
+button{background:#8fedd4;border:0;border-radius:.5rem;padding:.8rem 1rem;font:inherit}
+button:disabled{opacity:.55}pre{white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+<h1>Everbrick sound check</h1>
+<p>Listen for the click on the left, the coast and engine, then a blast. After a brief mute, the scene moves indoors. A pair of bricks locks into place before one lifts away.</p>
+<button type="button" disabled id="listen">Play five seconds</button>
+<pre role="status" id="result">Rendering…</pre>
+<script type="module">
+// foreman/win-3939 • render without routing test signals to a user's speakers.
+import {initAudio, fitBrick, play, landscape, setMuted} from '../js/audio.js';
+const display = document.querySelector('#result');
+const rate = 48000;
+const original = window.AudioContext;
+try {
+  const output = new OfflineAudioContext(2,rate*5,rate);
+  window.AudioContext = function() { return output; };
+  initAudio();
+  window.AudioContext = original;
+  // A click has no moving rebounds, so it can test hard-left isolation.
+  play('click',1,-1);
+  const scene = {rig:{ctl:{thr:1}}, speed:24, shore:1, city:.75, cover:0};
+  const events = [
+    [.4, () => landscape(scene)],
+    [1, () => {play('boom'); play('snap'); play('splash');}],
+    [1.5, () => setMuted(true)],
+    [2.4, () => setMuted(false)],
+    [3, () => landscape({...scene,rig:null,cover:1,city:0,shore:0,speed:0})],
+    [4, () => fitBrick(24,true)],
+    [4.6, () => fitBrick(4,false,true)]
+  ];
+  const stops = events.map(([at,act]) => output.suspend(at).then(async () => {
+    try { act(); } finally { await output.resume(); }
+  }));
+  const [data] = await Promise.all([output.startRendering(), ...stops]);
+  function rms(ch,a,b) {
+    const samples = data.getChannelData(ch).subarray(a*rate,b*rate);
+    return Math.sqrt(samples.reduce((sum,v)=>sum+v*v,0)/samples.length);
+  }
+  let peak=0;
+  for (const ch of [0,1]) for (const v of data.getChannelData(ch)) peak=Math.max(peak,Math.abs(v));
+  const left=rms(0,0,.3),right=rms(1,0,.3),coast=rms(0,.6,.95);
+  const blast=rms(0,1,1.3),mute=rms(0,2,2.3),resume=rms(0,2.6,3);
+  const room=rms(0,3.8,3.95);
+  const firstL=rms(0,4,4.03),firstR=rms(1,4,4.03);
+  const secondL=rms(0,4.04,4.07),secondR=rms(1,4.04,4.07);
+  const lift=rms(0,4.6,4.68);
+  const pair=firstL>firstR && secondR>secondL && firstL>room && lift>room;
+  const ok=pair && left>.001 && right<left*.01 && coast>.001 && blast>coast && mute<1e-6 && resume>.001 && peak<1;
+  display.textContent=(ok?'PASS ':'FAIL ')+JSON.stringify({peak,left,right,coast,blast,mute,resume,room,firstL,firstR,secondL,secondR,lift});
+  // Reuse the measured buffer so the listener hears precisely this trial.
+  const listen = document.querySelector('#listen');
+  let player, source;
+  listen.disabled = !ok || !original;
+  listen.onclick = async () => {
+    if (source) { listen.disabled = true; source.stop(); return; }
+    listen.disabled = true;
+    try {
+      player ??= new original();
+      await player.resume();
+      source = player.createBufferSource();
+      source.buffer = data;
+      source.connect(player.destination);
+      source.onended = () => {
+        source.disconnect();
+        source = null;
+        player.suspend().catch(() => {});
+        listen.disabled = false;
+        listen.textContent = 'Play again';
+      };
+      source.start();
+      listen.textContent = 'Stop';
+    } catch (error) {
+      source = null;
+      listen.textContent = 'Retry playback';
+      display.textContent += '\nPlayback failed. ' + error.name;
+    } finally { listen.disabled = false; }
+  };
+} catch(error) {
+  display.textContent='FAIL '+String(error);
+} finally { window.AudioContext=original; }
+</script>

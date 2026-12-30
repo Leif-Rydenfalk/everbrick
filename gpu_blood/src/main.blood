@@ -1,0 +1,1007 @@
+namespace everbrick_gpu
+
+// Everbrick V6. Three 90 Hz rigid substeps per film frame, six split
+// projections per substep, eight alternating 240 Hz SWE passes per frame.
+// The Linux coordinator owns the native build and film run.
+
+pub const TOTAL_FRAMES: u32 = 720u32
+
+@derive(Copy)
+pub struct SceneConfig {
+    pub brick_count: u32
+    pub chunk_count: u32
+    pub static_count: u32
+    pub scene_mode: u32
+    pub has_waterfall: bool
+    pub launch_frame: u32
+    pub ast_vx: f32
+    pub ast_vy: f32
+    pub ast_vz: f32
+    pub shock_energy: f32
+    pub shock_speed: f32
+    pub tsunami_strength: f32
+    pub crater_radius: f32
+    pub sun_x: f32
+    pub sun_y: f32
+    pub sun_z: f32
+}
+
+priv fn vec3_sub(a: [f32], b: [f32]) -> Vec<f32> {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+priv fn vec3_cross(a: [f32], b: [f32]) -> Vec<f32> {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64]
+    ]
+}
+
+priv fn vec3_dot(a: [f32], b: [f32]) -> f32 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+priv fn vec3_norm(a: [f32]) -> Vec<f32> {
+    let l: f32 = std.f32.sqrt(vec3_dot(a, a))
+    let inv: f32 = if l > 0.000001f32 { 1.0f32 / l } else { 1.0f32 }
+    [a[0u64] * inv, a[1u64] * inv, a[2u64] * inv]
+}
+
+priv fn mat4_mul(a: [f32], b: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(16u64, 0.0f32)
+    for col in 0u64..4u64 {
+        for row in 0u64..4u64 {
+            let sum: f32 = 0.0f32
+            for k in 0u64..4u64 {
+                sum += a[k * 4u64 + row] * b[col * 4u64 + k]
+            }
+            out[col * 4u64 + row] = sum
+        }
+    }
+    out
+}
+
+priv fn mat4_invert(m: [f32]) -> Vec<f32> {
+    let inv: Vec<f32> = Vec.filled(16u64, 0.0f32)
+    inv[0u64] = m[5u64] * m[10u64] * m[15u64] - m[5u64] * m[11u64] * m[14u64] - m[9u64] * m[6u64] * m[15u64] + m[9u64] * m[7u64] * m[14u64] + m[13u64] * m[6u64] * m[11u64] - m[13u64] * m[7u64] * m[10u64]
+    inv[4u64] = -m[4u64] * m[10u64] * m[15u64] + m[4u64] * m[11u64] * m[14u64] + m[8u64] * m[6u64] * m[15u64] - m[8u64] * m[7u64] * m[14u64] - m[12u64] * m[6u64] * m[11u64] + m[12u64] * m[7u64] * m[10u64]
+    inv[8u64] = m[4u64] * m[9u64] * m[15u64] - m[4u64] * m[11u64] * m[13u64] - m[8u64] * m[5u64] * m[15u64] + m[8u64] * m[7u64] * m[13u64] + m[12u64] * m[5u64] * m[11u64] - m[12u64] * m[7u64] * m[9u64]
+    inv[12u64] = -m[4u64] * m[9u64] * m[14u64] + m[4u64] * m[10u64] * m[13u64] + m[8u64] * m[5u64] * m[14u64] - m[8u64] * m[6u64] * m[13u64] - m[12u64] * m[5u64] * m[10u64] + m[12u64] * m[6u64] * m[9u64]
+
+    inv[1u64] = -m[1u64] * m[10u64] * m[15u64] + m[1u64] * m[11u64] * m[14u64] + m[9u64] * m[2u64] * m[15u64] - m[9u64] * m[3u64] * m[14u64] - m[13u64] * m[2u64] * m[11u64] + m[13u64] * m[3u64] * m[10u64]
+    inv[5u64] = m[0u64] * m[10u64] * m[15u64] - m[0u64] * m[11u64] * m[14u64] - m[8u64] * m[2u64] * m[15u64] + m[8u64] * m[3u64] * m[14u64] + m[12u64] * m[2u64] * m[11u64] - m[12u64] * m[3u64] * m[10u64]
+    inv[9u64] = -m[0u64] * m[9u64] * m[15u64] + m[0u64] * m[11u64] * m[13u64] + m[8u64] * m[1u64] * m[15u64] - m[8u64] * m[3u64] * m[13u64] - m[12u64] * m[1u64] * m[11u64] + m[12u64] * m[3u64] * m[9u64]
+    inv[13u64] = m[0u64] * m[9u64] * m[14u64] - m[0u64] * m[10u64] * m[13u64] - m[8u64] * m[1u64] * m[14u64] + m[8u64] * m[2u64] * m[13u64] + m[12u64] * m[1u64] * m[10u64] - m[12u64] * m[2u64] * m[9u64]
+
+    inv[2u64] = m[1u64] * m[6u64] * m[15u64] - m[1u64] * m[7u64] * m[14u64] - m[5u64] * m[2u64] * m[15u64] + m[5u64] * m[3u64] * m[14u64] + m[13u64] * m[2u64] * m[7u64] - m[13u64] * m[3u64] * m[6u64]
+    inv[6u64] = -m[0u64] * m[6u64] * m[15u64] + m[0u64] * m[7u64] * m[14u64] + m[4u64] * m[2u64] * m[15u64] - m[4u64] * m[3u64] * m[14u64] - m[12u64] * m[2u64] * m[7u64] + m[12u64] * m[3u64] * m[6u64]
+    inv[10u64] = m[0u64] * m[5u64] * m[15u64] - m[0u64] * m[7u64] * m[13u64] - m[4u64] * m[1u64] * m[15u64] + m[4u64] * m[3u64] * m[13u64] + m[12u64] * m[1u64] * m[7u64] - m[12u64] * m[3u64] * m[5u64]
+    inv[14u64] = -m[0u64] * m[5u64] * m[14u64] + m[0u64] * m[6u64] * m[13u64] + m[4u64] * m[1u64] * m[14u64] - m[4u64] * m[2u64] * m[13u64] - m[12u64] * m[1u64] * m[6u64] + m[12u64] * m[2u64] * m[5u64]
+
+    inv[3u64] = -m[1u64] * m[6u64] * m[11u64] + m[1u64] * m[7u64] * m[10u64] + m[5u64] * m[2u64] * m[11u64] - m[5u64] * m[3u64] * m[10u64] - m[9u64] * m[2u64] * m[7u64] + m[9u64] * m[3u64] * m[6u64]
+    inv[7u64] = m[0u64] * m[6u64] * m[11u64] - m[0u64] * m[7u64] * m[10u64] - m[4u64] * m[2u64] * m[11u64] + m[4u64] * m[3u64] * m[10u64] + m[8u64] * m[2u64] * m[7u64] - m[8u64] * m[3u64] * m[6u64]
+    inv[11u64] = -m[0u64] * m[5u64] * m[11u64] + m[0u64] * m[7u64] * m[9u64] + m[4u64] * m[1u64] * m[11u64] - m[4u64] * m[3u64] * m[9u64] - m[8u64] * m[1u64] * m[7u64] + m[8u64] * m[3u64] * m[5u64]
+    inv[15u64] = m[0u64] * m[5u64] * m[10u64] - m[0u64] * m[6u64] * m[9u64] - m[4u64] * m[1u64] * m[10u64] + m[4u64] * m[2u64] * m[9u64] + m[8u64] * m[1u64] * m[6u64] - m[8u64] * m[2u64] * m[5u64]
+
+    let det: f32 = m[0u64] * inv[0u64] + m[1u64] * inv[4u64] + m[2u64] * inv[8u64] + m[3u64] * inv[12u64]
+    let inv_det: f32 = if std.f32.abs(det) > 0.00000001f32 { 1.0f32 / det } else { 1.0f32 }
+    for i in 0u64..16u64 {
+        inv[i] = inv[i] * inv_det
+    }
+    inv
+}
+
+priv fn mat4_look_at(eye: [f32], target: [f32], up: [f32]) -> Vec<f32> {
+    let f: Vec<f32> = vec3_norm(vec3_sub(target, eye))
+    let s: Vec<f32> = vec3_norm(vec3_cross(f, up))
+    let u: Vec<f32> = vec3_cross(s, f)
+    let m: Vec<f32> = Vec.filled(16u64, 0.0f32)
+    m[0u64] = s[0u64]
+    m[4u64] = s[1u64]
+    m[8u64] = s[2u64]
+    m[12u64] = -vec3_dot(s, eye)
+    m[1u64] = u[0u64]
+    m[5u64] = u[1u64]
+    m[9u64] = u[2u64]
+    m[13u64] = -vec3_dot(u, eye)
+    m[2u64] = -f[0u64]
+    m[6u64] = -f[1u64]
+    m[10u64] = -f[2u64]
+    m[14u64] = vec3_dot(f, eye)
+    m[15u64] = 1.0f32
+    m
+}
+
+priv fn mat4_persp_vk(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Vec<f32> {
+    let f: f32 = 1.0f32 / std.f32.tan(fov_y_rad * 0.5f32)
+    let m: Vec<f32> = Vec.filled(16u64, 0.0f32)
+    m[0u64] = f / aspect
+    m[5u64] = -f
+    m[10u64] = far / (near - far)
+    m[11u64] = -1.0f32
+    m[14u64] = (near * far) / (near - far)
+    m
+}
+
+priv fn mat4_ortho_vk(l: f32, r: f32, b: f32, t: f32, near: f32, far: f32) -> Vec<f32> {
+    let m: Vec<f32> = Vec.filled(16u64, 0.0f32)
+    m[0u64] = 2.0f32 / (r - l)
+    m[5u64] = -2.0f32 / (t - b)
+    m[10u64] = -1.0f32 / (far - near)
+    m[12u64] = -(r + l) / (r - l)
+    m[13u64] = (t + b) / (t - b)
+    m[14u64] = -near / (far - near)
+    m[15u64] = 1.0f32
+    m
+}
+
+priv fn smoothstep_f32(t: f32) -> f32 {
+    let c: f32 = std.f32.clamp(t, 0.0f32, 1.0f32)
+    c * c * (3.0f32 - 2.0f32 * c)
+}
+
+priv fn eval_ultra_camera(cams: [CameraWaypoint], frame: u32, hit_x: f32, hit_z: f32) -> Vec<f32> {
+    let idx: u64 = 0u64
+    for i in 0u64..cams.len() {
+        if frame >= cams[i].start_frame && frame <= cams[i].end_frame {
+            idx = i
+            break
+        }
+    }
+    let span: f32 = std.f32.max((cams[idx].end_frame - cams[idx].start_frame).to_f32(), 1.0f32)
+    let t: f32 = smoothstep_f32((frame - cams[idx].start_frame).to_f32() / span)
+
+    // Retain the gear close-up, twin entry and downtown reverse angle.
+    // These cuts bring the smaller 1x1 parts closer without changing their size.
+    let shot: u32 = cams[idx].shot_id
+    if shot == 1u32 {
+        // Pull back far enough to include the first rows of calm harbor tiles.
+        return [-9.0f32 + 16.0f32 * t, 11.8f32 - 3.0f32 * t, 6.0f32 - 16.0f32 * t,
+                -3.0f32 + 9.0f32 * t, 12.0f32 - 3.6f32 * t, 28.0f32 - 2.0f32 * t,
+                46.0f32, 48.0f32]
+    }
+    if shot == 3u32 {
+        // Track the boulevard funnel and leave the bolt room on its east side.
+        let x: f32 = -35.0f32 + (frame.to_f32() - 188.0f32) * 0.5f32
+        return [x + 37.0f32 - 22.0f32 * t, 24.0f32 - 6.0f32 * t, -95.0f32 + 41.0f32 * t,
+                x + 10.0f32, 40.0f32, 36.0f32, 54.0f32, 135.0f32]
+    }
+    if shot == 5u32 {
+        // Chase the iron splash crown from offshore, above its ballistic apex.
+        return [-129.0f32 + 70.0f32 * t, 112.0f32 - 48.0f32 * t, -164.0f32 + 22.0f32 * t,
+                0.0f32, 30.0f32, -82.0f32, 53.0f32, 160.0f32]
+    }
+    if shot == 6u32 {
+        // The chondrite can break up early. Center the push on the recorded hit.
+        return [hit_x + 70.0f32 - 30.0f32 * t, 76.0f32 - 18.0f32 * t, hit_z - 88.0f32 + 36.0f32 * t,
+                hit_x + 2.0f32 + 4.0f32 * t, 23.0f32 + 10.0f32 * t, hit_z,
+                48.0f32, 124.0f32]
+    }
+    if shot == 8u32 {
+        // Rise with the dispersing studs before revealing the skyline.
+        return [hit_x - 66.0f32 + 51.0f32 * t, 75.0f32 + 99.0f32 * t, hit_z - 93.0f32 - 162.0f32 * t,
+                hit_x + 12.0f32 + 8.0f32 * t, 47.0f32 + 15.0f32 * t, hit_z + 28.0f32 * t,
+                56.0f32, 294.0f32]
+    }
+
+    let ex: f32 = cams[idx].eye_x0 + (cams[idx].eye_x1 - cams[idx].eye_x0) * t
+    let ey: f32 = cams[idx].eye_y0 + (cams[idx].eye_y1 - cams[idx].eye_y0) * t
+    let ez: f32 = cams[idx].eye_z0 + (cams[idx].eye_z1 - cams[idx].eye_z0) * t
+    let tx: f32 = cams[idx].tgt_x0 + (cams[idx].tgt_x1 - cams[idx].tgt_x0) * t
+    let ty: f32 = cams[idx].tgt_y0 + (cams[idx].tgt_y1 - cams[idx].tgt_y0) * t
+    let tz: f32 = cams[idx].tgt_z0 + (cams[idx].tgt_z1 - cams[idx].tgt_z0) * t
+    [ex, ey, ez, tx, ty, tz, cams[idx].fov_deg, cams[idx].shadow_half_extent]
+}
+
+priv fn write_frame_ubo(eng: GpuEngine, cfg: SceneConfig, cam: [f32], time_sec: f32, dt: f32,
+                        frame: u32, bench_mode: bool) needs { CMem } {
+    let eye: Vec<f32> = [cam[0u64], cam[1u64], cam[2u64]]
+    let tgt: Vec<f32> = [cam[3u64], cam[4u64], cam[5u64]]
+    let up: Vec<f32> = [0.0f32, 1.0f32, 0.0f32]
+    let fov_rad: f32 = cam[6u64] * (std.f32.PI / 180.0f32)
+    let shadow_ext: f32 = cam[7u64]
+    let aspect: f32 = RENDER_W.to_f32() / RENDER_H.to_f32()
+
+    let view: Vec<f32> = mat4_look_at(eye, tgt, up)
+    // Far plane = 5000.0 so the unbounded 420-stud Orbital Spire & endless horizon ocean NEVER clip!
+    let proj: Vec<f32> = mat4_persp_vk(fov_rad, aspect, 0.45f32, 5000.0f32)
+    let vp: Vec<f32> = mat4_mul(proj, view)
+    let inv_vp: Vec<f32> = mat4_invert(vp)
+
+    let sun_dir: Vec<f32> = vec3_norm([cfg.sun_x, cfg.sun_y, cfg.sun_z])
+    let snap: f32 = (shadow_ext * 2.0f32) / SHADOW_RES.to_f32()
+    let sx: f32 = std.f32.floor(tgt[0u64] / snap) * snap
+    let sy: f32 = std.f32.floor(std.f32.min(tgt[1u64], 40.0f32) / snap) * snap
+    let sz: f32 = std.f32.floor(tgt[2u64] / snap) * snap
+    let sun_eye: Vec<f32> = [sun_dir[0u64] * 280.0f32 + sx, sun_dir[1u64] * 280.0f32 + sy, sun_dir[2u64] * 280.0f32 + sz]
+    let sun_tgt: Vec<f32> = [sx, sy, sz]
+    let l_view: Vec<f32> = mat4_look_at(sun_eye, sun_tgt, up)
+    let l_proj: Vec<f32> = mat4_ortho_vk(-shadow_ext, shadow_ext, -shadow_ext, shadow_ext, 8.0f32, 680.0f32)
+    let l_vp: Vec<f32> = mat4_mul(l_proj, l_view)
+
+    let ubo_data: Vec<f32> = Vec.with_capacity(80u64)
+    for i in 0u64..16u64 { ubo_data.push(vp[i]) }
+    for i in 0u64..16u64 { ubo_data.push(inv_vp[i]) }
+    for i in 0u64..16u64 { ubo_data.push(l_vp[i]) }
+    ubo_data.push(eye[0u64])
+    ubo_data.push(eye[1u64])
+    ubo_data.push(eye[2u64])
+    ubo_data.push(time_sec)
+    ubo_data.push(sun_dir[0u64])
+    ubo_data.push(sun_dir[1u64])
+    ubo_data.push(sun_dir[2u64])
+    ubo_data.push(1.22f32)
+    ubo_data.push(dt)
+    ubo_data.push(frame.to_f32())
+    ubo_data.push(if bench_mode { 1.0f32 } else { 0.0f32 })
+    ubo_data.push(cfg.static_count.to_f32())
+    ubo_data.push(WATER_MIN_X)
+    ubo_data.push(WATER_MIN_Z)
+    ubo_data.push(WATER_PITCH)
+    ubo_data.push(if cfg.has_waterfall { 1.0f32 } else { 0.0f32 })
+    ubo_data.push(std.f32.from_bits(cfg.brick_count))
+    ubo_data.push(std.f32.from_bits(cfg.chunk_count))
+    ubo_data.push(std.f32.from_bits(cfg.scene_mode))
+    ubo_data.push(std.f32.from_bits(SHADOW_RES))
+    ubo_data.push(cfg.ast_vx)
+    ubo_data.push(cfg.ast_vy)
+    ubo_data.push(cfg.ast_vz)
+    ubo_data.push(cfg.launch_frame.to_f32())
+    ubo_data.push(cfg.shock_energy)
+    ubo_data.push(cfg.shock_speed)
+    ubo_data.push(cfg.tsunami_strength)
+    ubo_data.push(cfg.crater_radius)
+    ubo_data.push(RENDER_W.to_f32())
+    ubo_data.push(RENDER_H.to_f32())
+    ubo_data.push(0.68f32)
+    ubo_data.push(0.36f32)
+
+    let _ = CMem.copy_f32_to_raw(eng.ubo_buf.mapped, ubo_data, 80u64 * 4u64)
+}
+
+priv fn record_physics_substep(cb: u64, eng: GpuEngine, cfg: SceneConfig) needs { Vk } {
+    let sets0: Vec<u64> = [eng.set0]
+    let brick_groups: u32 = (cfg.brick_count + 255u32) / 256u32
+    let chunk_groups: u32 = (cfg.chunk_count + 63u32) / 64u32
+    let clear_groups: u32 = (HASH_SIZE + 255u32) / 256u32
+
+    cmd_barrier_compute_to_clear(cb)
+    // Keep stats[3] cumulative, including all substeps and SWE dispatches.
+    Vk.cmd_fill_buffer(cb, eng.stats_buf.handle, 0u64, 12u64, 0u32)
+    Vk.cmd_fill_buffer(cb, eng.stats_buf.handle, 72u64, 12u64, 0u32)
+    Vk.cmd_fill_buffer(cb, eng.stats_buf.handle, 92u64, 4u64, 0u32)
+    Vk.cmd_fill_buffer(cb, eng.stats_buf.handle, 128u64, 4u64, 0u32) // stats[32] tomato_squished per-substep snapshot
+    let mb_t: VkMemoryBarrier = VkMemoryBarrier {
+        s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER, pad0: 0u32, p_next: 0u64,
+        src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+        dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+    }
+    Vk.cmd_pipeline_barrier_mem(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                0u32, 1u32, mb_t, 0u32, 0u64, 0u32, 0u64)
+
+    Vk.cmd_bind_desc_sets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, eng.compute_pipe_layout, 0u32, 1u32, sets0, 0u32, 0u64)
+    // Phase 0 predicts one dt. Six Jacobi passes then solve the updated compound
+    // poses. The last pass only measures residuals and synchronizes rendering.
+    for phase in 0u32..8u32 {
+        let solver_pc: Vec<u32> = [phase]
+        Vk.cmd_push_constants_u32(cb, eng.compute_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, 4u32, solver_pc)
+        Vk.cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_sync_clear)
+        Vk.cmd_dispatch(cb, clear_groups, 1u32, 1u32)
+        cmd_barrier_compute_to_compute(cb)
+        Vk.cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_hash_insert)
+        Vk.cmd_dispatch(cb, brick_groups, 1u32, 1u32)
+        cmd_barrier_compute_to_compute(cb)
+        if phase == 0u32 {
+            Vk.cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_material_stress)
+            Vk.cmd_dispatch(cb, brick_groups, 1u32, 1u32)
+            cmd_barrier_compute_to_compute(cb)
+        }
+        Vk.cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_physics_solve)
+        Vk.cmd_dispatch(cb, brick_groups, 1u32, 1u32)
+        cmd_barrier_compute_to_compute(cb)
+        if phase != 7u32 {
+            Vk.cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_chunk_integrate)
+            Vk.cmd_dispatch(cb, chunk_groups, 1u32, 1u32)
+            cmd_barrier_compute_to_compute(cb)
+            Vk.cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_loose_integrate)
+            Vk.cmd_dispatch(cb, brick_groups, 1u32, 1u32)
+            cmd_barrier_compute_to_compute(cb)
+        }
+    }
+}
+
+priv fn run_stationary_and_structural_benchmark(eng: GpuEngine, cfg: SceneConfig, cams: [CameraWaypoint]) needs { Vk, CMem, std.sys.Stdio } {
+    log_line("======================================================================")
+    log_line("GATE A: ${cfg.brick_count}-BRICK STATIONARY EQUILIBRIUM + LIVE TOMATO STRESS (30 substeps)")
+    log_line("======================================================================")
+    let cam: Vec<f32> = eval_ultra_camera(cams, 40u32, 0.0f32, 0.0f32)
+    let sub_dt: f32 = 1.0f32 / 90.0f32
+    let max_drift_um: u32 = 0u32
+    let min_standing: u32 = cfg.brick_count
+    let total_nans: u32 = 0u32
+
+    for s in 0u32..30u32 {
+        write_frame_ubo(eng, cfg, cam, s.to_f32() * sub_dt, sub_dt, s, false)
+        let _ = Vk.reset_command_buffer(eng.cmd_buf, 0u32)
+        let bi: VkCommandBufferBeginInfo = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, pad0: 0u32, p_next: 0u64,
+            flags: 1u32, pad1: 0u32, p_inheritance_info: 0u64,
+        }
+        let _ = Vk.begin_command_buffer(eng.cmd_buf, bi)
+        record_physics_substep(eng.cmd_buf, eng, cfg)
+        let _ = Vk.end_command_buffer(eng.cmd_buf)
+        gpu_submit_wait(eng)
+
+        let tel: GpuTelemetry = read_gpu_telemetry(eng)
+        if tel.drift_um > max_drift_um { max_drift_um = tel.drift_um }
+        if tel.standing_intact < min_standing { min_standing = tel.standing_intact }
+        total_nans = tel.nan_count
+    }
+    let ga_tel: GpuTelemetry = read_gpu_telemetry(eng)
+    log_line("  stationary_drift_max_um : $max_drift_um (MUST BE 0 — ALL buildings & Steel Pillar 100% rigid!)")
+    log_line("  standing_intact_bricks  : $min_standing / ${cfg.brick_count}")
+    log_line("  tomato_squished_active  : ${ga_tel.tomato_squished} | tomato_burst : ${ga_tel.tomato_burst}")
+    log_line("  NaN / Inf Count         : $total_nans")
+
+    log_line("======================================================================")
+    log_line("GATE B: ${cfg.brick_count}-BRICK V6 MID-AIR BREAKUP & REAL-MATERIALS BENCHMARK (300 substeps)")
+    log_line("======================================================================")
+    let bench_steps: u32 = 300u32
+    let gpu_total_ms: f64 = 0.0
+    let max_colls: u32 = 0u32
+    let total_colls: u64 = 0u64
+    let ts: Vec<u64> = Vec.filled(4u64, 0u64)
+
+    let wall_t0: u64 = std.perf.now_ns()
+    for s in 0u32..bench_steps {
+        write_frame_ubo(eng, cfg, cam, s.to_f32() * sub_dt, sub_dt, cfg.launch_frame + s / 3u32, true)
+        let _ = Vk.reset_command_buffer(eng.cmd_buf, 0u32)
+        let bi: VkCommandBufferBeginInfo = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, pad0: 0u32, p_next: 0u64,
+            flags: 1u32, pad1: 0u32, p_inheritance_info: 0u64,
+        }
+        let _ = Vk.begin_command_buffer(eng.cmd_buf, bi)
+        Vk.cmd_reset_query_pool(eng.cmd_buf, eng.query_pool, 0u32, 4u32)
+        Vk.cmd_write_timestamp(eng.cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, eng.query_pool, 0u32)
+        record_physics_substep(eng.cmd_buf, eng, cfg)
+        Vk.cmd_write_timestamp(eng.cmd_buf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, eng.query_pool, 1u32)
+        let _ = Vk.end_command_buffer(eng.cmd_buf)
+        gpu_submit_wait(eng)
+
+        let _ = Vk.get_query_pool_results(eng.device, eng.query_pool, 0u32, 2u32, 16u64, mut ts, 8u64,
+                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT)
+        let dt_ticks: u64 = if ts[1u64] > ts[0u64] { ts[1u64] - ts[0u64] } else { 0u64 }
+        gpu_total_ms += (dt_ticks.to_f64() * eng.timestamp_period.to_f64()) / 1000000.0
+
+        let tel: GpuTelemetry = read_gpu_telemetry(eng)
+        if tel.collisions > max_colls { max_colls = tel.collisions }
+        total_colls += tel.collisions.to_u64()
+        total_nans = tel.nan_count
+    }
+    let wall_t1: u64 = std.perf.now_ns()
+    let end_tel: GpuTelemetry = read_gpu_telemetry(eng)
+    let avg_gpu_ms: f64 = gpu_total_ms / bench_steps.to_f64()
+    let avg_wall_ms: f64 = ((wall_t1 - wall_t0).to_f64() / 1000000.0) / bench_steps.to_f64()
+    let avg_colls: u64 = total_colls / bench_steps.to_u64()
+
+    log_line("V6 REAL-MATERIALS GPU BENCHMARK RESULT (${eng.gpu_name}):")
+    log_line("  GPU Timestamp avg       : $avg_gpu_ms ms/step")
+    log_line("  Host Wall-Sync avg      : $avg_wall_ms ms/step")
+    log_line("  Collisions/step         : avg=$avg_colls, peak=$max_colls | Mid-Air Frags=${end_tel.midair_fragments} | Impacts=${end_tel.asteroid_impacted}")
+    log_line("  Material Destruction    : TomatoSq=${end_tel.tomato_squished} TomatoBrk=${end_tel.tomato_burst} GlassShat=${end_tel.glass_shattered} SteelBend=${end_tel.steel_bent_chunks}")
+    log_line("  Standing Intact Bricks  : ${end_tel.standing_intact} / ${cfg.brick_count}")
+    log_line("  Rigid Multi-Brick Chunks: ${end_tel.active_chunks} chunks (${end_tel.rigid_chunk_bricks} bricks locked in rigid chunks!)")
+    log_line("  NaN / Inf Count         : $total_nans")
+    log_line("======================================================================")
+}
+
+priv fn make_draw_reset_pc(slices: [MeshSlice]) -> Vec<u32> {
+    let pc: Vec<u32> = Vec.filled(24u64, 0u32)
+    // Consecutive slices and one sentinel fit six uvec4 in the 96-byte reset block.
+    for i in 0u64..NUM_SHAPES.to_u64() {
+        pc[i] = slices[i].first_index
+        pc[i + 1u64] = slices[i].first_index + slices[i].index_count
+    }
+    pc
+}
+
+priv fn run_frame_and_render(eng: GpuEngine, cfg: SceneConfig, mesh_pc: [u32], cam: [f32],
+                             frame: u32,
+                             mut out_phys_ms: f64, mut out_render_ms: f64) needs { Vk, CMem, std.sys.Stdio } {
+    let dt_frame: f32 = 1.0f32 / 30.0f32
+    let substeps: u32 = 3u32
+    let sub_dt: f32 = dt_frame / substeps.to_f32()
+    let time_sec: f32 = frame.to_f32() * dt_frame
+
+    write_frame_ubo(eng, cfg, cam, time_sec, sub_dt, frame, false)
+
+    let _ = Vk.reset_command_buffer(eng.cmd_buf, 0u32)
+    let bi: VkCommandBufferBeginInfo = VkCommandBufferBeginInfo {
+        s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, pad0: 0u32, p_next: 0u64,
+        flags: 1u32, pad1: 0u32, p_inheritance_info: 0u64,
+    }
+    let _ = Vk.begin_command_buffer(eng.cmd_buf, bi)
+    Vk.cmd_reset_query_pool(eng.cmd_buf, eng.query_pool, 0u32, 6u32)
+    Vk.cmd_write_timestamp(eng.cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, eng.query_pool, 0u32)
+
+    let splash_groups: u32 = (MAX_SPLASH + 255u32) / 256u32
+    for _sub in 0u32..substeps {
+        record_physics_substep(eng.cmd_buf, eng, cfg)
+        Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_splash_step)
+        Vk.cmd_dispatch(eng.cmd_buf, splash_groups, 1u32, 1u32)
+        cmd_barrier_compute_to_compute(eng.cmd_buf)
+    }
+
+    let sets0: Vec<u64> = [eng.set0]
+    let sets1: Vec<u64> = [eng.set1]
+    let sets_post: Vec<u64> = [eng.set0, eng.set2]
+
+    // 240x240 Mass-Conserving Audusse+Rusanov Wet/Dry SWE Tsunami (4 pairs = 8 substeps @ dt=1/240s -> 2D CFL <= 0.33, 100% exact mass!)
+    let w_groups: u32 = (WATER_N + 15u32) / 16u32
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.compute_pipe_layout, 0u32, 1u32, sets0, 0u32, 0u64)
+    for swe_pair in 0u32..4u32 {
+        // Clear per-frame SWE telemetry right before the FINAL Pass B so mass/flood stats are exact!
+        if swe_pair == 3u32 {
+            cmd_barrier_compute_to_clear(eng.cmd_buf)
+            Vk.cmd_fill_buffer(eng.cmd_buf, eng.stats_buf.handle, 120u64, 4u64, 0u32)  // stats[30] peak_tsunami_cm
+            Vk.cmd_fill_buffer(eng.cmd_buf, eng.stats_buf.handle, 144u64, 4u64, 0u32)  // stats[36] swe_water_mass
+            Vk.cmd_fill_buffer(eng.cmd_buf, eng.stats_buf.handle, 152u64, 8u64, 0u32)  // stats[38..39] flooded_streets & max_street_cm
+            let mb_w: VkMemoryBarrier = VkMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER, pad0: 0u32, p_next: 0u64,
+                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            }
+            Vk.cmd_pipeline_barrier_mem(eng.cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                        0u32, 1u32, mb_w, 0u32, 0u64, 0u32, 0u64)
+        }
+        Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_water_swe_a)
+        Vk.cmd_dispatch(eng.cmd_buf, w_groups, w_groups, 1u32)
+        cmd_barrier_compute_to_compute(eng.cmd_buf)
+
+        Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_water_swe_b)
+        Vk.cmd_dispatch(eng.cmd_buf, w_groups, w_groups, 1u32)
+        cmd_barrier_compute_to_compute(eng.cmd_buf)
+    }
+
+    Vk.cmd_write_timestamp(eng.cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, eng.query_pool, 1u32)
+
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_draw_reset)
+    Vk.cmd_push_constants_u32(eng.cmd_buf, eng.compute_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, 96u32, mesh_pc)
+    Vk.cmd_dispatch(eng.cmd_buf, 1u32, 1u32, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+
+    let total_pack: u32 = cfg.brick_count + WATER_CELLS + OUTER_OCEAN_CNT + FX_CELLS + MAX_SPLASH + cfg.static_count
+    let pack_groups: u32 = (total_pack + 255u32) / 256u32
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_draw_pack)
+    Vk.cmd_dispatch(eng.cmd_buf, pack_groups, 1u32, 1u32)
+    cmd_barrier_compute_to_draw(eng.cmd_buf)
+
+    Vk.cmd_write_timestamp(eng.cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, eng.query_pool, 2u32)
+
+    // Pass 1: 4096x4096 Directional Shadow Map
+    let s_clr: Vec<VkClearValue> = [VkClearValue { c0: 1.0f32, c1: 0.0f32, c2: 0.0f32, c3: 0.0f32 }]
+    let srpbi: VkRenderPassBeginInfo = VkRenderPassBeginInfo {
+        s_type: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, pad0: 0u32, p_next: 0u64,
+        render_pass: eng.shadow_rp, framebuffer: eng.shadow_fb,
+        ox: 0i32, oy: 0i32, w: SHADOW_RES, h: SHADOW_RES,
+        clear_value_count: 1u32, pad1: 0u32, p_clear_values: CMem.ptr_clear(s_clr, s_clr, 0u64),
+    }
+    Vk.cmd_begin_render_pass(eng.cmd_buf, srpbi, 0u32)
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.pipe_shadow)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.graphics_pipe_layout, 0u32, 1u32, sets0, 0u32, 0u64)
+    let vbufs: Vec<u64> = [eng.vert_buf.handle]
+    let voffs: Vec<u64> = [0u64]
+    Vk.cmd_bind_vertex_buffers(eng.cmd_buf, 0u32, 1u32, vbufs, voffs)
+    Vk.cmd_bind_index_buffer(eng.cmd_buf, eng.idx_buf.handle, 0u64, VK_INDEX_TYPE_UINT32)
+    Vk.cmd_draw_indexed_indirect(eng.cmd_buf, eng.indirect_buf.handle, 0u64, 12u32, 20u32)
+    Vk.cmd_draw_indexed_indirect(eng.cmd_buf, eng.indirect_buf.handle, 480u64, 9u32, 20u32)
+    Vk.cmd_end_render_pass(eng.cmd_buf)
+    keep(s_clr)
+
+    // Pass 2A: Main Opaque Linear-HDR Render Pass (Molded plastic and sky -> TRANSFER_SRC_OPTIMAL)
+    let m_clr: Vec<VkClearValue> = [
+        VkClearValue { c0: 0.10f32, c1: 0.30f32, c2: 0.65f32, c3: 1.0f32 },
+        VkClearValue { c0: 1.0f32, c1: 0.0f32, c2: 0.0f32, c3: 0.0f32 }
+    ]
+    let mrpbi: VkRenderPassBeginInfo = VkRenderPassBeginInfo {
+        s_type: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, pad0: 0u32, p_next: 0u64,
+        render_pass: eng.main_rp, framebuffer: eng.main_fb,
+        ox: 0i32, oy: 0i32, w: RENDER_W, h: RENDER_H,
+        clear_value_count: 2u32, pad1: 0u32, p_clear_values: CMem.ptr_clear(m_clr, m_clr, 0u64),
+    }
+    Vk.cmd_begin_render_pass(eng.cmd_buf, mrpbi, 0u32)
+    // Draw opaque bricks first so early depth testing can skip hidden sky pixels.
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.pipe_opaque)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.graphics_pipe_layout, 0u32, 1u32, sets0, 0u32, 0u64)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.graphics_pipe_layout, 1u32, 1u32, sets1, 0u32, 0u64)
+    Vk.cmd_bind_vertex_buffers(eng.cmd_buf, 0u32, 1u32, vbufs, voffs)
+    Vk.cmd_bind_index_buffer(eng.cmd_buf, eng.idx_buf.handle, 0u64, VK_INDEX_TYPE_UINT32)
+    Vk.cmd_draw_indexed_indirect(eng.cmd_buf, eng.indirect_buf.handle, 0u64, 12u32, 20u32)
+    Vk.cmd_draw_indexed_indirect(eng.cmd_buf, eng.indirect_buf.handle, 480u64, 9u32, 20u32)
+
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.pipe_sky)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.graphics_pipe_layout, 0u32, 1u32, sets0, 0u32, 0u64)
+    Vk.cmd_draw(eng.cmd_buf, 3u32, 1u32, 0u32, 0u32)
+    Vk.cmd_end_render_pass(eng.cmd_buf)
+    keep(m_clr)
+
+    // Pass 2B: Copy Opaque HDR Color + D32 Depth for True Optical Water Refraction & Underwater Caustics (< 0.08 ms!)
+    cmd_transition_image_aspect(eng.cmd_buf, ImgBarrier {
+        image: eng.scene_copy_img.handle, old_layout: VK_IMAGE_LAYOUT_UNDEFINED, new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        src_stage: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst_stage: VK_PIPELINE_STAGE_TRANSFER_BIT,
+        src_access: 0u32, dst_access: VK_ACCESS_TRANSFER_WRITE_BIT,
+    }, VK_IMAGE_ASPECT_COLOR_BIT)
+    cmd_transition_image_aspect(eng.cmd_buf, ImgBarrier {
+        image: eng.depth_copy_img.handle, old_layout: VK_IMAGE_LAYOUT_UNDEFINED, new_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        src_stage: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst_stage: VK_PIPELINE_STAGE_TRANSFER_BIT,
+        src_access: 0u32, dst_access: VK_ACCESS_TRANSFER_WRITE_BIT,
+    }, VK_IMAGE_ASPECT_DEPTH_BIT)
+
+    let copy_col: VkImageCopy = VkImageCopy {
+        src_aspect: VK_IMAGE_ASPECT_COLOR_BIT, src_mip: 0u32, src_base_layer: 0u32, src_layer_cnt: 1u32,
+        src_ox: 0i32, src_oy: 0i32, src_oz: 0i32,
+        dst_aspect: VK_IMAGE_ASPECT_COLOR_BIT, dst_mip: 0u32, dst_base_layer: 0u32, dst_layer_cnt: 1u32,
+        dst_ox: 0i32, dst_oy: 0i32, dst_oz: 0i32,
+        ext_w: RENDER_W, ext_h: RENDER_H, ext_d: 1u32,
+    }
+    let copy_dep: VkImageCopy = VkImageCopy {
+        src_aspect: VK_IMAGE_ASPECT_DEPTH_BIT, src_mip: 0u32, src_base_layer: 0u32, src_layer_cnt: 1u32,
+        src_ox: 0i32, src_oy: 0i32, src_oz: 0i32,
+        dst_aspect: VK_IMAGE_ASPECT_DEPTH_BIT, dst_mip: 0u32, dst_base_layer: 0u32, dst_layer_cnt: 1u32,
+        dst_ox: 0i32, dst_oy: 0i32, dst_oz: 0i32,
+        ext_w: RENDER_W, ext_h: RENDER_H, ext_d: 1u32,
+    }
+    Vk.cmd_copy_image(eng.cmd_buf, eng.hdr_img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                      eng.scene_copy_img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u32, copy_col)
+    Vk.cmd_copy_image(eng.cmd_buf, eng.depth_img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                      eng.depth_copy_img.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u32, copy_dep)
+
+    cmd_transition_image_aspect(eng.cmd_buf, ImgBarrier {
+        image: eng.scene_copy_img.handle, old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        src_stage: VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage: VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        src_access: VK_ACCESS_TRANSFER_WRITE_BIT, dst_access: VK_ACCESS_SHADER_READ_BIT,
+    }, VK_IMAGE_ASPECT_COLOR_BIT)
+    cmd_transition_image_aspect(eng.cmd_buf, ImgBarrier {
+        image: eng.depth_copy_img.handle, old_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        src_stage: VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage: VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        src_access: VK_ACCESS_TRANSFER_WRITE_BIT, dst_access: VK_ACCESS_SHADER_READ_BIT,
+    }, VK_IMAGE_ASPECT_DEPTH_BIT)
+    cmd_transition_image_aspect(eng.cmd_buf, ImgBarrier {
+        image: eng.hdr_img.handle, old_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, new_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        src_stage: VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        src_access: VK_ACCESS_TRANSFER_READ_BIT, dst_access: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+    }, VK_IMAGE_ASPECT_COLOR_BIT)
+    cmd_transition_image_aspect(eng.cmd_buf, ImgBarrier {
+        image: eng.depth_img.handle, old_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, new_layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        src_stage: VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage: VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+        src_access: VK_ACCESS_TRANSFER_READ_BIT, dst_access: VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+    }, VK_IMAGE_ASPECT_DEPTH_BIT)
+
+    // Pass 2C: Crystal-Clear Translucent Optical Refraction Pass (Ocean + Flooded Streets + Glass + Clear Studs)
+    let trpbi: VkRenderPassBeginInfo = VkRenderPassBeginInfo {
+        s_type: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, pad0: 0u32, p_next: 0u64,
+        render_pass: eng.trans_rp, framebuffer: eng.trans_fb,
+        ox: 0i32, oy: 0i32, w: RENDER_W, h: RENDER_H,
+        clear_value_count: 0u32, pad1: 0u32, p_clear_values: 0u64,
+    }
+    Vk.cmd_begin_render_pass(eng.cmd_buf, trpbi, 0u32)
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.pipe_translucent)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.graphics_pipe_layout, 0u32, 1u32, sets0, 0u32, 0u64)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.graphics_pipe_layout, 1u32, 1u32, sets1, 0u32, 0u64)
+    Vk.cmd_bind_vertex_buffers(eng.cmd_buf, 0u32, 1u32, vbufs, voffs)
+    Vk.cmd_bind_index_buffer(eng.cmd_buf, eng.idx_buf.handle, 0u64, VK_INDEX_TYPE_UINT32)
+    Vk.cmd_draw_indexed_indirect(eng.cmd_buf, eng.indirect_buf.handle, 12u64 * 20u64, 12u32, 20u32)
+    Vk.cmd_end_render_pass(eng.cmd_buf)
+    keep(vbufs)
+    keep(voffs)
+
+    // Pass 3: Bloom, ambient occlusion and tone mapping.
+    cmd_transition_image(eng.cmd_buf, ImgBarrier {
+        image: eng.bloom_a_img.handle, old_layout: VK_IMAGE_LAYOUT_UNDEFINED, new_layout: VK_IMAGE_LAYOUT_GENERAL,
+        src_stage: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst_stage: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        src_access: 0u32, dst_access: VK_ACCESS_SHADER_WRITE_BIT,
+    })
+    cmd_transition_image(eng.cmd_buf, ImgBarrier {
+        image: eng.bloom_b_img.handle, old_layout: VK_IMAGE_LAYOUT_UNDEFINED, new_layout: VK_IMAGE_LAYOUT_GENERAL,
+        src_stage: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst_stage: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        src_access: 0u32, dst_access: VK_ACCESS_SHADER_WRITE_BIT,
+    })
+    cmd_transition_image(eng.cmd_buf, ImgBarrier {
+        image: eng.final_img.handle, old_layout: VK_IMAGE_LAYOUT_UNDEFINED, new_layout: VK_IMAGE_LAYOUT_GENERAL,
+        src_stage: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst_stage: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        src_access: 0u32, dst_access: VK_ACCESS_SHADER_WRITE_BIT,
+    })
+
+    let bgx: u32 = (BLOOM_W + 15u32) / 16u32
+    let bgy: u32 = (BLOOM_H + 15u32) / 16u32
+    let fgx: u32 = (RENDER_W + 15u32) / 16u32
+    let fgy: u32 = (RENDER_H + 15u32) / 16u32
+
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_post_bloom_extract)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.post_pipe_layout, 0u32, 2u32, sets_post, 0u32, 0u64)
+    Vk.cmd_dispatch(eng.cmd_buf, bgx, bgy, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_post_bloom_blur)
+    let pc_h1: Vec<u32> = [1u32, 0u32, 1u32, 1u32]
+    let pc_v1: Vec<u32> = [0u32, 1u32, 1u32, 0u32]
+    let pc_h2: Vec<u32> = [1u32, 0u32, 2u32, 1u32]
+    let pc_v2: Vec<u32> = [0u32, 1u32, 2u32, 0u32]
+    Vk.cmd_push_constants_u32(eng.cmd_buf, eng.post_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, 16u32, pc_h1)
+    Vk.cmd_dispatch(eng.cmd_buf, bgx, bgy, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+    Vk.cmd_push_constants_u32(eng.cmd_buf, eng.post_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, 16u32, pc_v1)
+    Vk.cmd_dispatch(eng.cmd_buf, bgx, bgy, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+    Vk.cmd_push_constants_u32(eng.cmd_buf, eng.post_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, 16u32, pc_h2)
+    Vk.cmd_dispatch(eng.cmd_buf, bgx, bgy, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+    Vk.cmd_push_constants_u32(eng.cmd_buf, eng.post_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, 16u32, pc_v2)
+    Vk.cmd_dispatch(eng.cmd_buf, bgx, bgy, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_post_ssao_tonemap)
+    Vk.cmd_dispatch(eng.cmd_buf, fgx, fgy, 1u32)
+
+    cmd_transition_image(eng.cmd_buf, ImgBarrier {
+        image: eng.final_img.handle, old_layout: VK_IMAGE_LAYOUT_GENERAL, new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        src_stage: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst_stage: VK_PIPELINE_STAGE_TRANSFER_BIT,
+        src_access: VK_ACCESS_SHADER_WRITE_BIT, dst_access: VK_ACCESS_TRANSFER_READ_BIT,
+    })
+
+    Vk.cmd_write_timestamp(eng.cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, eng.query_pool, 3u32)
+
+    let bic: VkBufferImageCopy = VkBufferImageCopy {
+        buffer_offset: 0u64,
+        buffer_row_length: 0u32,
+        buffer_image_height: 0u32,
+        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+        mip_level: 0u32,
+        base_array_layer: 0u32,
+        layer_count: 1u32,
+        img_ox: 0i32,
+        img_oy: 0i32,
+        img_oz: 0i32,
+        img_w: RENDER_W,
+        img_h: RENDER_H,
+        img_d: 1u32,
+    }
+    Vk.cmd_copy_image_to_buffer(eng.cmd_buf, eng.final_img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                eng.readback_buf.handle, 1u32, bic)
+
+    let _ = Vk.end_command_buffer(eng.cmd_buf)
+    gpu_submit_wait(eng)
+
+    let ts: Vec<u64> = Vec.filled(4u64, 0u64)
+    let _ = Vk.get_query_pool_results(eng.device, eng.query_pool, 0u32, 4u32, 32u64, mut ts, 8u64,
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT)
+    let p_ticks: u64 = if ts[1u64] > ts[0u64] { ts[1u64] - ts[0u64] } else { 0u64 }
+    let r_ticks: u64 = if ts[3u64] > ts[2u64] { ts[3u64] - ts[2u64] } else { 0u64 }
+    out_phys_ms = (p_ticks.to_f64() * eng.timestamp_period.to_f64()) / 1000000.0
+    out_render_ms = (r_ticks.to_f64() * eng.timestamp_period.to_f64()) / 1000000.0
+}
+
+// Sample the first frame of a held pair. Keep the shot list shared with telemetry.
+priv fn v6_keyframe(frame: u32) -> u32 {
+    if frame == 66u32 { 1u32 }
+    else if frame == 188u32 { 2u32 }
+    else if frame == 330u32 { 3u32 }
+    else if frame == 372u32 { 4u32 }
+    else if frame == 440u32 { 5u32 }
+    else if frame == 630u32 { 6u32 }
+    else { 0u32 }
+}
+
+// Encode directly from the completed RGBA readback, before lossy H.264 conversion.
+priv fn save_v6_still(still: u32, pixels: u64, size: u64) -> bool needs { CMem } {
+    let cmd: std.ffi.CStr = if still == 1u32 {
+        c"/usr/bin/ffmpeg -nostdin -y -v error -f rawvideo -pixel_format rgba -video_size 1280x720 -framerate 30 -i - -frames:v 1 -c:v png -threads 1 -update 1 /home/asdfghj/ce-files/Agent-Results/everbrick-v6-keyframes/kf_01_minifigs_gears_calm_tiles.png"
+    } else if still == 2u32 {
+        c"/usr/bin/ffmpeg -nostdin -y -v error -f rawvideo -pixel_format rgba -video_size 1280x720 -framerate 30 -i - -frames:v 1 -c:v png -threads 1 -update 1 /home/asdfghj/ce-files/Agent-Results/everbrick-v6-keyframes/kf_02_tornado_lightning_entry.png"
+    } else if still == 3u32 {
+        c"/usr/bin/ffmpeg -nostdin -y -v error -f rawvideo -pixel_format rgba -video_size 1280x720 -framerate 30 -i - -frames:v 1 -c:v png -threads 1 -update 1 /home/asdfghj/ce-files/Agent-Results/everbrick-v6-keyframes/kf_03_stopmotion_1x1_splash.png"
+    } else if still == 4u32 {
+        c"/usr/bin/ffmpeg -nostdin -y -v error -f rawvideo -pixel_format rgba -video_size 1280x720 -framerate 30 -i - -frames:v 1 -c:v png -threads 1 -update 1 /home/asdfghj/ce-files/Agent-Results/everbrick-v6-keyframes/kf_04_stopmotion_1x1_fire_smoke.png"
+    } else if still == 5u32 {
+        c"/usr/bin/ffmpeg -nostdin -y -v error -f rawvideo -pixel_format rgba -video_size 1280x720 -framerate 30 -i - -frames:v 1 -c:v png -threads 1 -update 1 /home/asdfghj/ce-files/Agent-Results/everbrick-v6-keyframes/kf_05_tsunami_1x1_downtown.png"
+    } else if still == 6u32 {
+        c"/usr/bin/ffmpeg -nostdin -y -v error -f rawvideo -pixel_format rgba -video_size 1280x720 -framerate 30 -i - -frames:v 1 -c:v png -threads 1 -update 1 /home/asdfghj/ce-files/Agent-Results/everbrick-v6-keyframes/kf_06_stopmotion_plume_aftermath.png"
+    } else {
+        return false
+    }
+    let file: u64 = CMem.popen(cmd, c"w")
+    if file == 0u64 { return false }
+    let wrote: u64 = CMem.fwrite_raw(pixels, 1u64, size, file)
+    let status: i32 = CMem.pclose(file)
+    wrote == size && status == 0i32
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Vk, CMem } {
+        // The trailers own stdout from byte zero. Keep the legacy banner out of the pipe.
+        let args: Vec<str> = std.os.args()
+        if args.len() == 1u64 && args[0u64] == "--trailer" {
+            return run_unified_trailer_mode()
+        }
+        if args.len() == 1u64 && args[0u64] == "--trailer-city" {
+            return run_unified_trailer_city_mode()
+        }
+        if args.len() == 1u64 && args[0u64] == "--trailer-water-fx" {
+            return run_unified_trailer_water_fx_mode()
+        }
+        log_line("======================================================================")
+        log_line("EVERBRICK PURE BLOOD (0.0.26) V6 GRID STOP-MOTION FILM")
+        log_line("30 FPS FILM / 15 FPS BRICK EFFECTS / 90 HZ RIGID BODIES / 240 HZ SHALLOW WATER")
+        log_line("======================================================================")
+
+        // No argument and --v6 both render the V6 film; --cosmos renders space PNGs; --playable renders v4.6 PNGs; --unified runs THE ONE unified engine presenter & >=200 FPS GTX 1060 benchmark.
+        let cosmos_mode: bool = false
+        let playable_mode: bool = false
+        let unified_mode: bool = false
+        for arg in args {
+            if arg == "--cosmos" {
+                cosmos_mode = true
+            } else if arg == "--playable" {
+                playable_mode = true
+            } else if arg == "--unified" {
+                unified_mode = true
+            } else if arg != "--v6" {
+                log_line("Usage: everbrick_gpu [--v6 | --cosmos | --playable | --unified | --trailer | --trailer-city | --trailer-water-fx]")
+                return 1u8
+            }
+        }
+        if unified_mode {
+            return run_unified_engine_mode()
+        }
+        if playable_mode {
+            return run_playable_world_mode()
+        }
+        if cosmos_mode {
+            return run_cosmos_mode()
+        }
+        try {
+            std.sys.Fs.make_dir_all("/home/asdfghj/ce-files/Agent-Results/everbrick-v6-keyframes")?
+        } catch {
+            std.sys.IoError { .. } => {
+                log_line("FATAL: could not create the V6 keyframe directory")
+                return 2u8
+            }
+        }
+        if RENDER_W != 1280u32 || RENDER_H != 720u32 || TOTAL_FRAMES != 720u32 {
+            log_line("FATAL: V6 requires 720 RGBA frames at 1280x720")
+            return 1u8
+        }
+        if !vk_assert_abi_sizes() {
+            log_line("FATAL: Vulkan C ABI struct size mismatch!")
+            return 1u8
+        }
+
+        let shaders: CompiledShaders = try {
+            build_all_shaders("/tmp/everbrick_gpu_v6_spv")?
+        } catch {
+            std.sys.IoError { .. } => {
+                log_line("FATAL: Shader IO error")
+                return 2u8
+            }
+            std.sys.Nonzero { .. } => {
+                log_line("FATAL: glslc or spirv-val failed!")
+                return 3u8
+            }
+        }
+
+        let meshes: BrickMeshPack = build_all_lego_meshes()
+        let v_bytes: u64 = meshes.verts.len() * 4u64
+        let i_bytes: u64 = meshes.indices.len() * 4u64
+        log_line("[OK] V6 Micro-Bevel Meshes: ${meshes.verts.len() / 8u64} verts, ${meshes.indices.len() / 3u64} tris across $NUM_SHAPES LEGO shapes")
+
+        if meshes.slices.len() != NUM_SHAPES.to_u64() || NUM_SHAPES != 21u32 || NUM_BUCKETS != 33u32 {
+            log_line("FATAL: mesh slices disagree with the indirect draw layout")
+            return 3u8
+        }
+        let eng: GpuEngine = init_gpu_engine(v_bytes, i_bytes, shaders)
+        gpu_upload_f32(eng, eng.vert_buf, meshes.verts)
+        gpu_upload_u32(eng, eng.idx_buf, meshes.indices)
+
+        // Load Ultra City AND apply V6 Real Materials, Live Tomato Stack vs Steel Pillar, 420-Stud Orbital Spire & High-Alt Asteroid!
+        let bundle: UltraCityBundle = enhance_ultra_city_v4(build_ultra_city_bundle())
+        let scene: SceneData = bundle.scene
+        let meta: UltraCityMeta = bundle.meta
+        let dyn_brick_count: u32 = std.num.min(bundle.dynamic_count, MAX_BRICKS)
+        let cfg: SceneConfig = SceneConfig {
+            brick_count: dyn_brick_count,
+            chunk_count: std.num.min(scene.chunk_count, MAX_CHUNKS),
+            static_count: std.num.min(scene.static_count, MAX_STATIC),
+            scene_mode: 1u32,
+            has_waterfall: false,
+            launch_frame: 216u32,
+            ast_vx: V4_AST_VEL_X,
+            ast_vy: V4_AST_VEL_Y,
+            ast_vz: V4_AST_VEL_Z,
+            shock_energy: 460000.0f32,
+            shock_speed: UC_REC_SHOCK_SPEED,
+            tsunami_strength: 2.35f32,
+            crater_radius: 55.0f32,
+            sun_x: 0.62f32,
+            sun_y: 0.56f32,
+            sun_z: -0.55f32,
+        }
+
+        let water_init: Vec<f32> = build_initial_water_state()
+        let splash_init: Vec<f32> = build_initial_splash_pool()
+        let zero_imp: Vec<u32> = Vec.filled(WATER_CELLS.to_u64(), 0u32)
+        log_line("[OK] V6 ULTRA CITY: ${meta.total_bricks} total bricks (${cfg.brick_count} dyn + ${cfg.static_count} static) | ${cfg.chunk_count} rigid chunks")
+        log_line("     V6 Exhibits: 20-Layer Live Tomato Stack vs Brushed Steel Pillar + 420-Stud Unbounded CNT Orbital Spire (y=432) + Chondrite and Solid Iron Bolides!")
+
+        gpu_upload_f32(eng, eng.bricks_in_buf, scene.dynamic_bricks)
+        gpu_upload_f32(eng, eng.chunks_buf, scene.chunks)
+        gpu_upload_f32(eng, eng.static_buf, scene.static_bricks)
+        gpu_upload_f32(eng, eng.water_state_buf, water_init)
+        gpu_upload_f32(eng, eng.water_next_buf, water_init)
+        gpu_upload_u32(eng, eng.water_imp_buf, zero_imp)
+        gpu_upload_f32(eng, eng.splash_buf, splash_init)
+        let _ = CMem.memset_raw(eng.stats_buf.mapped, 0i32, 256u64)
+
+        run_stationary_and_structural_benchmark(eng, cfg, meta.cameras)
+
+        // Re-upload pristine initial V6 world & exact lake-at-rest Wet/Dry SWE state for 24.0s (720f) Showcase!
+        gpu_upload_f32(eng, eng.bricks_in_buf, scene.dynamic_bricks)
+        gpu_upload_f32(eng, eng.chunks_buf, scene.chunks)
+        gpu_upload_f32(eng, eng.water_state_buf, water_init)
+        gpu_upload_f32(eng, eng.water_next_buf, water_init)
+        gpu_upload_u32(eng, eng.water_imp_buf, zero_imp)
+        gpu_upload_f32(eng, eng.splash_buf, splash_init)
+        let _ = CMem.memset_raw(eng.stats_buf.mapped, 0i32, 256u64)
+
+        // 4.2 Mbit/s for 24 seconds plus a 4.8 Mbit buffer leaves headroom
+        // for the MP4 container. Check actual bytes after faststart and close.
+        let mp4_path: str = "/home/asdfghj/ce-files/Agent-Results/Everbrick-V6-StopMotion-1x1Grid-Astra.mp4"
+        let ff_cmd: std.ffi.CStr = c"/usr/bin/ffmpeg -nostdin -y -v error -f rawvideo -pixel_format rgba -video_size 1280x720 -framerate 30 -i - -an -c:v h264_nvenc -preset p4 -rc cbr -b:v 4200k -maxrate 4200k -bufsize 4800k -g 60 -pix_fmt yuv420p -movflags +faststart /home/asdfghj/ce-files/Agent-Results/Everbrick-V6-StopMotion-1x1Grid-Astra.mp4"
+        let mode_w: std.ffi.CStr = c"w"
+        let ff_fp: u64 = CMem.popen(ff_cmd, mode_w)
+        if ff_fp == 0u64 {
+            destroy_gpu_engine(eng)
+            log_line("FATAL: popen(ffmpeg) failed!")
+            return 4u8
+        }
+
+        let mesh_pc: Vec<u32> = make_draw_reset_pc(meshes.slices)
+        let frame_bytes: u64 = RENDER_W.to_u64() * RENDER_H.to_u64() * 4u64
+        let sum_phys_ms: f64 = 0.0
+        let sum_render_ms: f64 = 0.0
+        let total_nans: u32 = 0u32
+        let peak_colls: u32 = 0u32
+        let peak_wave_cm: u32 = 0u32
+        let peak_flood_cells: u32 = 0u32
+        let peak_street_cm: u32 = 0u32
+        let pre_impact_max_drift: u32 = 0u32
+        let init_water_mass: u64 = 0u64
+        let frames_written: u32 = 0u32
+        let stills_written: u32 = 0u32
+        let even_pose: u32 = 0u32
+        let held_pairs: u32 = 0u32
+        let grid_errors: u32 = 0u32
+        let storm_seen: bool = false
+        let clear_seen: bool = false
+        let render_wall_t0: u64 = std.perf.now_ns()
+
+        log_line("Rendering $TOTAL_FRAMES frames (24.0s @ 30fps, 1280x720 PBR + 1x1 stop-motion + SWE flood + AgX) on ${eng.gpu_name}...")
+        let hit_x: f32 = 12.0f32
+        let hit_z: f32 = 34.0f32
+        for f in 0u32..TOTAL_FRAMES {
+            if f == 335u32 {
+                // Frame 334 has completed and the primary impact record is latched.
+                let event: Vec<u32> = Vec.filled(28u64, 0u32)
+                let _ = CMem.copy_raw_to_u32(mut event, eng.stats_buf.mapped, 112u64)
+                if event[24u64] != 0u32 {
+                    hit_x = std.f32.from_bits(event[25u64])
+                    hit_z = std.f32.from_bits(event[27u64])
+                }
+            }
+            let cam: Vec<f32> = eval_ultra_camera(meta.cameras, f, hit_x, hit_z)
+            let p_ms: f64 = 0.0
+            let r_ms: f64 = 0.0
+            run_frame_and_render(eng, cfg, mesh_pc, cam, f, mut p_ms, mut r_ms)
+            sum_phys_ms += p_ms
+            sum_render_ms += r_ms
+
+            if CMem.fwrite_raw(eng.readback_buf.mapped, 1u64, frame_bytes, ff_fp) != frame_bytes {
+                log_line("Video pipe closed at frame $f")
+                break
+            }
+            frames_written += 1u32
+            let still: u32 = v6_keyframe(f)
+            if still != 0u32 {
+                if save_v6_still(still, eng.readback_buf.mapped, frame_bytes) {
+                    stills_written += 1u32
+                    log_line("V6 PNG $still from frame $f")
+                } else {
+                    log_line("Keyframe encoder failed at frame $f")
+                }
+            }
+
+            let tel: GpuTelemetry = read_gpu_telemetry(eng)
+            // Compare the effects only. Camera poses, rigid motion and
+            // live airborne mass are intentionally independent of the hold.
+            if (f % 2u32) == 0u32 {
+                even_pose = tel.pose_sum
+            } else if tel.pose_sum == even_pose {
+                held_pairs += 1u32
+            } else {
+                log_line("V6 effect pose changed during hold at frame $f")
+            }
+            grid_errors += tel.off_grid
+            if f == 188u32 { storm_seen = tel.funnel_cells > 0u32 && tel.bolt_segments == 153u32 }
+            if tel.clear_wisps > 0u32 { clear_seen = true }
+            total_nans = tel.nan_count
+            if f == 0u32 { init_water_mass = tel.swe_water_mass.to_u64() + tel.airborne_mass.to_u64() }
+            if tel.collisions > peak_colls { peak_colls = tel.collisions }
+            if tel.peak_tsunami_cm > peak_wave_cm { peak_wave_cm = tel.peak_tsunami_cm }
+            if tel.flooded_streets > peak_flood_cells { peak_flood_cells = tel.flooded_streets }
+            if tel.max_street_cm > peak_street_cm { peak_street_cm = tel.max_street_cm }
+            if tel.asteroid_impacted == 0u32 && tel.iron_impacted == 0u32 && tel.drift_um > pre_impact_max_drift { pre_impact_max_drift = tel.drift_um }
+
+            if (f % 60u32) == 0u32 || still != 0u32 || f == (TOTAL_FRAMES - 1u32) {
+                let tline: str = format_water_telemetry(f, tel)
+                log_line("  $tline | opq=${tel.opaque_drawn} trn=${tel.trans_drawn} | phys=${p_ms}ms gfx=${r_ms}ms")
+            }
+        }
+
+        let _ = CMem.fflush_fp(ff_fp)
+        let rc: i32 = CMem.pclose(ff_fp)
+        let render_wall_t1: u64 = std.perf.now_ns()
+        let wall_sec: f64 = (render_wall_t1 - render_wall_t0).to_f64() / 1000000000.0
+        let avg_p: f64 = sum_phys_ms / TOTAL_FRAMES.to_f64()
+        let avg_r: f64 = sum_render_ms / TOTAL_FRAMES.to_f64()
+        let avg_tot: f64 = avg_p + avg_r
+        let gpu_fps: f64 = if avg_tot > 0.001 { 1000.0 / avg_tot } else { 0.0 }
+        let final_tel: GpuTelemetry = read_gpu_telemetry(eng)
+        let end_water_mass: u64 = final_tel.swe_water_mass.to_u64() + final_tel.airborne_mass.to_u64()
+        let mass_pct: f64 = if init_water_mass > 0u64 { (end_water_mass.to_f64() / init_water_mass.to_f64()) * 100.0 } else { 0.0 }
+
+        log_line("======================================================================")
+        log_line("V6 ENCODER FINISHED (ffmpeg rc=$rc, wall=${wall_sec}s)")
+        log_line("  Pre-Impact Max Drift     : $pre_impact_max_drift um (0 = target for anchored structures)")
+        log_line("  Tomato Stack Crush Proof : squished=${final_tel.tomato_squished}, burst_into_pulp=${final_tel.tomato_burst}")
+        log_line("  Mid-Air Asteroid Breakup : ${final_tel.midair_fragments} sub-chunks fractured IN MID-AIR (P_ram > sigma_t!)")
+        log_line("  Material Destruction     : glass_shattered=${final_tel.glass_shattered} | steel_bent=${final_tel.steel_bent_chunks} | 3D_fire_smoke=${final_tel.fire_smoke_bricks}")
+        log_line("  Water Mass Conservation  : start=$init_water_mass -> end=$end_water_mass ($mass_pct% retained)")
+        log_line("  City Street Inundation   : peak_wave=${peak_wave_cm.to_f32() * 0.01f32} studs | peak_flooded_street_cells=$peak_flood_cells | max_street_depth=${peak_street_cm.to_f32() * 0.01f32} studs")
+        log_line("  Final Standing Intact    : ${final_tel.standing_intact} / ${cfg.brick_count}")
+        log_line("  Final Rigid Chunks       : ${final_tel.active_chunks} chunks (${final_tel.rigid_chunk_bricks} bricks locked in rigid chunks!)")
+        log_line("  Avg GPU Physics+SWE/fr   : $avg_p ms | Avg GPU PBR+VFX/fr : $avg_r ms")
+        log_line("  Avg Total GPU Frame Time : $avg_tot ms (${gpu_fps} FPS @ 1280x720!)")
+        log_line("  Peak Collisions/step     : $peak_colls | NaNs: $total_nans")
+        log_line("======================================================================")
+
+        log_line("V6 max_pen_studs=${final_tel.max_pen_studs} glass_shattered=${final_tel.glass_shattered} flooded_street_cells=$peak_flood_cells crater_bricks_excavated=${final_tel.crater_bricks_excavated} gears_meshed=${final_tel.gears_meshed} nans=$total_nans")
+        log_line("  Furthest inland ship_z=${final_tel.ship_z} tug_z=${final_tel.tug_z} (boulevard starts at z=34)")
+        log_line("  Iron hit=${final_tel.iron_impacted} speed=${final_tel.iron_speed} spray_peak=${final_tel.splash_peak} bridge_peak=${final_tel.bridge_peak} flood_z=${final_tel.flood_reach} jam_frame_plus_one=${final_tel.jam_frame_plus_one} dropped_draws=${final_tel.dropped_draws}")
+        destroy_gpu_engine(eng)
+        log_line("V6 wrote $frames_written/$TOTAL_FRAMES frames and $stills_written/6 PNGs")
+        if rc != 0i32 || frames_written != TOTAL_FRAMES || stills_written != 6u32 { return 5u8 }
+        let movie_bytes: u64 = try {
+            let video: Vec<u8> = std.sys.Fs.read(mp4_path)?
+            video.len()
+        } catch {
+            std.sys.IoError { .. } => { 0u64 }
+        }
+        log_line("V6 film $mp4_path ($movie_bytes bytes)")
+        if movie_bytes == 0u64 || movie_bytes > 14500000u64 { return 6u8 }
+        log_line("V6 matched poses $held_pairs/360, off-grid $grid_errors, storm $storm_seen, clear wisps $clear_seen")
+        if total_nans > 0u32 || pre_impact_max_drift > 0u32 || final_tel.dropped_draws > 0u32 ||
+           held_pairs != 360u32 || grid_errors != 0u32 || !storm_seen || !clear_seen {
+            log_line("V6 validation failed. Preserve render for inspection.")
+            return 7u8
+        }
+        if final_tel.max_pen_studs > 0.0f32 || peak_flood_cells <= 5000u32 || final_tel.bridge_peak < 22.0f32 ||
+           final_tel.gears_meshed != 3u32 || final_tel.iron_impacted == 0u32 || final_tel.crater_bricks_excavated == 0u32 ||
+           final_tel.glass_shattered < 2000u32 || final_tel.jam_frame_plus_one == 0u32 ||
+           final_tel.ship_z < 34.0f32 || final_tel.tug_z < 34.0f32 || peak_wave_cm < 4500u32 ||
+           final_tel.splash_peak < 54.0f32 || final_tel.midair_fragments == 0u32 {
+            log_line("V6 target missed. Inspect residuals, flood and fracture telemetry before acceptance.")
+            return 8u8
+        }
+        0u8
+    }
+}

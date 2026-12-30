@@ -1,0 +1,1858 @@
+namespace everbrick
+
+// Material IDs (1..=43 base materials, 44..=79 terrain slopes, 0 = air)
+pub const ID_AIR: u8 = 0u8
+pub const ID_MEADOW: u8 = 1u8
+pub const ID_EARTH: u8 = 2u8
+pub const ID_STONE: u8 = 3u8
+pub const ID_DEEPSTONE: u8 = 4u8
+pub const ID_BEDROCK: u8 = 5u8
+pub const ID_SAND: u8 = 6u8
+pub const ID_SNOW: u8 = 7u8
+pub const ID_RED_ROCK: u8 = 8u8
+pub const ID_MOON_DUST: u8 = 9u8
+pub const ID_ASH: u8 = 10u8
+pub const ID_ROAD: u8 = 11u8
+pub const ID_ROAD_PAINT: u8 = 12u8
+pub const ID_PAVEMENT: u8 = 13u8
+pub const ID_PELLET_ORE: u8 = 14u8
+pub const ID_METAL_ORE: u8 = 15u8
+pub const ID_GLOW_CRYSTAL: u8 = 16u8
+pub const ID_LAVA: u8 = 17u8
+pub const ID_FERN: u8 = 18u8
+pub const ID_TIMBER: u8 = 19u8
+pub const ID_LEAF: u8 = 20u8
+pub const ID_WINDOW: u8 = 21u8
+pub const ID_CHALK: u8 = 22u8
+pub const ID_TOMATO: u8 = 23u8
+pub const ID_SUNFLOWER: u8 = 24u8
+pub const ID_COBALT: u8 = 25u8
+pub const ID_LAGOON: u8 = 26u8
+pub const ID_TANGERINE: u8 = 27u8
+pub const ID_SLATE: u8 = 28u8
+pub const ID_FOG: u8 = 29u8
+pub const ID_PLUM: u8 = 30u8
+pub const ID_BUBBLEGUM: u8 = 31u8
+pub const ID_COAL: u8 = 32u8
+pub const ID_DUNE: u8 = 33u8
+pub const ID_PLANK: u8 = 34u8
+pub const ID_PINE: u8 = 35u8
+pub const ID_ICE: u8 = 36u8
+pub const ID_LAMP: u8 = 37u8
+pub const ID_NEON_ROSE: u8 = 38u8
+pub const ID_NEON_MINT: u8 = 39u8
+pub const ID_ROOF: u8 = 40u8
+pub const ID_MOSS: u8 = 41u8
+pub const ID_RUST: u8 = 42u8
+pub const ID_MINT: u8 = 43u8
+
+pub const MAT_COUNT: u32 = 80u32
+
+// Slope base table order matches JS `terrain.js::registerTerrain`:
+// 0: meadow (44..47), 1: fern (48..51), 2: moss (52..55), 3: sand (56..59),
+// 4: redRock (60..63), 5: stone (64..67), 6: snow (68..71), 7: ash (72..75),
+// 8: moonDust (76..79)
+@inline(always)
+pub fn slope_id_of(base: u8, dir: u32) -> u8 {
+    if dir == 0u32 || dir > 4u32 { return base }
+    let slot: u32 = match base {
+        1u8 => 0u32,
+        18u8 => 1u32,
+        41u8 => 2u32,
+        6u8 => 3u32,
+        8u8 => 4u32,
+        3u8 => 5u32,
+        7u8 => 6u32,
+        10u8 => 7u32,
+        9u8 => 8u32,
+        _ => 99u32,
+    }
+    if slot >= 9u32 { return 0u8 }
+    (44u32 + slot * 4u32 + (dir - 1u32)).to_u8()
+}
+
+@inline(always)
+pub fn mat_ramp(id: u8) -> u32 {
+    if id < 44u8 || id >= 80u8 { return 0u32 }
+    (((id.to_u32() - 44u32) % 4u32) + 1u32)
+}
+
+@inline(always)
+pub fn mat_base_id(id: u8) -> u8 {
+    if id < 44u8 { return id }
+    if id >= 80u8 { return 0u8 }
+    let slot: u32 = (id.to_u32() - 44u32) / 4u32
+    match slot {
+        0u32 => ID_MEADOW,
+        1u32 => ID_FERN,
+        2u32 => ID_MOSS,
+        3u32 => ID_SAND,
+        4u32 => ID_RED_ROCK,
+        5u32 => ID_STONE,
+        6u32 => ID_SNOW,
+        7u32 => ID_ASH,
+        8u32 => ID_MOON_DUST,
+        _ => 0u8,
+    }
+}
+
+@inline(always)
+pub fn mat_is_terrain(id: u8) -> bool {
+    if id >= 44u8 && id < 80u8 { return true }
+    id >= 1u8 && id <= 18u8
+}
+
+@inline(always)
+pub fn mat_is_smooth(id: u8) -> bool {
+    if id >= 44u8 && id < 80u8 { return true }
+    match id {
+        11u8 => true,
+        12u8 => true,
+        17u8 => true,
+        21u8 => true,
+        36u8 => true,
+        37u8 => true,
+        38u8 => true,
+        39u8 => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+pub fn mat_is_window(id: u8) -> bool {
+    id == ID_WINDOW
+}
+
+@inline(always)
+pub fn mat_hardness(id: u8) -> u32 {
+    let b: u8 = mat_base_id(id)
+    match b {
+        3u8 => 2u32,
+        4u8 => 3u32,
+        5u8 => 99u32,
+        8u8 => 2u32,
+        10u8 => 2u32,
+        14u8 => 2u32,
+        15u8 => 4u32,
+        16u8 => 2u32,
+        17u8 => 99u32,
+        _ => 1u32,
+    }
+}
+
+@inline(always)
+pub fn mat_glow(id: u8) -> f32 {
+    let b: u8 = mat_base_id(id)
+    match b {
+        14u8 => 0.12f32,
+        15u8 => 0.15f32,
+        16u8 => 1.4f32,
+        17u8 => 2.2f32,
+        21u8 => 0.05f32,
+        37u8 => 1.8f32,
+        38u8 => 1.3f32,
+        39u8 => 1.3f32,
+        _ => 0.0f32,
+    }
+}
+
+@inline(always)
+pub fn mat_hex(id: u8) -> u32 {
+    let b: u8 = mat_base_id(id)
+    match b {
+        1u8 => 0x5faf3fu32,
+        2u8 => 0x8a5a35u32,
+        3u8 => 0x8f979cu32,
+        4u8 => 0x4b5259u32,
+        5u8 => 0x1b1e22u32,
+        6u8 => 0xe6cf94u32,
+        7u8 => 0xf3f6f7u32,
+        8u8 => 0xc4633au32,
+        9u8 => 0xb9b7b4u32,
+        10u8 => 0x37343au32,
+        11u8 => 0x3f454bu32,
+        12u8 => 0xf2efe6u32,
+        13u8 => 0xb4babdu32,
+        14u8 => 0xe8488au32,
+        15u8 => 0xd9a441u32,
+        16u8 => 0x59e6ffu32,
+        17u8 => 0xff5a1au32,
+        18u8 => 0x2f7d3bu32,
+        19u8 => 0x7b4c2au32,
+        20u8 => 0x3c9440u32,
+        21u8 => 0x7cc7ddu32,
+        22u8 => 0xeeeae0u32,
+        23u8 => 0xcf3f2cu32,
+        24u8 => 0xf2b72au32,
+        25u8 => 0x2b5fb5u32,
+        26u8 => 0x1d9b98u32,
+        27u8 => 0xec8129u32,
+        28u8 => 0x4d565du32,
+        29u8 => 0xa4acb1u32,
+        30u8 => 0x7a4796u32,
+        31u8 => 0xea86b2u32,
+        32u8 => 0x24282du32,
+        33u8 => 0xd6b981u32,
+        34u8 => 0xa9713fu32,
+        35u8 => 0x276349u32,
+        36u8 => 0xa9dcf0u32,
+        37u8 => 0xffe2a0u32,
+        38u8 => 0xff4f8au32,
+        39u8 => 0x54f0b8u32,
+        40u8 => 0xa8432fu32,
+        41u8 => 0x6d9441u32,
+        42u8 => 0x9c5230u32,
+        43u8 => 0x9ad9bdu32,
+        _ => 0xffffffu32,
+    }
+}
+
+@inline(always)
+priv fn srgb_to_linear(v: u32) -> f32 {
+    let f: f64 = v.to_f64() / 255.0
+    let lin: f64 = if f < 0.04045 {
+        f / 12.92
+    } else {
+        std.f64.pow((f + 0.055) / 1.055, 2.4)
+    }
+    lin.to_f32()
+}
+
+@inline(always)
+pub fn mat_r(id: u8) -> f32 { srgb_to_linear((mat_hex(id) >> 16u32) & 255u32) }
+@inline(always)
+pub fn mat_g(id: u8) -> f32 { srgb_to_linear((mat_hex(id) >> 8u32) & 255u32) }
+@inline(always)
+pub fn mat_b(id: u8) -> f32 { srgb_to_linear(mat_hex(id) & 255u32) }
+
+@export("eb_mat_ramp")
+pub fn eb_mat_ramp(id: u32) -> u32 {
+    if id >= 80u32 { return 0u32 }
+    mat_ramp(id.to_u8())
+}
+
+@export("eb_mat_count")
+pub fn eb_mat_count() -> u32 {
+    MAT_COUNT
+}
+
+// ---------- Regions & Terrain Heightfield ----------
+
+@derive(Copy, Eq)
+pub struct Region {
+    pub i: i32
+    pub j: i32
+    pub t: u32
+    pub x: f64
+    pub z: f64
+}
+
+@derive(Eq)
+pub struct RegionBlend {
+    pub a: Region
+    pub b: Region
+    pub w: f64
+    pub da: f64
+}
+
+@inline(always)
+priv fn ring_theme(i: i32, j: i32) -> u32 {
+    let row: i32 = j + 1
+    let col: i32 = i + 1
+    match row {
+        0 => match col { 0 => 4u32, 1 => 6u32, _ => 7u32 },
+        1 => match col { 0 => 1u32, 1 => 0u32, _ => 2u32 },
+        _ => match col { 0 => 3u32, 1 => 5u32, _ => 1u32 },
+    }
+}
+
+pub fn region_cell(i: i32, j: i32, seed: i32) -> Region {
+    let near_origin: bool = i >= -1 && i <= 1 && j >= -1 && j <= 1
+    let t: u32 = if near_origin {
+        ring_theme(i, j)
+    } else {
+        floor_i32(hash_seed(i, j, 91, seed) * 8.0).to_u32() & 7u32
+    }
+    let ox: f64 = if near_origin && i == 0 && j == 0 {
+        0.0
+    } else {
+        (hash_seed(i, j, 92, seed) - 0.5) * 0.5
+    }
+    let oz: f64 = if near_origin && i == 0 && j == 0 {
+        0.0
+    } else {
+        (hash_seed(i, j, 93, seed) - 0.5) * 0.5
+    }
+    Region { i, j, t, x: (i.to_f64() + ox) * REG_SZ, z: (j.to_f64() + oz) * REG_SZ }
+}
+
+pub fn region_at_seed(x: f64, z: f64, seed: i32) -> RegionBlend {
+    let wx: f64 = x + noise2_seed(x / 130.0, z / 130.0, 41, seed) * 46.0
+    let wz: f64 = z + noise2_seed(x / 130.0, z / 130.0, 42, seed) * 46.0
+    let ci: i32 = round_i32(wx / REG_SZ)
+    let cj: i32 = round_i32(wz / REG_SZ)
+    let a: Region = region_cell(ci, cj, seed)
+    let b: Region = a
+    let da: f64 = 1.0e9
+    let db: f64 = 1.0e9
+    for di in -1i32..=1i32 {
+        for dj in -1i32..=1i32 {
+            let r: Region = region_cell(ci + di, cj + dj, seed)
+            let d: f64 = fast_hypot2(r.x - wx, r.z - wz)
+            if d < da {
+                b = a
+                db = da
+                a = r
+                da = d
+            } else if d < db {
+                b = r
+                db = d
+            }
+        }
+    }
+    let w: f64 = 0.5 + 0.5 * smooth_f64(0.0, 90.0, db - da)
+    RegionBlend { a, b, w, da }
+}
+
+priv fn theme_height(t: u32, x: f64, z: f64, r: Region, seed: i32) -> f64 {
+    let n: f64 = fbm_seed(x / 70.0, z / 70.0, 3u32, 3, seed)
+    let d: f64 = fast_hypot2(x - r.x, z - r.z)
+    match t {
+        0u32 => 34.0,
+        1u32 => 35.0 + n * 7.0 + smooth_f64(0.5, 0.85, ridge_seed(x / 210.0, z / 210.0, 4u32, 9, seed)) * 40.0 * smooth_f64(60.0, 140.0, d),
+        2u32 => {
+            let v: f64 = fbm_seed(x / 60.0, z / 60.0, 4u32, 5, seed) + 0.5 * smooth_f64(60.0, 20.0, d)
+            if v > 0.05 {
+                29.0 + std.f64.min(1.0, v * 2.2) * 13.0
+            } else {
+                29.0 + std.f64.max(-13.0, v * 38.0)
+            }
+        }
+        3u32 => {
+            let v: f64 = noise2_seed(x / 48.0, z / 48.0, 7, seed)
+            34.0 + n * 3.0 + smooth_f64(0.2, 0.28, v) * 13.0 + smooth_f64(0.5, 0.56, v) * 12.0
+        }
+        4u32 => {
+            let h: f64 = 35.0 + n * 4.0
+            let cx: i32 = floor_i32(x / 56.0)
+            let cz: i32 = floor_i32(z / 56.0)
+            for i in -1i32..=1i32 {
+                for j in -1i32..=1i32 {
+                    let px: f64 = ((cx + i).to_f64() + 0.5 + (hash_seed(cx + i, cz + j, 61, seed) - 0.5) * 0.7) * 56.0
+                    let pz: f64 = ((cz + j).to_f64() + 0.5 + (hash_seed(cx + i, cz + j, 62, seed) - 0.5) * 0.7) * 56.0
+                    let rad: f64 = 7.0 + hash_seed(cx + i, cz + j, 63, seed) * 14.0
+                    let q: f64 = fast_hypot2(x - px, z - pz) / rad
+                    if q < 1.35 {
+                        if q < 1.0 {
+                            h += -rad * 0.38 * (1.0 - q * q) + 1.5 * q
+                        } else {
+                            h += (1.35 - q) * 5.0
+                        }
+                    }
+                }
+            }
+            h
+        }
+        5u32 => 34.0 + n * 10.0,
+        6u32 => 36.0 + n * 6.0 + smooth_f64(0.55, 0.9, ridge_seed(x / 170.0, z / 170.0, 4u32, 13, seed)) * 44.0 * smooth_f64(50.0, 120.0, d),
+        _ => {
+            let cone_base: f64 = std.f64.max(0.0, 50.0 - std.f64.abs(d - 16.0) * 0.62)
+            let cone: f64 = if d < 16.0 { cone_base * (smooth_f64(4.0, 16.0, d) * 0.6 + 0.4) } else { cone_base }
+            35.0 + n * 5.0 + cone + smooth_f64(0.55, 0.9, ridge_seed(x / 120.0, z / 120.0, 3u32, 17, seed)) * 14.0
+        }
+    }
+}
+
+pub fn height_at_blend(x: f64, z: f64, rb: RegionBlend, seed: i32) -> i32 {
+    let h: f64 = theme_height(rb.a.t, x, z, rb.a, seed)
+    if rb.w < 1.0 {
+        h = lerp_f64(theme_height(rb.b.t, x, z, rb.b, seed), h, rb.w)
+    }
+    let hi: i32 = round_i32(h)
+    if hi < 14 { 14 } else if hi > WORLD_H - 12 { WORLD_H - 12 } else { hi }
+}
+
+pub fn height_at_seed(x: f64, z: f64, seed: i32) -> i32 {
+    let rb: RegionBlend = region_at_seed(x, z, seed)
+    height_at_blend(x, z, rb, seed)
+}
+
+@export("eb_height_at")
+pub fn eb_height_at(x: f64, z: f64, seed: i32) -> i32 {
+    height_at_seed(x, z, seed)
+}
+
+@export("eb_region_at")
+pub fn eb_region_at(x: f64, z: f64, seed: i32, mut out: [f64]) -> u32 {
+    if out.len() < 12u64 { return 0u32 }
+    let rb: RegionBlend = region_at_seed(x, z, seed)
+    out[0] = rb.a.i.to_f64()
+    out[1] = rb.a.j.to_f64()
+    out[2] = rb.a.t.to_f64()
+    out[3] = rb.a.x
+    out[4] = rb.a.z
+    out[5] = rb.b.i.to_f64()
+    out[6] = rb.b.j.to_f64()
+    out[7] = rb.b.t.to_f64()
+    out[8] = rb.b.x
+    out[9] = rb.b.z
+    out[10] = rb.w
+    out[11] = rb.da
+    1u32
+}
+
+@derive(Copy, Eq)
+pub struct Vault {
+    pub x: i32
+    pub z: i32
+    pub y: i32
+    pub rad: i32
+    pub sx: i32
+}
+
+@inline(always)
+pub fn vault_of_region(r: Region) -> Vault {
+    let o: i32 = if r.i != 0 || r.j != 0 { 0 } else { 88 }
+    let vx: i32 = round_i32(r.x) + o
+    let vz: i32 = round_i32(r.z) + o
+    Vault { x: vx, z: vz, y: 6, rad: 21, sx: vx + 13 }
+}
+
+@export("eb_vault_of")
+pub fn eb_vault_of(ri: i32, rj: i32, seed: i32, mut out: [i32]) -> u32 {
+    if out.len() < 5u64 { return 0u32 }
+    let r: Region = region_cell(ri, rj, seed)
+    let v: Vault = vault_of_region(r)
+    out[0] = v.x
+    out[1] = v.z
+    out[2] = v.y
+    out[3] = v.rad
+    out[4] = v.sx
+    1u32
+}
+
+// Lot structure kinds (0 = none/wilderness)
+pub const KIND_NONE: u32 = 0u32
+pub const KIND_CITY: u32 = 1u32
+pub const KIND_VAULTCITY: u32 = 2u32
+pub const KIND_CASTLE: u32 = 3u32
+pub const KIND_VILLAGE: u32 = 4u32
+pub const KIND_MILL: u32 = 5u32
+pub const KIND_HUT: u32 = 6u32
+pub const KIND_LIGHTHOUSE: u32 = 7u32
+pub const KIND_WRECK: u32 = 8u32
+pub const KIND_SALOON: u32 = 9u32
+pub const KIND_TOWER: u32 = 10u32
+pub const KIND_DOME: u32 = 11u32
+pub const KIND_LAUNCH: u32 = 12u32
+pub const KIND_MAST: u32 = 13u32
+pub const KIND_RUIN: u32 = 14u32
+pub const KIND_CABIN: u32 = 15u32
+pub const KIND_SLEEPER: u32 = 16u32
+pub const KIND_FORGE: u32 = 17u32
+
+@derive(Eq)
+pub struct LotInfo {
+    pub lx: i32
+    pub lz: i32
+    pub x: i32
+    pub z: i32
+    pub theme: u32
+    pub reg: Region
+    pub kind: u32
+    pub home: bool
+    pub h: i32
+    pub seed: u32
+    pub near_vault: bool
+}
+
+priv fn struct_rate(theme: u32) -> f64 {
+    match theme {
+        0u32 => 1.0,
+        1u32 => 0.42,
+        2u32 => 0.50,
+        3u32 => 0.34,
+        4u32 => 0.34,
+        5u32 => 0.14,
+        6u32 => 0.30,
+        _ => 0.25,
+    }
+}
+
+priv fn pick_struct(theme: u32, h72: u32) -> u32 {
+    match theme {
+        0u32 => KIND_CITY,
+        1u32 => match h72 % 5u32 { 0u32 => KIND_CASTLE, 4u32 => KIND_MILL, _ => KIND_VILLAGE },
+        2u32 => match h72 % 4u32 { 1u32 => KIND_LIGHTHOUSE, 2u32 => KIND_WRECK, _ => KIND_HUT },
+        3u32 => match h72 % 3u32 { 2u32 => KIND_TOWER, _ => KIND_SALOON },
+        4u32 => match h72 % 3u32 { 0u32 => KIND_DOME, 1u32 => KIND_LAUNCH, _ => KIND_MAST },
+        5u32 => KIND_RUIN,
+        6u32 => match h72 % 3u32 { 2u32 => KIND_SLEEPER, _ => KIND_CABIN },
+        _ => match h72 % 3u32 { 2u32 => KIND_MAST, _ => KIND_FORGE },
+    }
+}
+
+pub fn lot_info_seed(lx: i32, lz: i32, seed: i32) -> LotInfo {
+    let x: i32 = lx * LOT_SZ + 16
+    let z: i32 = lz * LOT_SZ + 16
+    let rb: RegionBlend = region_at_seed(x.to_f64(), z.to_f64(), seed)
+    let theme: u32 = rb.a.t
+    let home: bool = lx == 0 && lz == 0
+    let bx: i32 = lx * LOT_SZ
+    let bz: i32 = lz * LOT_SZ
+    let h0: i32 = height_at_seed((bx + 2).to_f64(), (bz + 2).to_f64(), seed)
+    let h1: i32 = height_at_seed((bx + 29).to_f64(), (bz + 2).to_f64(), seed)
+    let h2: i32 = height_at_seed((bx + 2).to_f64(), (bz + 29).to_f64(), seed)
+    let h3: i32 = height_at_seed((bx + 29).to_f64(), (bz + 29).to_f64(), seed)
+    let h4: i32 = height_at_seed((bx + 16).to_f64(), (bz + 16).to_f64(), seed)
+    let lo: i32 = h0
+    if h1 < lo { lo = h1 }
+    if h2 < lo { lo = h2 }
+    if h3 < lo { lo = h3 }
+    if h4 < lo { lo = h4 }
+    let hi: i32 = h0
+    if h1 > hi { hi = h1 }
+    if h2 > hi { hi = h2 }
+    if h3 > hi { hi = h3 }
+    if h4 > hi { hi = h4 }
+    let v: Vault = vault_of_region(rb.a)
+    let dxv: i32 = v.sx - x
+    let dzv: i32 = v.z - z
+    let near_vault: bool = (if dxv < 0 { -dxv } else { dxv }) < 22 && (if dzv < 0 { -dzv } else { dzv }) < 22
+    let kind: u32 = KIND_NONE
+    if theme == 0u32 {
+        if hi - lo <= 2 && lo > SEA_LVL { kind = KIND_CITY }
+    } else if !near_vault && rb.w > 0.8 && hash_seed(lx, lz, 71, seed) < struct_rate(theme) && hi - lo < (if theme == 1u32 { 9 } else { 7 }) {
+        kind = pick_struct(theme, hashi_seed(lx, lz, 72, seed))
+        if lo < SEA_LVL + 1 && kind != KIND_WRECK {
+            kind = if theme == 2u32 && lo > SEA_LVL - 5 { KIND_WRECK } else { KIND_NONE }
+        }
+        if kind == KIND_WRECK && lo > SEA_LVL + 2 { kind = KIND_HUT }
+    }
+    if near_vault && theme == 0u32 { kind = KIND_VAULTCITY }
+    LotInfo {
+        lx, lz, x, z, theme, reg: rb.a, kind, home, h: h4,
+        seed: hashi_seed(lx, lz, 73, seed), near_vault,
+    }
+}
+
+@export("eb_lot_info")
+pub fn eb_lot_info(lx: i32, lz: i32, seed: i32, mut out: [i32]) -> u32 {
+    if out.len() < 12u64 { return 0u32 }
+    let l: LotInfo = lot_info_seed(lx, lz, seed)
+    out[0] = l.lx
+    out[1] = l.lz
+    out[2] = l.x
+    out[3] = l.z
+    out[4] = l.theme.to_i32()
+    out[5] = l.reg.i
+    out[6] = l.reg.j
+    out[7] = l.kind.to_i32()
+    out[8] = if l.home { 1 } else { 0 }
+    out[9] = l.h
+    out[10] = l.seed.cast_signed()
+    out[11] = if l.near_vault { 1 } else { 0 }
+    1u32
+}
+
+// ---------- Lot Structure Writer Context ----------
+
+@inline(always)
+priv fn chunk_idx(x: i32, y: i32, z: i32) -> u64 {
+    ((y * 16 + z) * 16 + x).to_u64()
+}
+
+@inline(always)
+priv fn theme_top_mat(t: u32) -> u8 {
+    match t {
+        0u32 => ID_MEADOW,
+        1u32 => ID_MEADOW,
+        2u32 => ID_SAND,
+        3u32 => ID_RED_ROCK,
+        4u32 => ID_MOON_DUST,
+        5u32 => ID_MOSS,
+        6u32 => ID_SNOW,
+        _ => ID_ASH,
+    }
+}
+
+priv fn lot_put(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, x: i32, y: i32, z: i32, id: u8) {
+    let wx: i32 = bx + x
+    let wz: i32 = bz + z
+    let dx: i32 = wx - sv.sx
+    let dz: i32 = wz - sv.z
+    if dx > -5 && dx < 5 && dz > -5 && dz < 5 {
+        if fast_hypot2(dx.to_f64(), dz.to_f64()) < 4.6 { return }
+    }
+    let a: i32 = wx - ox
+    let b: i32 = wz - oz
+    if a >= 0 && b >= 0 && a < 16 && b < 16 && y > 0 && y < WORLD_H {
+        d[chunk_idx(a, y, b)] = id
+    }
+}
+
+priv fn lot_inside(bx: i32, bz: i32, ox: i32, oz: i32, x: i32, z: i32) -> bool {
+    let a: i32 = bx + x - ox
+    let b: i32 = bz + z - oz
+    a >= 0 && b >= 0 && a < 16 && b < 16
+}
+
+priv fn lot_ground(bx: i32, bz: i32, seed: i32, x: i32, z: i32) -> i32 {
+    height_at_seed((bx + x).to_f64(), (bz + z).to_f64(), seed)
+}
+
+priv fn lot_column(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, seed: i32, x: i32, z: i32, y: i32) {
+    if !lot_inside(bx, bz, ox, oz, x, z) { return }
+    let h: i32 = lot_ground(bx, bz, seed, x, z)
+    let j: i32 = h - 3
+    while j < y {
+        lot_put(mut d, bx, bz, ox, oz, sv, x, j, z, ID_EARTH)
+        j += 1
+    }
+    j = y + 1
+    while j <= h {
+        lot_put(mut d, bx, bz, ox, oz, sv, x, j, z, 0u8)
+        j += 1
+    }
+}
+
+priv fn lot_pad(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, seed: i32, lot_h: i32, x0: i32, z0: i32, x1: i32, z1: i32, id: u8) -> i32 {
+    let y: i32 = lot_h
+    let x: i32 = x0
+    while x <= x1 {
+        let z: i32 = z0
+        while z <= z1 {
+            if lot_inside(bx, bz, ox, oz, x, z) {
+                let h: i32 = lot_ground(bx, bz, seed, x, z)
+                let lo: i32 = if h < y { h } else { y }
+                let hi: i32 = if h > y { h } else { y }
+                let j: i32 = lo - 2
+                while j <= y {
+                    lot_put(mut d, bx, bz, ox, oz, sv, x, j, z, id)
+                    j += 1
+                }
+                j = y + 1
+                while j < hi + 8 {
+                    lot_put(mut d, bx, bz, ox, oz, sv, x, j, z, 0u8)
+                    j += 1
+                }
+            }
+            z += 1
+        }
+        x += 1
+    }
+    y
+}
+
+priv fn build_lamp_post(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, x: i32, y: i32, z: i32) {
+    for i in 1i32..6i32 {
+        lot_put(mut d, bx, bz, ox, oz, sv, x, y + i, z, ID_COAL)
+    }
+    lot_put(mut d, bx, bz, ox, oz, sv, x, y + 6, z, ID_LAMP)
+}
+
+priv fn build_tree(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, seed: i32, mut r: Prng, x: i32, z: i32, big: bool) {
+    let y: i32 = lot_ground(bx, bz, seed, x, z)
+    if y < SEA_LVL { return }
+    let h: i32 = 4 + prng_int(mut r, 0, 3) + (if big { 4 } else { 0 })
+    let pick: i32 = prng_int(mut r, 0, 3)
+    let c: u8 = match pick { 2 => ID_FERN, 3 => ID_MOSS, _ => ID_LEAF }
+    let rad: i32 = if big { 4 } else { 2 }
+    for i in 1i32..=h {
+        lot_put(mut d, bx, bz, ox, oz, sv, x, y + i, z, ID_TIMBER)
+    }
+    let j: i32 = -1
+    while j <= rad {
+        let jpos: f64 = if j > 0 { j.to_f64() } else { 0.0 }
+        let q: f64 = rad.to_f64() - jpos * 0.8
+        let q2: f64 = q * q + 0.5
+        let a: i32 = -rad
+        while a <= rad {
+            let b: i32 = -rad
+            while b <= rad {
+                if (a * a + b * b).to_f64() <= q2 {
+                    lot_put(mut d, bx, bz, ox, oz, sv, x + a, y + h + j, z + b, c)
+                }
+                b += 1
+            }
+            a += 1
+        }
+        j += 1
+    }
+}
+
+priv fn build_pine(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, seed: i32, mut r: Prng, x: i32, z: i32) {
+    let y: i32 = lot_ground(bx, bz, seed, x, z)
+    let h: i32 = 7 + prng_int(mut r, 0, 5)
+    for i in 1i32..h {
+        lot_put(mut d, bx, bz, ox, oz, sv, x, y + i, z, ID_TIMBER)
+    }
+    let i: i32 = 2
+    while i <= h + 1 {
+        let rem: i32 = h - i
+        let q: f64 = if i > h { 0.0 } else { (rem % 3).to_f64() + (if rem > 5 { 1.4 } else { 0.4 }) }
+        let a: i32 = -3
+        while a <= 3 {
+            let b: i32 = -3
+            while b <= 3 {
+                let aa: i32 = if a < 0 { -a } else { a }
+                let bb: i32 = if b < 0 { -b } else { b }
+                if (aa + bb).to_f64() <= q + 0.5 {
+                    let mat: u8 = if rem % 3 == 0 { ID_SNOW } else { ID_PINE }
+                    lot_put(mut d, bx, bz, ox, oz, sv, x + a, y + i, z + b, mat)
+                }
+                b += 1
+            }
+            a += 1
+        }
+        i += 1
+    }
+}
+
+priv fn build_palm(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, seed: i32, mut r: Prng, x: i32, z: i32) {
+    let y: i32 = lot_ground(bx, bz, seed, x, z)
+    if y < SEA_LVL { return }
+    let h: i32 = 6 + prng_int(mut r, 0, 3)
+    let px: i32 = x
+    for i in 1i32..=h {
+        if i > 3 && i % 3 == 0 { px += 1 }
+        lot_put(mut d, bx, bz, ox, oz, sv, px, y + i, z, ID_TIMBER)
+    }
+    for dir in 0i32..4i32 {
+        let da: i32 = match dir { 0 => 1, 1 => -1, _ => 0 }
+        let db: i32 = match dir { 2 => 1, 3 => -1, _ => 0 }
+        for k in 1i32..=4i32 {
+            let dy: i32 = if k < 3 { 1 } else if k < 4 { 0 } else { -1 }
+            lot_put(mut d, bx, bz, ox, oz, sv, px + da * k, y + h + dy, z + db * k, ID_LEAF)
+        }
+    }
+    lot_put(mut d, bx, bz, ox, oz, sv, px, y + h + 1, z, ID_LEAF)
+}
+
+priv fn build_cactus(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, seed: i32, x: i32, z: i32) {
+    let y: i32 = lot_ground(bx, bz, seed, x, z)
+    for i in 1i32..6i32 { lot_put(mut d, bx, bz, ox, oz, sv, x, y + i, z, ID_FERN) }
+    lot_put(mut d, bx, bz, ox, oz, sv, x + 1, y + 3, z, ID_FERN)
+    lot_put(mut d, bx, bz, ox, oz, sv, x + 2, y + 3, z, ID_FERN)
+    lot_put(mut d, bx, bz, ox, oz, sv, x + 2, y + 4, z, ID_FERN)
+    lot_put(mut d, bx, bz, ox, oz, sv, x - 1, y + 2, z, ID_FERN)
+    lot_put(mut d, bx, bz, ox, oz, sv, x - 1, y + 3, z, ID_FERN)
+}
+
+priv fn build_bloom(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, seed: i32, mut r: Prng, x: i32, z: i32) {
+    let y: i32 = lot_ground(bx, bz, seed, x, z)
+    let h: i32 = 9 + prng_int(mut r, 0, 14)
+    let c: u8 = match prng_int(mut r, 0, 4) {
+        0 => ID_BUBBLEGUM, 1 => ID_SUNFLOWER, 2 => ID_PLUM, 3 => ID_CHALK, _ => ID_TANGERINE,
+    }
+    for i in 1i32..=h {
+        lot_put(mut d, bx, bz, ox, oz, sv, x, y + i, z, ID_FERN)
+        if i < 4 {
+            lot_put(mut d, bx, bz, ox, oz, sv, x + 1, y + i, z, ID_FERN)
+            lot_put(mut d, bx, bz, ox, oz, sv, x, y + i, z + 1, ID_FERN)
+        }
+    }
+    for a in -5i32..=5i32 {
+        for b in -5i32..=5i32 {
+            let dist: f64 = fast_hypot2(a.to_f64(), b.to_f64())
+            let ang: f64 = std.f64.atan2(b.to_f64(), a.to_f64())
+            if dist < 1.6 {
+                lot_put(mut d, bx, bz, ox, oz, sv, x + a, y + h + 1, z + b, ID_SUNFLOWER)
+            } else if dist < 3.4 + std.f64.cos(ang * 5.0) * 1.7 {
+                let dy: i32 = if dist > 3.5 { 2 } else { 1 }
+                lot_put(mut d, bx, bz, ox, oz, sv, x + a, y + h + dy, z + b, c)
+            }
+        }
+    }
+}
+
+priv fn build_shroom(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, seed: i32, mut r: Prng, x: i32, z: i32) {
+    let y: i32 = lot_ground(bx, bz, seed, x, z)
+    let h: i32 = 4 + prng_int(mut r, 0, 6)
+    let rad: i32 = 3 + prng_int(mut r, 0, 2)
+    let c: u8 = match prng_int(mut r, 0, 2) { 0 => ID_TOMATO, 1 => ID_PLUM, _ => ID_TANGERINE }
+    for i in 1i32..=h { lot_put(mut d, bx, bz, ox, oz, sv, x, y + i, z, ID_CHALK) }
+    for j in 0i32..rad {
+        let a: i32 = -rad
+        while a <= rad {
+            let b: i32 = -rad
+            while b <= rad {
+                let dist: f64 = fast_hypot2(a.to_f64(), b.to_f64())
+                let rj: f64 = (rad - j).to_f64()
+                if dist <= rj + 0.3 && dist > rj - 2.2 {
+                    let mat: u8 = if (a * 3 + b * 5 + j) % 7 == 0 { ID_LAMP } else { c }
+                    lot_put(mut d, bx, bz, ox, oz, sv, x + a, y + h + j, z + b, mat)
+                }
+                b += 1
+            }
+            a += 1
+        }
+    }
+}
+
+priv fn build_ice(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, seed: i32, mut r: Prng, x: i32, z: i32) {
+    let y: i32 = lot_ground(bx, bz, seed, x, z)
+    let h: i32 = 6 + prng_int(mut r, 0, 10)
+    for i in 0i32..h {
+        let q: f64 = (1.0 - i.to_f64() / h.to_f64()) * 2.6
+        for a in -2i32..=2i32 {
+            for b in -2i32..=2i32 {
+                let aa: i32 = if a < 0 { -a } else { a }
+                let bb: i32 = if b < 0 { -b } else { b }
+                if (aa + bb).to_f64() <= q {
+                    let mat: u8 = if i % 4 == 3 { ID_GLOW_CRYSTAL } else { ID_ICE }
+                    lot_put(mut d, bx, bz, ox, oz, sv, x + a, y + i, z + b, mat)
+                }
+            }
+        }
+    }
+}
+
+priv fn build_shell(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, x0: i32, z0: i32, w: i32, dep: i32, y: i32, h: i32, wall: u8, trim: u8, win_mat: u8, gap: i32) {
+    let g: i32 = if gap <= 0 { 3 } else { gap }
+    let wm: u8 = if win_mat == 0u8 { ID_WINDOW } else { win_mat }
+    for j in 0i32..h {
+        for a in 0i32..w {
+            for b in 0i32..dep {
+                let ex: bool = a == 0 || a == w - 1
+                let ez: bool = b == 0 || b == dep - 1
+                let fl: bool = j % 5 == 4
+                if ex || ez {
+                    let u: i32 = if ex { b } else { a }
+                    let n: i32 = if ex { dep } else { w }
+                    let is_win: bool = !(ex && ez) && u > 0 && u < n - 1 && (u % g) != 0 && (j % 5) > 0 && (j % 5) < 4
+                    let mat: u8 = if is_win { wm } else if (fl || (ex && ez)) && trim != 0u8 { trim } else { wall }
+                    lot_put(mut d, bx, bz, ox, oz, sv, x0 + a, y + j, z0 + b, mat)
+                } else if fl && !(a < 3 && b < 3) {
+                    lot_put(mut d, bx, bz, ox, oz, sv, x0 + a, y + j, z0 + b, ID_PLANK)
+                } else {
+                    lot_put(mut d, bx, bz, ox, oz, sv, x0 + a, y + j, z0 + b, 0u8)
+                }
+            }
+        }
+    }
+    let c: i32 = w / 2
+    for j in 0i32..4i32 {
+        for a in -1i32..=1i32 {
+            lot_put(mut d, bx, bz, ox, oz, sv, x0 + c + a, y + j, z0, 0u8)
+        }
+    }
+}
+
+priv fn build_gable(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, x0: i32, z0: i32, w: i32, dep: i32, y: i32, c: u8) {
+    let top_j: i32 = (w + 1) / 2
+    for j in 0i32..=top_j {
+        let b: i32 = -1
+        while b <= dep {
+            let a: i32 = j - 1
+            while a <= w - j {
+                if a == j - 1 || a == w - j || b == 0 || b == dep - 1 {
+                    let mat: u8 = if a == j - 1 || a == w - j { c } else { ID_CHALK }
+                    lot_put(mut d, bx, bz, ox, oz, sv, x0 + a, y + j, z0 + b, mat)
+                }
+                a += 1
+            }
+            b += 1
+        }
+    }
+}
+
+priv fn build_house(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, seed: i32, lot_h: i32, x: i32, z: i32, w: i32, dep: i32, wall: u8, roof: u8) -> i32 {
+    let y: i32 = lot_pad(mut d, bx, bz, ox, oz, sv, seed, lot_h, x - 1, z - 1, x + w, z + dep, ID_STONE)
+    build_shell(mut d, bx, bz, ox, oz, sv, x, z, w, dep, y + 1, 5, wall, ID_TIMBER, ID_WINDOW, 3)
+    build_gable(mut d, bx, bz, ox, oz, sv, x, z, w, dep, y + 6, roof)
+    lot_put(mut d, bx, bz, ox, oz, sv, x + 2, y + 2, z + dep - 2, ID_LAMP)
+    y
+}
+
+priv fn build_roads(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, seed: i32) -> i32 {
+    let y: i32 = 34
+    for a in 0i32..32i32 {
+        for b in 0i32..32i32 {
+            lot_column(mut d, bx, bz, ox, oz, sv, seed, a, b, y)
+            let rx: bool = a < 8
+            let rz: bool = b < 8
+            if rx || rz {
+                let mid: bool = (rx && !rz && (a == 3 || a == 4) && (b % 6) < 3) || (rz && !rx && (b == 3 || b == 4) && (a % 6) < 3)
+                let zebra: bool = (rx && b == 9 && (a % 2) == 0) || (rz && a == 9 && (b % 2) == 0)
+                lot_put(mut d, bx, bz, ox, oz, sv, a, y, b, if mid || zebra { ID_ROAD_PAINT } else { ID_ROAD })
+            } else {
+                let mat: u8 = if a < 10 || b < 10 || a > 29 || b > 29 { ID_PAVEMENT } else { ID_MEADOW }
+                lot_put(mut d, bx, bz, ox, oz, sv, a, y, b, mat)
+            }
+        }
+    }
+    build_lamp_post(mut d, bx, bz, ox, oz, sv, 9, y, 9)
+    build_lamp_post(mut d, bx, bz, ox, oz, sv, 9, y, 24)
+    build_lamp_post(mut d, bx, bz, ox, oz, sv, 24, y, 9)
+    y
+}
+
+priv fn build_plaza(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, seed: i32, mut r: Prng, y: i32) {
+    for a in 10i32..31i32 {
+        for b in 10i32..31i32 {
+            lot_put(mut d, bx, bz, ox, oz, sv, a, y, b, if ((a + b) & 1) != 0 { ID_CHALK } else { ID_MINT })
+        }
+    }
+    build_lamp_post(mut d, bx, bz, ox, oz, sv, 12, y, 12)
+    build_lamp_post(mut d, bx, bz, ox, oz, sv, 28, y, 12)
+    build_lamp_post(mut d, bx, bz, ox, oz, sv, 12, y, 28)
+    build_lamp_post(mut d, bx, bz, ox, oz, sv, 28, y, 28)
+    // Two terraced LEGO sloped banks frame the plaza
+    for side in 0i32..2i32 {
+        let mid: i32 = if side == 0 { 14 } else { 27 }
+        for z in 15i32..=25i32 {
+            let x: i32 = mid - 2
+            while x <= mid + 2 {
+                let dx: i32 = if x < mid { mid - x } else { x - mid }
+                let dz: i32 = (if z < 20 { 20 - z } else { z - 20 }) - 3
+                let edge: i32 = if dx > dz { dx } else { dz }
+                if edge <= 2 && !(x == mid && z == 20) {
+                    lot_put(mut d, bx, bz, ox, oz, sv, x, y, z, if edge == 2 { ID_PAVEMENT } else { ID_MOSS })
+                    if edge < 2 {
+                        let dir: u32 = if x < mid { 1u32 } else if x > mid { 2u32 } else if z < 20 { 3u32 } else { 4u32 }
+                        let top_m: u8 = if edge == 0 { ID_FERN } else { slope_id_of(ID_MEADOW, dir) }
+                        lot_put(mut d, bx, bz, ox, oz, sv, x, y + 1, z, top_m)
+                    }
+                }
+                x += 1
+            }
+        }
+    }
+    build_tree(mut d, bx, bz, ox, oz, sv, seed, mut r, 27, 20, false)
+    build_tree(mut d, bx, bz, ox, oz, sv, seed, mut r, 14, 20, false)
+    for a in 0i32..5i32 {
+        for j in 1i32..4i32 {
+            let mat: u8 = if j == 3 { ID_TANGERINE } else if (a % 4) != 0 { 0u8 } else { ID_TIMBER }
+            lot_put(mut d, bx, bz, ox, oz, sv, 18 + a, y + j, 29, mat)
+        }
+    }
+}
+
+priv fn build_city(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, seed: i32, l: LotInfo, mut r: Prng) {
+    let y: i32 = build_roads(mut d, bx, bz, ox, oz, sv, seed)
+    let t: f64 = prng_next(mut r)
+    let dist: f64 = fast_hypot2(l.x.to_f64() - l.reg.x, l.z.to_f64() - l.reg.z)
+    let core: f64 = 1.0 - std.f64.min(1.0, dist / 230.0)
+    if l.home {
+        build_plaza(mut d, bx, bz, ox, oz, sv, seed, mut r, y)
+        return
+    }
+    if t < 0.16 {
+        for _i in 0i32..7i32 {
+            let tx: i32 = 13 + prng_int(mut r, 0, 15)
+            let tz: i32 = 13 + prng_int(mut r, 0, 15)
+            let big: bool = prng_chance(mut r, 0.2)
+            build_tree(mut d, bx, bz, ox, oz, sv, seed, mut r, tx, tz, big)
+        }
+        for a in 18i32..24i32 {
+            for b in 18i32..24i32 {
+                lot_put(mut d, bx, bz, ox, oz, sv, a, y, b, ID_ICE)
+            }
+        }
+        return
+    }
+    let pal_i: i32 = prng_int(mut r, 0, 9)
+    let pal0: u8 = match pal_i {
+        0 => ID_TOMATO, 1 => ID_SUNFLOWER, 2 => ID_LAGOON, 3 => ID_COBALT, 4 => ID_CHALK,
+        5 => ID_TANGERINE, 6 => ID_BUBBLEGUM, 7 => ID_SLATE, 8 => ID_PLUM, _ => ID_MINT,
+    }
+    let pal1: u8 = match pal_i {
+        3 => ID_FOG, 4 => ID_SLATE, 5 => ID_DUNE, 7 => ID_NEON_MINT, 8 => ID_SUNFLOWER, _ => ID_CHALK,
+    }
+    if t < 0.5 {
+        let x: i32 = 11
+        while x < 26 {
+            let w: i32 = prng_int(mut r, 7, 9)
+            let h: i32 = 5 * prng_int(mut r, 1, 4)
+            if x + w > 31 { break }
+            let c: u8 = match prng_int(mut r, 0, 6) {
+                0 => ID_TOMATO, 1 => ID_CHALK, 2 => ID_SUNFLOWER, 3 => ID_MINT,
+                4 => ID_BUBBLEGUM, 5 => ID_LAGOON, _ => ID_DUNE,
+            }
+            let dep: i32 = prng_int(mut r, 12, 18)
+            build_shell(mut d, bx, bz, ox, oz, sv, x, 11, w, dep, y + 1, h, c, ID_CHALK, ID_WINDOW, 2)
+            for a in 0i32..w {
+                lot_put(mut d, bx, bz, ox, oz, sv, x + a, y + 5, 10, if (a & 1) != 0 { c } else { ID_CHALK })
+            }
+            if prng_chance(mut r, 0.5) {
+                for a in 1..(w - 1) {
+                    let nm: u8 = if prng_chance(mut r, 0.5) { ID_NEON_ROSE } else { ID_NEON_MINT }
+                    lot_put(mut d, bx, bz, ox, oz, sv, x + a, y + 6, 10, nm)
+                }
+            }
+            for a in 0i32..w { lot_put(mut d, bx, bz, ox, oz, sv, x + a, y + 1 + h, 11, ID_CHALK) }
+            x += w
+        }
+        return
+    }
+    let w: i32 = 19
+    let x: i32 = 11
+    let raw_h: i32 = round_i32((2.0 + prng_next(mut r) * 5.0) * (0.35 + core))
+    let h: i32 = 5 * (if raw_h < 2 { 2 } else { raw_h })
+    let base: i32 = y + 1
+    let tiers: i32 = prng_int(mut r, 1, 3)
+    for i in 0i32..tiers {
+        if w <= 6 { break }
+        if base + h > WORLD_H - 8 {
+            let cap: i32 = ((WORLD_H - 8 - base) / 5) * 5
+            h = if cap < 5 { 5 } else { cap }
+        }
+        let wall_c: u8 = if (i & 1) != 0 { pal1 } else { pal0 }
+        let gap: i32 = prng_int(mut r, 2, 5)
+        build_shell(mut d, bx, bz, ox, oz, sv, x, x, w, w, base, h, wall_c, pal1, ID_WINDOW, gap)
+        base += h
+        for a in 0i32..w {
+            for b in 0i32..w { lot_put(mut d, bx, bz, ox, oz, sv, x + a, base - 1, x + b, ID_SLATE) }
+        }
+        let cut: i32 = prng_int(mut r, 2, 3)
+        x += cut
+        w -= cut * 2
+        h = 5 * prng_int(mut r, 1, 3)
+        if base > WORLD_H - 16 { break }
+    }
+    for j in 0i32..5i32 { lot_put(mut d, bx, bz, ox, oz, sv, 20, base + j, 20, ID_COAL) }
+    lot_put(mut d, bx, bz, ox, oz, sv, 20, base + 5, 20, ID_NEON_ROSE)
+}
+
+priv fn build_structure(mut d: [u8], bx: i32, bz: i32, ox: i32, oz: i32, sv: Vault, seed: i32, l: LotInfo, mut r: Prng) {
+    match l.kind {
+        1u32 => build_city(mut d, bx, bz, ox, oz, sv, seed, l, mut r),
+        2u32 => { let _ = build_roads(mut d, bx, bz, ox, oz, sv, seed) },
+        3u32 => {
+            // Castle
+            let y: i32 = lot_pad(mut d, bx, bz, ox, oz, sv, seed, l.h, 1, 1, 30, 30, ID_STONE)
+            let w: u8 = match prng_int(mut r, 0, 2) { 1 => ID_DUNE, _ => ID_FOG }
+            let f: u8 = match prng_int(mut r, 0, 3) { 0 => ID_TOMATO, 1 => ID_COBALT, 2 => ID_PLUM, _ => ID_SUNFLOWER }
+            for a in 2i32..30i32 {
+                for j in 1i32..9i32 {
+                    if j == 8 && (a % 3) == 0 { continue }
+                    for ei in 0i32..4i32 {
+                        let e: i32 = match ei { 0 => 2, 1 => 3, 2 => 28, _ => 29 }
+                        if j > 6 && (e == 3 || e == 28) { continue }
+                        lot_put(mut d, bx, bz, ox, oz, sv, a, y + j, e, w)
+                        lot_put(mut d, bx, bz, ox, oz, sv, e, y + j, a, w)
+                    }
+                }
+            }
+            for j in 1i32..6i32 {
+                for a in 14i32..18i32 {
+                    lot_put(mut d, bx, bz, ox, oz, sv, a, y + j, 2, 0u8)
+                    lot_put(mut d, bx, bz, ox, oz, sv, a, y + j, 3, 0u8)
+                }
+            }
+            for ci in 0i32..4i32 {
+                let cx: i32 = if (ci & 1) == 0 { 4 } else { 27 }
+                let cz: i32 = if ci < 2 { 4 } else { 27 }
+                let th: i32 = prng_int(mut r, 12, 17)
+                for j in 1..(th + 7) {
+                    for a in -3i32..=3i32 {
+                        for b in -3i32..=3i32 {
+                            let dist: f64 = fast_hypot2(a.to_f64(), b.to_f64())
+                            if j < th {
+                                if dist < 3.4 && dist > 2.2 {
+                                    let mat: u8 = if (j % 5) == 3 && (a == 0 || b == 0) { ID_LAMP } else { w }
+                                    lot_put(mut d, bx, bz, ox, oz, sv, cx + a, y + j, cz + b, mat)
+                                }
+                            } else if dist < 3.9 - (j - th).to_f64() * 0.55 {
+                                lot_put(mut d, bx, bz, ox, oz, sv, cx + a, y + j, cz + b, f)
+                            }
+                        }
+                    }
+                }
+            }
+            let k: i32 = 5 * prng_int(mut r, 3, 5)
+            build_shell(mut d, bx, bz, ox, oz, sv, 10, 13, 12, 12, y + 1, k, w, ID_SLATE, ID_WINDOW, 4)
+            for a in 0i32..12i32 {
+                for b in 0i32..12i32 {
+                    lot_put(mut d, bx, bz, ox, oz, sv, 10 + a, y + k, 13 + b, ID_PLANK)
+                    if ((a % 11) == 0 || (b % 11) == 0) && ((a + b) & 1) != 0 {
+                        lot_put(mut d, bx, bz, ox, oz, sv, 10 + a, y + k + 1, 13 + b, w)
+                    }
+                }
+            }
+            for j in 0i32..9i32 { lot_put(mut d, bx, bz, ox, oz, sv, 16, y + k + j, 19, ID_TIMBER) }
+            for a in 1i32..6i32 {
+                for j in 5i32..9i32 { lot_put(mut d, bx, bz, ox, oz, sv, 16 + a, y + k + j, 19, f) }
+            }
+        }
+        4u32 => {
+            // Village
+            let wall: u8 = if prng_int(mut r, 0, 1) == 0 { ID_CHALK } else { ID_DUNE }
+            let _ = build_house(mut d, bx, bz, ox, oz, sv, seed, l.h, 4, 5, 9, 8, wall, ID_ROOF)
+            let roof2: u8 = if prng_int(mut r, 0, 1) == 0 { ID_ROOF } else { ID_SUNFLOWER }
+            let _ = build_house(mut d, bx, bz, ox, oz, sv, seed, l.h, 19, 6, 8, 9, wall, roof2)
+            if prng_chance(mut r, 0.7) {
+                let _ = build_house(mut d, bx, bz, ox, oz, sv, seed, l.h, 6, 19, 8, 8, wall, ID_COBALT)
+            } else {
+                let y: i32 = lot_pad(mut d, bx, bz, ox, oz, sv, seed, l.h, 18, 18, 28, 28, ID_EARTH)
+                for a in 19i32..28i32 {
+                    let b: i32 = 19
+                    while b < 28 {
+                        let mat: u8 = if prng_chance(mut r, 0.6) { ID_SUNFLOWER } else { ID_LEAF }
+                        lot_put(mut d, bx, bz, ox, oz, sv, a, y + 1, b, mat)
+                        b += 2
+                    }
+                }
+            }
+            build_tree(mut d, bx, bz, ox, oz, sv, seed, mut r, 24, 25, true)
+        }
+        5u32 => {
+            // Windmill
+            let y: i32 = lot_pad(mut d, bx, bz, ox, oz, sv, seed, l.h, 10, 10, 21, 21, ID_STONE)
+            for j in 1i32..16i32 {
+                let q: f64 = 5.0 - j.to_f64() * 0.14
+                for a in -5i32..=5i32 {
+                    for b in -5i32..=5i32 {
+                        let dist: f64 = fast_hypot2(a.to_f64(), b.to_f64())
+                        let ab: i32 = if a < 0 { -a } else { a }
+                        if dist < q && dist > q - 1.3 && !(b < -3 && j < 5 && ab < 2) {
+                            lot_put(mut d, bx, bz, ox, oz, sv, 16 + a, y + j, 16 + b, ID_CHALK)
+                        }
+                    }
+                }
+            }
+            for j in 0i32..4i32 {
+                for a in -4i32..=4i32 {
+                    for b in -4i32..=4i32 {
+                        if fast_hypot2(a.to_f64(), b.to_f64()) < (4 - j).to_f64() {
+                            lot_put(mut d, bx, bz, ox, oz, sv, 16 + a, y + 16 + j, 16 + b, ID_ROOF)
+                        }
+                    }
+                }
+            }
+            for k in -9i32..=9i32 {
+                let mat: u8 = if (k % 3) != 0 { ID_PLANK } else { ID_TIMBER }
+                for w in 0i32..2i32 {
+                    lot_put(mut d, bx, bz, ox, oz, sv, 16 + k, y + 14 + w, 10, mat)
+                    lot_put(mut d, bx, bz, ox, oz, sv, 16 + w, y + 14 + k, 10, mat)
+                }
+            }
+        }
+        6u32 => {
+            // Island hut
+            let y: i32 = lot_pad(mut d, bx, bz, ox, oz, sv, seed, l.h, 8, 8, 22, 22, ID_SAND)
+            for pi in 0i32..4i32 {
+                let pa: i32 = if (pi & 1) == 0 { 9 } else { 20 }
+                let pb: i32 = if pi < 2 { 9 } else { 20 }
+                for j in 1i32..4i32 { lot_put(mut d, bx, bz, ox, oz, sv, pa, y + j, pb, ID_TIMBER) }
+            }
+            for a in 8i32..22i32 {
+                for b in 8i32..22i32 { lot_put(mut d, bx, bz, ox, oz, sv, a, y + 4, b, ID_PLANK) }
+            }
+            build_shell(mut d, bx, bz, ox, oz, sv, 9, 11, 10, 9, y + 5, 5, ID_LAGOON, ID_CHALK, ID_WINDOW, 3)
+            build_gable(mut d, bx, bz, ox, oz, sv, 9, 11, 10, 9, y + 10, ID_SUNFLOWER)
+            for j in 1i32..5i32 { lot_put(mut d, bx, bz, ox, oz, sv, 14, y + j, 7 - (4 - j), ID_PLANK) }
+            build_palm(mut d, bx, bz, ox, oz, sv, seed, mut r, 26, 26)
+            build_palm(mut d, bx, bz, ox, oz, sv, seed, mut r, 4, 25)
+        }
+        7u32 => {
+            // Lighthouse
+            let y: i32 = lot_pad(mut d, bx, bz, ox, oz, sv, seed, l.h, 9, 9, 22, 22, ID_STONE)
+            for j in 1i32..30i32 {
+                let q: f64 = 5.0 - j.to_f64() * 0.08
+                let mat: u8 = if ((j / 5) & 1) != 0 { ID_TOMATO } else { ID_CHALK }
+                for a in -5i32..=5i32 {
+                    for b in -5i32..=5i32 {
+                        let dist: f64 = fast_hypot2(a.to_f64(), b.to_f64())
+                        let ab: i32 = if a < 0 { -a } else { a }
+                        if dist < q && dist > q - 1.4 && !(b < -2 && j < 5 && ab < 2) {
+                            lot_put(mut d, bx, bz, ox, oz, sv, 16 + a, y + j, 16 + b, mat)
+                        }
+                    }
+                }
+            }
+            for j in 30i32..34i32 {
+                let mat: u8 = if j == 33 { ID_TOMATO } else { ID_LAMP }
+                for a in -2i32..=2i32 {
+                    for b in -2i32..=2i32 { lot_put(mut d, bx, bz, ox, oz, sv, 16 + a, y + j, 16 + b, mat) }
+                }
+            }
+        }
+        8u32 => {
+            // Shipwreck
+            let gh: i32 = lot_ground(bx, bz, seed, 16, 16)
+            let y: i32 = if gh > SEA_LVL - 2 { gh } else { SEA_LVL - 2 }
+            for b in 3i32..28i32 {
+                let w: f64 = 5.0 * std.f64.sin((b - 2).to_f64() / 27.0 * std.f64.PI) + 1.0
+                for j in 0i32..7i32 {
+                    if prng_chance(mut r, 0.14) { continue }
+                    let q: i32 = round_i32(w * (0.5 + j.to_f64() * 0.08))
+                    lot_put(mut d, bx, bz, ox, oz, sv, 16 - q, y + j, b, ID_PLANK)
+                    lot_put(mut d, bx, bz, ox, oz, sv, 16 + q, y + j, b, ID_TIMBER)
+                    if j == 0 {
+                        let a: i32 = -q
+                        while a <= q {
+                            lot_put(mut d, bx, bz, ox, oz, sv, 16 + a, y, b, ID_TIMBER)
+                            a += 1
+                        }
+                    }
+                }
+            }
+            for j in 1i32..17i32 { lot_put(mut d, bx, bz, ox, oz, sv, 16, y + j, 15, ID_TIMBER) }
+            for a in -4i32..=4i32 {
+                for j in 9i32..15i32 {
+                    if prng_chance(mut r, 0.75) { lot_put(mut d, bx, bz, ox, oz, sv, 16 + a, y + j, 14, ID_COAL) }
+                }
+            }
+            lot_put(mut d, bx, bz, ox, oz, sv, 16, y + 1, 20, ID_SUNFLOWER)
+            lot_put(mut d, bx, bz, ox, oz, sv, 17, y + 1, 20, ID_LAMP)
+        }
+        9u32 => {
+            // Saloon row
+            let y: i32 = lot_pad(mut d, bx, bz, ox, oz, sv, seed, l.h, 2, 6, 29, 26, ID_SAND)
+            let x: i32 = 3
+            while x < 24 {
+                let w: i32 = prng_int(mut r, 8, 10)
+                if x + w > 30 { break }
+                let c: u8 = match prng_int(mut r, 0, 3) { 0 => ID_PLANK, 1 => ID_DUNE, 2 => ID_RUST, _ => ID_LAGOON }
+                let h: i32 = if prng_int(mut r, 0, 1) == 0 { 5 } else { 10 }
+                build_shell(mut d, bx, bz, ox, oz, sv, x, 12, w, 11, y + 1, h, c, ID_TIMBER, ID_WINDOW, 3)
+                for a in 0i32..w {
+                    for j in 0i32..3i32 {
+                        lot_put(mut d, bx, bz, ox, oz, sv, x + a, y + 1 + h + j, 12, if j == 1 && (a & 1) != 0 { ID_CHALK } else { c })
+                    }
+                    lot_put(mut d, bx, bz, ox, oz, sv, x + a, y + 5, 10, ID_TIMBER)
+                    lot_put(mut d, bx, bz, ox, oz, sv, x + a, y + 5, 11, ID_TIMBER)
+                    lot_put(mut d, bx, bz, ox, oz, sv, x + a, y, 10, ID_PLANK)
+                    lot_put(mut d, bx, bz, ox, oz, sv, x + a, y, 11, ID_PLANK)
+                }
+                for j in 1i32..5i32 { lot_put(mut d, bx, bz, ox, oz, sv, x, y + j, 10, ID_TIMBER) }
+                x += w + 1
+            }
+        }
+        10u32 => {
+            // Water tower
+            let y: i32 = lot_pad(mut d, bx, bz, ox, oz, sv, seed, l.h, 11, 11, 20, 20, ID_SAND)
+            for pi in 0i32..4i32 {
+                let pa: i32 = if (pi & 1) == 0 { 12 } else { 19 }
+                let pb: i32 = if pi < 2 { 12 } else { 19 }
+                for j in 1i32..11i32 { lot_put(mut d, bx, bz, ox, oz, sv, pa, y + j, pb, ID_TIMBER) }
+            }
+            for j in 11i32..20i32 {
+                for a in -5i32..=5i32 {
+                    for b in -5i32..=5i32 {
+                        let dist: f64 = fast_hypot2(a.to_f64(), b.to_f64())
+                        let put_it: bool = if j > 16 { dist < 5.4 - (j - 16).to_f64() * 1.3 } else { dist < 5.0 && (dist > 3.8 || j == 11) }
+                        if put_it {
+                            let mat: u8 = if j > 16 { ID_SLATE } else if (j % 3) != 0 { ID_RUST } else { ID_TIMBER }
+                            lot_put(mut d, bx, bz, ox, oz, sv, 16 + a, y + j, 16 + b, mat)
+                        }
+                    }
+                }
+            }
+        }
+        11u32 => {
+            // Crater dome
+            let y: i32 = lot_pad(mut d, bx, bz, ox, oz, sv, seed, l.h, 3, 3, 28, 28, ID_FOG)
+            for j in 1i32..12i32 {
+                for a in -11i32..=11i32 {
+                    for b in -11i32..=11i32 {
+                        let dist: f64 = fast_hypot3(a.to_f64(), b.to_f64(), j.to_f64() * 1.05)
+                        let ab: i32 = if a < 0 { -a } else { a }
+                        if dist < 11.0 && dist > 9.7 && !(b < -8 && ab < 2 && j < 5) {
+                            let mat: u8 = if j < 3 { ID_CHALK } else if ((a + b + 40) % 5) == 0 { ID_FOG } else { ID_WINDOW }
+                            lot_put(mut d, bx, bz, ox, oz, sv, 16 + a, y + j, 16 + b, mat)
+                        }
+                    }
+                }
+            }
+            let a: i32 = 12
+            while a < 21 {
+                for b in 14i32..22i32 {
+                    lot_put(mut d, bx, bz, ox, oz, sv, a, y + 1, b, ID_LEAF)
+                    if (b % 3) == 0 { lot_put(mut d, bx, bz, ox, oz, sv, a, y + 2, b, ID_TOMATO) }
+                }
+                a += 2
+            }
+            lot_put(mut d, bx, bz, ox, oz, sv, 16, y + 1, 12, ID_NEON_MINT)
+        }
+        12u32 => {
+            // Launchpad rocket
+            let y: i32 = lot_pad(mut d, bx, bz, ox, oz, sv, seed, l.h, 3, 3, 28, 28, ID_SLATE)
+            let c: u8 = match prng_int(mut r, 0, 2) { 0 => ID_TOMATO, 1 => ID_TANGERINE, _ => ID_COBALT }
+            for j in 3i32..30i32 {
+                let q: f64 = if j < 23 { 3.3 } else { 3.3 - (j - 23).to_f64() * 0.5 }
+                for a in -4i32..=4i32 {
+                    for b in -4i32..=4i32 {
+                        let dist: f64 = fast_hypot2(a.to_f64(), b.to_f64())
+                        if dist < q {
+                            let mat: u8 = if j > 22 || (j % 7) == 0 { c } else if j == 18 && dist > 2.0 { ID_WINDOW } else { ID_CHALK }
+                            lot_put(mut d, bx, bz, ox, oz, sv, 16 + a, y + j, 16 + b, mat)
+                        }
+                    }
+                }
+            }
+            for fi in 0i32..4i32 {
+                let fa: i32 = match fi { 0 => 4, 1 => -4, _ => 0 }
+                let fb: i32 = match fi { 2 => 4, 3 => -4, _ => 0 }
+                let sa: i32 = if fa > 0 { 1 } else if fa < 0 { -1 } else { 0 }
+                let sb: i32 = if fb > 0 { 1 } else if fb < 0 { -1 } else { 0 }
+                for j in 1i32..8i32 {
+                    let xa: i32 = if j < 4 { sa } else { 0 }
+                    let xb: i32 = if j < 4 { sb } else { 0 }
+                    lot_put(mut d, bx, bz, ox, oz, sv, 16 + fa + xa, y + j, 16 + fb + xb, c)
+                }
+            }
+            for j in 1i32..27i32 {
+                lot_put(mut d, bx, bz, ox, oz, sv, 22, y + j, 16, ID_RUST)
+                lot_put(mut d, bx, bz, ox, oz, sv, 24, y + j, 16, ID_RUST)
+                if (j % 4) == 0 {
+                    lot_put(mut d, bx, bz, ox, oz, sv, 23, y + j, 16, ID_RUST)
+                    lot_put(mut d, bx, bz, ox, oz, sv, 21, y + j, 16, ID_RUST)
+                    lot_put(mut d, bx, bz, ox, oz, sv, 20, y + j, 16, ID_RUST)
+                }
+            }
+        }
+        13u32 => {
+            // Dish mast
+            let y: i32 = lot_pad(mut d, bx, bz, ox, oz, sv, seed, l.h, 8, 8, 23, 23, ID_FOG)
+            for j in 1i32..14i32 { lot_put(mut d, bx, bz, ox, oz, sv, 16, y + j, 16, ID_SLATE) }
+            for a in -7i32..=7i32 {
+                for b in -7i32..=7i32 {
+                    let dist: f64 = fast_hypot2(a.to_f64(), b.to_f64())
+                    if dist < 7.3 {
+                        lot_put(mut d, bx, bz, ox, oz, sv, 16 + a, y + 13 + round_i32(dist * dist * 0.08), 16 + b, ID_CHALK)
+                    }
+                }
+            }
+            for j in 14i32..20i32 { lot_put(mut d, bx, bz, ox, oz, sv, 16, y + j, 16, ID_RUST) }
+            lot_put(mut d, bx, bz, ox, oz, sv, 16, y + 20, 16, ID_NEON_ROSE)
+            build_shell(mut d, bx, bz, ox, oz, sv, 9, 20, 8, 4, y + 1, 4, ID_CHALK, 0u8, ID_WINDOW, 3)
+        }
+        14u32 => {
+            // Overgrow stepped ruin
+            let y: i32 = lot_pad(mut d, bx, bz, ox, oz, sv, seed, l.h, 3, 3, 28, 28, ID_STONE)
+            for q in 0i32..6i32 {
+                let lo: i32 = 5 + q * 2
+                let hi: i32 = 27 - q * 2
+                for a in lo..hi {
+                    for b in lo..hi {
+                        for j in 1i32..4i32 {
+                            if !prng_chance(mut r, 0.05) {
+                                let mat: u8 = if prng_chance(mut r, 0.3) { ID_MOSS } else { ID_DUNE }
+                                lot_put(mut d, bx, bz, ox, oz, sv, a, y + q * 3 + j, b, mat)
+                            }
+                        }
+                    }
+                }
+            }
+            for q in 0i32..18i32 {
+                let sz: i32 = 5 + floor_i32(q.to_f64() * 0.6)
+                for a in 14i32..18i32 { lot_put(mut d, bx, bz, ox, oz, sv, a, y + q + 1, sz, ID_FOG) }
+            }
+            for a in 14i32..18i32 {
+                for b in 14i32..18i32 {
+                    for j in 19i32..23i32 {
+                        let mat: u8 = if j == 22 { ID_SUNFLOWER } else if (a % 3) == 2 && (b % 3) == 2 { ID_DUNE } else if j == 19 && a == 15 && b == 15 { ID_GLOW_CRYSTAL } else { 0u8 }
+                        lot_put(mut d, bx, bz, ox, oz, sv, a, y + j, b, mat)
+                    }
+                }
+            }
+        }
+        15u32 => {
+            // Frost cabin
+            let y: i32 = build_house(mut d, bx, bz, ox, oz, sv, seed, l.h, 9, 10, 11, 10, ID_TIMBER, ID_SNOW)
+            for j in 1i32..12i32 {
+                lot_put(mut d, bx, bz, ox, oz, sv, 19, y + j, 17, ID_STONE)
+                lot_put(mut d, bx, bz, ox, oz, sv, 20, y + j, 17, ID_STONE)
+            }
+            build_pine(mut d, bx, bz, ox, oz, sv, seed, mut r, 4, 4)
+            build_pine(mut d, bx, bz, ox, oz, sv, seed, mut r, 26, 25)
+            build_pine(mut d, bx, bz, ox, oz, sv, seed, mut r, 5, 26)
+        }
+        16u32 => {
+            // Giant sleeping mech
+            let y: i32 = lot_pad(mut d, bx, bz, ox, oz, sv, seed, l.h, 4, 4, 27, 27, ID_SNOW)
+            let c: u8 = match prng_int(mut r, 0, 2) { 0 => ID_TANGERINE, 1 => ID_LAGOON, _ => ID_PLUM }
+            for ei in 0i32..2i32 {
+                let e: i32 = if ei == 0 { -1 } else { 1 }
+                for j in 1i32..10i32 {
+                    for a in 0i32..4i32 {
+                        for b in 0i32..5i32 {
+                            let mat: u8 = if j < 3 { ID_SLATE } else if (j % 4) != 0 { c } else { ID_COAL }
+                            lot_put(mut d, bx, bz, ox, oz, sv, 16 + e * 5 - 2 + a, y + j, 13 + b, mat)
+                        }
+                    }
+                }
+            }
+            for j in 10i32..21i32 {
+                for a in 9i32..23i32 {
+                    for b in 11i32..20i32 {
+                        if a == 9 || a == 22 || b == 11 || b == 19 || j == 10 || j == 20 {
+                            let mat: u8 = if j > 14 && j < 18 && b == 11 && a > 13 && a < 18 { ID_GLOW_CRYSTAL } else if ((j + a) % 9) == 0 { ID_SLATE } else { c }
+                            lot_put(mut d, bx, bz, ox, oz, sv, a, y + j, b, mat)
+                        }
+                    }
+                }
+            }
+            for ei in 0i32..2i32 {
+                let e: i32 = if ei == 0 { 7 } else { 23 }
+                for j in 8i32..20i32 {
+                    for a in 0i32..2i32 {
+                        for b in 13i32..17i32 {
+                            lot_put(mut d, bx, bz, ox, oz, sv, e + a, y + j, b, if j < 11 { ID_SLATE } else { c })
+                        }
+                    }
+                }
+            }
+            for j in 21i32..26i32 {
+                for a in 13i32..19i32 {
+                    for b in 12i32..18i32 {
+                        let mat: u8 = if j == 23 && b == 12 && (a == 14 || a == 17) { ID_NEON_MINT } else { ID_FOG }
+                        lot_put(mut d, bx, bz, ox, oz, sv, a, y + j, b, mat)
+                    }
+                }
+            }
+            for a in 9i32..23i32 {
+                for b in 11i32..20i32 {
+                    if prng_chance(mut r, 0.6) { lot_put(mut d, bx, bz, ox, oz, sv, a, y + 21, b, ID_SNOW) }
+                }
+            }
+        }
+        17u32 => {
+            // Ember forge
+            let y: i32 = lot_pad(mut d, bx, bz, ox, oz, sv, seed, l.h, 4, 4, 27, 27, ID_COAL)
+            build_shell(mut d, bx, bz, ox, oz, sv, 7, 9, 18, 14, y + 1, 10, ID_SLATE, ID_RUST, ID_LAVA, 4)
+            for xi in 0i32..2i32 {
+                let x: i32 = if xi == 0 { 10 } else { 20 }
+                for j in 11i32..24i32 {
+                    for a in 0i32..3i32 {
+                        for b in 0i32..3i32 {
+                            if a != 1 || b != 1 {
+                                lot_put(mut d, bx, bz, ox, oz, sv, x + a, y + j, 17 + b, if j > 21 { ID_TOMATO } else { ID_RUST })
+                            }
+                        }
+                    }
+                }
+            }
+            for a in 8i32..24i32 {
+                for b in 10i32..22i32 { lot_put(mut d, bx, bz, ox, oz, sv, a, y + 10, b, ID_COAL) }
+            }
+        }
+        _ => {
+            // Wilderness flora
+            let n: i32 = match l.theme {
+                1u32 => 7, 2u32 => 5, 3u32 => 5, 4u32 => 0, 5u32 => 8, 6u32 => 9, 7u32 => 2, _ => 4,
+            }
+            for _i in 0i32..n {
+                let fx: i32 = prng_int(mut r, 5, 26)
+                let fz: i32 = prng_int(mut r, 5, 26)
+                let big: bool = prng_chance(mut r, 0.25)
+                let wx: i32 = bx + fx
+                let wz: i32 = bz + fz
+                let gh: i32 = lot_ground(bx, bz, seed, fx, fz)
+                if fast_hypot2((wx - sv.sx).to_f64(), (wz - sv.z).to_f64()) < 9.0 || gh <= SEA_LVL {
+                    continue
+                }
+                match l.theme {
+                    0u32 | 1u32 => { if gh < 56 { build_tree(mut d, bx, bz, ox, oz, sv, seed, mut r, fx, fz, big) } }
+                    2u32 => build_palm(mut d, bx, bz, ox, oz, sv, seed, mut r, fx, fz),
+                    3u32 => build_cactus(mut d, bx, bz, ox, oz, sv, seed, fx, fz),
+                    5u32 => {
+                        if big { build_tree(mut d, bx, bz, ox, oz, sv, seed, mut r, fx, fz, true) }
+                        else if prng_chance(mut r, 0.5) { build_bloom(mut d, bx, bz, ox, oz, sv, seed, mut r, fx, fz) }
+                        else { build_shroom(mut d, bx, bz, ox, oz, sv, seed, mut r, fx, fz) }
+                    }
+                    6u32 => {
+                        if prng_chance(mut r, 0.12) { build_ice(mut d, bx, bz, ox, oz, sv, seed, mut r, fx, fz) }
+                        else { build_pine(mut d, bx, bz, ox, oz, sv, seed, mut r, fx, fz) }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Compute exposed top y per column (`0..255`).
+pub fn compute_tops(d: [u8], mut top: [u8]) {
+    if d.len() < 25600u64 || top.len() < 256u64 { return }
+    for i in 0u64..256u64 {
+        let y: i32 = WORLD_H - 1
+        while y > 0 && d[(y.to_u64() * 256u64) + i] == 0u8 {
+            y -= 1
+        }
+        top[i] = y.to_u8()
+    }
+}
+
+/// Freeze 1-stud terrain slopes onto generated hills (exact parity with `terrain.js::grade`).
+pub fn grade_chunk(mut d: [u8], hm: [u8], ox: i32, oz: i32, seed: i32) {
+    if d.len() < 25600u64 || hm.len() < 256u64 { return }
+    for k in 0u64..256u64 {
+        let x: i32 = (k & 15u64).to_i32()
+        let z: i32 = (k >> 4u64).to_i32()
+        let y: i32 = hm[k].to_i32()
+        if y <= 0 || y >= WORLD_H - 1 { continue }
+        let idx: u64 = (y.to_u64() * 256u64) + k
+        let mat: u8 = d[idx]
+        if slope_id_of(mat, 1u32) == 0u8 { continue }
+        if d[idx + 256u64] != 0u8 || d[idx - 256u64] == 0u8 { continue }
+        for dir in 1u32..=4u32 {
+            let da: i32 = match dir { 1u32 => 1, 2u32 => -1, _ => 0 }
+            let db: i32 = match dir { 3u32 => 1, 4u32 => -1, _ => 0 }
+            let bx: i32 = x - da
+            let bz: i32 = z - db
+            let hb: i32 = if bx < 0 || bz < 0 || bx >= 16 || bz >= 16 {
+                height_at_seed((ox + bx).to_f64(), (oz + bz).to_f64(), seed)
+            } else {
+                hm[(bz * 16 + bx).to_u64()].to_i32()
+            }
+            if hb != y - 1 { continue }
+            let fx: i32 = x + da
+            let fz: i32 = z + db
+            let hf: i32 = if fx < 0 || fz < 0 || fx >= 16 || fz >= 16 {
+                height_at_seed((ox + fx).to_f64(), (oz + fz).to_f64(), seed)
+            } else {
+                hm[(fz * 16 + fx).to_u64()].to_i32()
+            }
+            if hf >= y {
+                d[idx] = slope_id_of(mat, dir)
+                break
+            }
+        }
+    }
+}
+
+/// Complete procedural LEGO brick chunk generator in Blood (`16 × 100 × 16 = 25,600` cells).
+/// Zero heap allocations — writes directly into caller-provided `d`, `hm`, `th`, `top` buffers.
+@export("eb_gen_chunk")
+pub fn eb_gen_chunk(
+    cx: i32,
+    cz: i32,
+    seed: i32,
+    mut d: [u8],
+    mut hm: [u8],
+    mut th: [u8],
+    mut top: [u8],
+) -> u32 {
+    if d.len() < 25600u64 || hm.len() < 256u64 || th.len() < 256u64 || top.len() < 256u64 {
+        return 0u32
+    }
+    // Zero out chunk voxel buffer
+    for i in 0u64..25600u64 { d[i] = 0u8 }
+
+    let ox: i32 = cx * 16
+    let oz: i32 = cz * 16
+
+    // Sample 5×5×26 coarse 3D cave fields into stack arrays (zero heap allocs)
+    let hi: i32 = 0
+    for ci in 0i32..5i32 {
+        let sx: i32 = match ci { 0 => 0, 1 => 15, 2 => 0, 3 => 15, _ => 8 }
+        let sz: i32 = match ci { 0 => 0, 1 => 0, 2 => 15, 3 => 15, _ => 8 }
+        let sh: i32 = height_at_seed((ox + sx).to_f64(), (oz + sz).to_f64(), seed)
+        if sh > hi { hi = sh }
+    }
+    hi = if hi + 14 > WORLD_H { WORLD_H } else { hi + 14 }
+
+    let l1: [f32; 650] = [0.0f32; 650]
+    let l2: [f32; 650] = [0.0f32; 650]
+    let gy: i32 = 26
+    for y in 0i32..gy {
+        if y * 4 >= hi + 4 { break }
+        let wy: f64 = (y * 4).to_f64()
+        for z in 0i32..5i32 {
+            let wz: f64 = (oz + z * 4).to_f64()
+            for x in 0i32..5i32 {
+                let wx: f64 = (ox + x * 4).to_f64()
+                let idx: u64 = ((y * 5 + z) * 5 + x).to_u64()
+                l1[idx] = noise3_seed(wx / 17.0, wy / 11.0, wz / 17.0, 5, seed).to_f32()
+                l2[idx] = noise3_seed(wx / 15.0, wy / 13.0, wz / 15.0, 6, seed).to_f32()
+            }
+        }
+    }
+
+    for z in 0i32..16i32 {
+        for x in 0i32..16i32 {
+            let wx: i32 = ox + x
+            let wz: i32 = oz + z
+            let rb: RegionBlend = region_at_seed(wx.to_f64(), wz.to_f64(), seed)
+            let h: i32 = height_at_blend(wx.to_f64(), wz.to_f64(), rb, seed)
+            let col_idx: u64 = (z * 16 + x).to_u64()
+            hm[col_idx] = h.to_u8()
+            th[col_idx] = rb.a.t.to_u8()
+
+            let t: u32 = rb.a.t
+            let top_m: u8 = theme_top_mat(t)
+            let sub_m: u8 = ID_EARTH
+            let jn: f64 = noise2_seed(wx.to_f64() / 9.0, wz.to_f64() / 9.0, 21, seed)
+
+            if t == 3u32 {
+                sub_m = if ((h / 3) & 1) != 0 { ID_RED_ROCK } else { ID_TANGERINE }
+                if h < 38 { top_m = ID_SAND }
+            } else if t == 4u32 {
+                sub_m = ID_MOON_DUST
+            } else if t == 7u32 {
+                sub_m = ID_ASH
+                if ridge_seed(wx.to_f64() / 60.0, wz.to_f64() / 60.0, 2u32, 33, seed) > 0.93 && h < 60 {
+                    top_m = ID_LAVA
+                }
+                if fast_hypot2(wx.to_f64() - rb.a.x, wz.to_f64() - rb.a.z) < 9.0 {
+                    top_m = ID_LAVA
+                }
+            } else if t == 1u32 && h > 52 {
+                top_m = if h.to_f64() > 62.0 + jn * 4.0 { ID_SNOW } else { ID_STONE }
+                sub_m = ID_STONE
+            } else if t == 6u32 && h > 52 {
+                sub_m = ID_STONE
+            }
+            if h <= SEA_LVL && t != 4u32 && t != 7u32 {
+                top_m = ID_SAND
+            } else if h == SEA_LVL + 1 && t != 4u32 && t != 7u32 && t != 0u32 {
+                top_m = ID_SAND
+            }
+            if top_m == ID_MEADOW && jn > 0.45 { top_m = ID_FERN }
+
+            let v: Vault = vault_of_region(rb.a)
+            let vd: f64 = fast_hypot2((wx - v.x).to_f64(), (wz - v.z).to_f64())
+            let sd: f64 = fast_hypot2((wx - v.sx).to_f64(), (wz - v.z).to_f64())
+            let vrad: f64 = v.rad.to_f64()
+            let vrad2: f64 = vrad * vrad
+            let vrad_o: f64 = (vrad + 1.6) * (vrad + 1.6)
+
+            let gx: i32 = x >> 2
+            let gz: i32 = z >> 2
+            let u: f64 = (x & 3).to_f64() * 0.25
+            let w: f64 = (z & 3).to_f64() * 0.25
+
+            for y in 0i32..=h {
+                let mat: u8 = if y == 0 {
+                    ID_BEDROCK
+                } else if y == h {
+                    top_m
+                } else if y > h - 4 {
+                    sub_m
+                } else if y < 16 {
+                    ID_DEEPSTONE
+                } else if t == 3u32 && y > 26 {
+                    if (floor_i32((y.to_f64() + jn) / 3.0) & 1) != 0 { ID_RED_ROCK } else { ID_TANGERINE }
+                } else {
+                    ID_STONE
+                }
+
+                if y > 0 && y < h - 3 {
+                    let cy4: i32 = y >> 2
+                    let fv: f64 = (y & 3).to_f64() * 0.25
+                    let bi: u64 = ((cy4 * 5 + gz) * 5 + gx).to_u64()
+                    let a1: f64 = l1[bi].to_f64() + (l1[bi + 1u64].to_f64() - l1[bi].to_f64()) * u
+                    let b1: f64 = l1[bi + 5u64].to_f64() + (l1[bi + 6u64].to_f64() - l1[bi + 5u64].to_f64()) * u
+                    let c1: f64 = l1[bi + 25u64].to_f64() + (l1[bi + 26u64].to_f64() - l1[bi + 25u64].to_f64()) * u
+                    let d1: f64 = l1[bi + 30u64].to_f64() + (l1[bi + 31u64].to_f64() - l1[bi + 30u64].to_f64()) * u
+                    let p1: f64 = a1 + (b1 - a1) * w
+                    let cv1: f64 = p1 + (c1 + (d1 - c1) * w - p1) * fv
+
+                    let a2: f64 = l2[bi].to_f64() + (l2[bi + 1u64].to_f64() - l2[bi].to_f64()) * u
+                    let b2: f64 = l2[bi + 5u64].to_f64() + (l2[bi + 6u64].to_f64() - l2[bi + 5u64].to_f64()) * u
+                    let c2: f64 = l2[bi + 25u64].to_f64() + (l2[bi + 26u64].to_f64() - l2[bi + 25u64].to_f64()) * u
+                    let d2: f64 = l2[bi + 30u64].to_f64() + (l2[bi + 31u64].to_f64() - l2[bi + 30u64].to_f64()) * u
+                    let p2: f64 = a2 + (b2 - a2) * w
+                    let cv2: f64 = p2 + (c2 + (d2 - c2) * w - p2) * fv
+
+                    let csq: f64 = cv1 * cv1 + cv2 * cv2
+                    if y > 3 && csq < 0.016 {
+                        mat = 0u8
+                    } else {
+                        let ore: f64 = if y < 27 {
+                            hash_seed(wx >> 1, y >> 1, wz >> 1, seed) * 0.7 + hash_seed(wx, y, wz, seed) * 0.3
+                        } else { 0.5 }
+                        if y < 17 && ore > 0.87 {
+                            mat = ID_METAL_ORE
+                        } else if y < 27 && ore < 0.1 {
+                            mat = ID_PELLET_ORE
+                        } else if mat != 0u8 && csq < 0.024 && hash_seed(wx, y, wz, seed) < 0.05 {
+                            mat = ID_GLOW_CRYSTAL
+                        }
+                    }
+                }
+
+                let vy: f64 = (y - v.y).to_f64() / 13.0
+                if y >= v.y && (vd * vd) / vrad2 + vy * vy < 1.0 {
+                    mat = 0u8
+                } else if y == v.y - 1 && vd < vrad {
+                    mat = if (floor_i32(vd) % 6) == 0 { ID_GLOW_CRYSTAL } else { ID_DEEPSTONE }
+                } else if y >= v.y && (vd * vd) / vrad_o + vy * vy * 0.85 < 1.0 && mat != 0u8 {
+                    mat = if hash_seed(wx, y, wz, seed) < 0.2 { ID_METAL_ORE } else { ID_DEEPSTONE }
+                }
+
+                if y >= v.y && sd < 3.3 {
+                    mat = 0u8
+                } else if y > v.y && sd < 4.6 && mat != 0u8 {
+                    mat = if (y % 7) == 0 { ID_LAMP } else { ID_SLATE }
+                }
+                d[chunk_idx(x, y, z)] = mat
+            }
+            if sd >= 3.3 && sd < 4.6 {
+                let lim: i32 = if h + 2 > SEA_LVL + 3 { h + 2 } else { SEA_LVL + 3 }
+                let y: i32 = h + 1
+                while y < lim && y < WORLD_H {
+                    d[chunk_idx(x, y, z)] = ID_SLATE
+                    y += 1
+                }
+            }
+        }
+    }
+
+    // Lot structures (2×2 chunks per 32×32 lot)
+    let lx: i32 = div_floor_32(ox)
+    let lz: i32 = div_floor_32(oz)
+    let l: LotInfo = lot_info_seed(lx, lz, seed)
+    let bx: i32 = lx * LOT_SZ
+    let bz: i32 = lz * LOT_SZ
+    let r: Prng = prng_new(l.seed)
+    let sv: Vault = vault_of_region(l.reg)
+    build_structure(mut d, bx, bz, ox, oz, sv, seed, l, mut r)
+    if l.kind == KIND_NONE {
+        grade_chunk(mut d, hm, ox, oz, seed)
+    }
+    compute_tops(d, mut top)
+    1u32
+}
+
+/// Compute interlocking running-bond brick spans for exposed top cells of a chunk.
+@export("eb_courses")
+pub fn eb_courses(cx: i32, cz: i32, d: [u8], top: [u8], mut out_bond: [u8]) -> u32 {
+    if d.len() < 25600u64 || top.len() < 256u64 || out_bond.len() < 256u64 { return 0u32 }
+    for k in 0u64..256u64 { out_bond[k] = 0u8 }
+    for k in 0u64..256u64 {
+        if out_bond[k] != 0u8 { continue }
+        let y: i32 = top[k].to_i32()
+        let idx: u64 = (y.to_u64() * 256u64) + k
+        let id: u8 = d[idx]
+        if id == 0u8 || !mat_is_terrain(id) || mat_glow(id) > 0.0f32 || mat_hardness(id) == 99u32 || mat_ramp(id) != 0u32 {
+            continue
+        }
+        let odd: bool = (y & 1) != 0
+        let step: u64 = if odd { 16u64 } else { 1u64 }
+        let pos_in_row: u64 = if odd { k >> 4u64 } else { k & 15u64 }
+        let left: u64 = 16u64 - pos_in_row
+        let run: u64 = 1u64
+        while run < 3u64 && run < left && top[k + step * run].to_i32() == y && d[idx + step * run] == id {
+            run += 1u64
+        }
+        let course_i: i32 = (if odd { (k & 15u64).to_i32() + cx * 16 } else { (k >> 4u64).to_i32() + cz * 16 }) + y
+        let course_u: u32 = course_i.cast_unsigned()
+        let blen: u32 = bond_impl(run.to_u32(), course_u)
+        for n in 0u32..blen {
+            out_bond[k + n.to_u64() * step] = ((blen << 4u32) | n).to_u8()
+        }
+    }
+    1u32
+}
+
+/// Exact surface height of cell `(x, y, z)` with material `id`.
+@export("eb_surface_height")
+pub fn eb_surface_height(id: u32, y: i32, fx: f64, fz: f64) -> f64 {
+    if id == 0u32 || id >= 80u32 { return -1.0e9 }
+    let dir: u32 = mat_ramp(id.to_u8())
+    y.to_f64() * BRICK_H + profile_impl(dir, fx, fz)
+}
+
+/// DDA + exact ramp plane raycast through a single chunk (or chunk neighborhood).
+/// Writes `[hit_x, hit_y, hit_z, hit_id, hit_t, nx, ny, nz]` into `out[0..8]`.
+/// Returns 1 on hit, 0 on miss/exit.
+@export("eb_ray_chunk")
+pub fn eb_ray_chunk(
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    max_t: f64,
+    cx: i32, cz: i32,
+    d: [u8],
+    mut out: [f64],
+) -> u32 {
+    if d.len() < 25600u64 || out.len() < 8u64 || max_t <= 0.0 { return 0u32 }
+    let x: i32 = floor_i32(ox)
+    let y: i32 = floor_i32(oy / BRICK_H)
+    let z: i32 = floor_i32(oz)
+    let sx: i32 = if dx > 0.0 { 1 } else if dx < 0.0 { -1 } else { 0 }
+    let sy: i32 = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 }
+    let sz: i32 = if dz > 0.0 { 1 } else if dz < 0.0 { -1 } else { 0 }
+    let dtx: f64 = if sx != 0 { std.f64.abs(1.0 / dx) } else { 1.0e9 }
+    let dty: f64 = if sy != 0 { std.f64.abs(BRICK_H / dy) } else { 1.0e9 }
+    let dtz: f64 = if sz != 0 { std.f64.abs(1.0 / dz) } else { 1.0e9 }
+    let tx: f64 = if sx > 0 { ((x + 1).to_f64() - ox) * dtx } else if sx < 0 { (ox - x.to_f64()) * dtx } else { 1.0e9 }
+    let ty: f64 = if sy > 0 { ((y + 1).to_f64() - oy / BRICK_H) * dty } else if sy < 0 { (oy / BRICK_H - y.to_f64()) * dty } else { 1.0e9 }
+    let tz: f64 = if sz > 0 { ((z + 1).to_f64() - oz) * dtz } else if sz < 0 { (oz - z.to_f64()) * dtz } else { 1.0e9 }
+    let t: f64 = 0.0
+    let nx: i32 = 0
+    let ny: i32 = 0
+    let nz: i32 = 0
+    let bx: i32 = cx * 16
+    let bz: i32 = cz * 16
+
+    for step_i in 0i32..600i32 {
+        if t >= max_t { break }
+        let lx: i32 = x - bx
+        let lz: i32 = z - bz
+        if lx >= 0 && lx < 16 && lz >= 0 && lz < 16 && y >= 0 && y < WORLD_H {
+            let id: u8 = d[chunk_idx(lx, y, lz)]
+            if id != 0u8 && step_i > 0 {
+                let dir: u32 = mat_ramp(id)
+                if dir == 0u32 {
+                    out[0] = x.to_f64()
+                    out[1] = y.to_f64()
+                    out[2] = z.to_f64()
+                    out[3] = id.to_f64()
+                    out[4] = t
+                    out[5] = nx.to_f64()
+                    out[6] = ny.to_f64()
+                    out[7] = nz.to_f64()
+                    return 1u32
+                }
+                let rx: f64 = match dir { 1u32 => 1.0, 2u32 => -1.0, _ => 0.0 }
+                let rz: f64 = match dir { 3u32 => 1.0, 4u32 => -1.0, _ => 0.0 }
+                let gap: f64 = oy + dy * t - y.to_f64() * BRICK_H - profile_impl(dir, ox + dx * t - x.to_f64(), oz + dz * t - z.to_f64())
+                if gap <= 1.0e-7 {
+                    out[0] = x.to_f64()
+                    out[1] = y.to_f64()
+                    out[2] = z.to_f64()
+                    out[3] = id.to_f64()
+                    out[4] = t
+                    out[5] = nx.to_f64()
+                    out[6] = ny.to_f64()
+                    out[7] = nz.to_f64()
+                    return 1u32
+                }
+                let closing: f64 = BRICK_H * (rx * dx + rz * dz) - dy
+                if closing > 0.0 {
+                    let hit_t: f64 = t + gap / closing
+                    let lim: f64 = std.f64.min(std.f64.min(tx, ty), std.f64.min(tz, max_t))
+                    if hit_t <= lim {
+                        out[0] = x.to_f64()
+                        out[1] = y.to_f64()
+                        out[2] = z.to_f64()
+                        out[3] = id.to_f64()
+                        out[4] = hit_t
+                        out[5] = 0.0
+                        out[6] = 1.0
+                        out[7] = 0.0
+                        return 1u32
+                    }
+                }
+            }
+        }
+        if tx < ty && tx < tz {
+            x += sx
+            t = tx
+            tx += dtx
+            nx = -sx
+            ny = 0
+            nz = 0
+        } else if ty < tz {
+            y += sy
+            t = ty
+            ty += dty
+            nx = 0
+            ny = -sy
+            nz = 0
+        } else {
+            z += sz
+            t = tz
+            tz += dtz
+            nx = 0
+            ny = 0
+            nz = -sz
+        }
+    }
+    0u32
+}

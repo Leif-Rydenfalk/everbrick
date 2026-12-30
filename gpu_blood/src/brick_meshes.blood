@@ -1,0 +1,694 @@
+namespace everbrick_gpu
+
+// Pure Blood 0.0.26 V6 procedural mesh generator
+// The original 12 brick shapes and 9 additional opaque parts share one Vertex/Index buffer.
+//   - Full 12-edge micro-chamfers (top bevel ring, 4 vertical corner chamfers, bottom stacking groove!)
+//   - Subtle inter-brick micro-gap ([-0.984, +0.984]) + baked dark seam/crevice AO
+//   - Authentic 12-sided sculpted raised LEGO studs WITH beveled top specular collar ring & base AO
+// Every vertex is 8 floats (32 bytes): pos(x,y,z), norm(nx,ny,nz), ao(float), detail_tag(float)
+//   detail_tag: 0.0 = main face, 0.5 = micro-bevel edge glint, 1.0 = stud wall, 1.2 = stud top bevel ring
+
+pub const SHAPE_BRICK_2X4: u32 = 0u32
+pub const SHAPE_BRICK_2X2: u32 = 1u32
+pub const SHAPE_BRICK_1X2: u32 = 2u32
+pub const SHAPE_TILE_2X4: u32 = 3u32
+pub const SHAPE_SLOPE_45: u32 = 4u32
+pub const SHAPE_SLOPE_33: u32 = 5u32
+pub const SHAPE_CURVED_WEDGE: u32 = 6u32
+pub const SHAPE_CHEESE_SLOPE: u32 = 7u32
+pub const SHAPE_FOAM_PLATE: u32 = 8u32
+pub const SHAPE_STUD_1X1: u32 = 9u32
+pub const SHAPE_CONE_1X1: u32 = 10u32
+pub const SHAPE_CYLINDER: u32 = 11u32
+pub const SHAPE_FIG_HEAD: u32 = 12u32
+pub const SHAPE_FIG_TORSO: u32 = 13u32
+pub const SHAPE_FIG_ARM: u32 = 14u32
+pub const SHAPE_FIG_HAND: u32 = 15u32
+pub const SHAPE_FIG_LEG: u32 = 16u32
+pub const SHAPE_GEAR_8: u32 = 17u32
+pub const SHAPE_GEAR_24: u32 = 18u32
+pub const SHAPE_GEAR_40: u32 = 19u32
+pub const SHAPE_BRICK_1X1: u32 = 20u32
+pub const NUM_SHAPES: u32 = 21u32
+
+@derive(Copy)
+pub struct MeshSlice {
+    pub first_index: u32
+    pub index_count: u32
+    pub vertex_offset: i32
+}
+
+pub struct BrickMeshPack {
+    pub verts: Vec<f32>
+    pub indices: Vec<u32>
+    pub slices: Vec<MeshSlice>
+}
+
+priv fn push_vert(mut verts: Vec<f32>, x: f32, y: f32, z: f32, nx: f32, ny: f32, nz: f32, ao: f32, tag: f32) -> u32 {
+    let idx: u32 = (verts.len() / 8u64).to_u32()
+    verts.push(x)
+    verts.push(y)
+    verts.push(z)
+    verts.push(nx)
+    verts.push(ny)
+    verts.push(nz)
+    verts.push(ao)
+    verts.push(tag)
+    idx
+}
+
+priv fn push_tri(mut indices: Vec<u32>, a: u32, b: u32, c: u32) {
+    indices.push(a)
+    indices.push(b)
+    indices.push(c)
+}
+
+priv fn push_quad(mut verts: Vec<f32>, mut indices: Vec<u32>,
+                  x0: f32, y0: f32, z0: f32,
+                  x1: f32, y1: f32, z1: f32,
+                  x2: f32, y2: f32, z2: f32,
+                  x3: f32, y3: f32, z3: f32,
+                  ao0: f32, ao1: f32, ao2: f32, ao3: f32, tag: f32) {
+    let ux: f32 = x1 - x0
+    let uy: f32 = y1 - y0
+    let uz: f32 = z1 - z0
+    let vx: f32 = x2 - x0
+    let vy: f32 = y2 - y0
+    let vz: f32 = z2 - z0
+    let nx: f32 = uy * vz - uz * vy
+    let ny: f32 = uz * vx - ux * vz
+    let nz: f32 = ux * vy - uy * vx
+    let l: f32 = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+    let inv: f32 = if l > 0.000001f32 { 1.0f32 / l } else { 1.0f32 }
+    let nnx: f32 = nx * inv
+    let nny: f32 = ny * inv
+    let nnz: f32 = nz * inv
+    let i0: u32 = push_vert(mut verts, x0, y0, z0, nnx, nny, nnz, ao0, tag)
+    let i1: u32 = push_vert(mut verts, x1, y1, z1, nnx, nny, nnz, ao1, tag)
+    let i2: u32 = push_vert(mut verts, x2, y2, z2, nnx, nny, nnz, ao2, tag)
+    let i3: u32 = push_vert(mut verts, x3, y3, z3, nnx, nny, nnz, ao3, tag)
+    push_tri(mut indices, i0, i1, i2)
+    push_tri(mut indices, i0, i2, i3)
+}
+
+priv fn push_tri_auto(mut verts: Vec<f32>, mut indices: Vec<u32>,
+                      x0: f32, y0: f32, z0: f32,
+                      x1: f32, y1: f32, z1: f32,
+                      x2: f32, y2: f32, z2: f32,
+                      ao0: f32, ao1: f32, ao2: f32, tag: f32) {
+    let ux: f32 = x1 - x0
+    let uy: f32 = y1 - y0
+    let uz: f32 = z1 - z0
+    let vx: f32 = x2 - x0
+    let vy: f32 = y2 - y0
+    let vz: f32 = z2 - z0
+    let nx: f32 = uy * vz - uz * vy
+    let ny: f32 = uz * vx - ux * vz
+    let nz: f32 = ux * vy - uy * vx
+    let l: f32 = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+    let inv: f32 = if l > 0.000001f32 { 1.0f32 / l } else { 1.0f32 }
+    let nnx: f32 = nx * inv
+    let nny: f32 = ny * inv
+    let nnz: f32 = nz * inv
+    let i0: u32 = push_vert(mut verts, x0, y0, z0, nnx, nny, nnz, ao0, tag)
+    let i1: u32 = push_vert(mut verts, x1, y1, z1, nnx, nny, nnz, ao1, tag)
+    let i2: u32 = push_vert(mut verts, x2, y2, z2, nnx, nny, nnz, ao2, tag)
+    push_tri(mut indices, i0, i1, i2)
+}
+
+// Feature-Film 12-edge Micro-Bevel Chamfered LEGO Brick Body:
+// - Top 4 bevel strips (glossy ABS specular edge highlight!)
+// - 4 vertical corner chamfer strips (unmistakable individual brick seams up close!)
+// - Bottom 4 micro-bevel seam lips (dark groove AO = 0.56 where bricks stack!)
+priv fn add_box(mut verts: Vec<f32>, mut indices: Vec<u32>,
+                x0: f32, y0: f32, z0: f32,
+                x1: f32, y1: f32, z1: f32, tag: f32) {
+    add_box_body(mut verts, mut indices, x0, y0, z0, x1, y1, z1, tag, false)
+}
+
+priv fn add_box_body(mut verts: Vec<f32>, mut indices: Vec<u32>,
+                     x0: f32, y0: f32, z0: f32,
+                     x1: f32, y1: f32, z1: f32, tag: f32, socket: bool) {
+    let bx: f32 = std.f32.min(0.052f32, (x1 - x0) * 0.14f32)
+    let by: f32 = std.f32.min(0.056f32, (y1 - y0) * 0.14f32)
+    let bz: f32 = std.f32.min(0.052f32, (z1 - z0) * 0.14f32)
+    let ix0: f32 = x0 + bx
+    let ix1: f32 = x1 - bx
+    let iz0: f32 = z0 + bz
+    let iz1: f32 = z1 - bz
+    let ty: f32 = y1 - by
+    let by0: f32 = y0 + by
+    let edge_tag: f32 = if tag < 0.5f32 { 0.5f32 } else { tag }
+
+    // 1. Top main face
+    push_quad(mut verts, mut indices,
+              ix0, y1, iz1,  ix1, y1, iz1,  ix1, y1, iz0,  ix0, y1, iz0,
+              1.0f32, 1.0f32, 1.0f32, 1.0f32, tag)
+
+    // 2. Top 4 bevel strips (catches crisp glossy ABS glints along every brick top edge!)
+    push_quad(mut verts, mut indices, ix0, ty, z1,  ix1, ty, z1,  ix1, y1, iz1,  ix0, y1, iz1, 0.94f32, 0.94f32, 1.0f32, 1.0f32, edge_tag)
+    push_quad(mut verts, mut indices, ix1, ty, z0,  ix0, ty, z0,  ix0, y1, iz0,  ix1, y1, iz0, 0.94f32, 0.94f32, 1.0f32, 1.0f32, edge_tag)
+    push_quad(mut verts, mut indices, x1, ty, iz1,  x1, ty, iz0,  ix1, y1, iz0,  ix1, y1, iz1, 0.94f32, 0.94f32, 1.0f32, 1.0f32, edge_tag)
+    push_quad(mut verts, mut indices, x0, ty, iz0,  x0, ty, iz1,  ix0, y1, iz1,  ix0, y1, iz0, 0.94f32, 0.94f32, 1.0f32, 1.0f32, edge_tag)
+
+    // Top 4 corner bevel triangles (seals corner cleanly!)
+    push_tri_auto(mut verts, mut indices, ix1, ty, z1,  x1, ty, iz1,  ix1, y1, iz1, 0.92f32, 0.92f32, 1.0f32, edge_tag)
+    push_tri_auto(mut verts, mut indices, x1, ty, iz0,  ix1, ty, z0,  ix1, y1, iz0, 0.92f32, 0.92f32, 1.0f32, edge_tag)
+    push_tri_auto(mut verts, mut indices, ix0, ty, z0,  x0, ty, iz0,  ix0, y1, iz0, 0.92f32, 0.92f32, 1.0f32, edge_tag)
+    push_tri_auto(mut verts, mut indices, x0, ty, iz1,  ix0, ty, z1,  ix0, y1, iz1, 0.92f32, 0.92f32, 1.0f32, edge_tag)
+
+    // 3. 4 Main Side Faces (crisp recessed seam AO: bottom 0.72 -> top 0.98)
+    push_quad(mut verts, mut indices, ix0, by0, z1,  ix1, by0, z1,  ix1, ty, z1,  ix0, ty, z1, 0.78f32, 0.78f32, 0.98f32, 0.98f32, tag)
+    push_quad(mut verts, mut indices, ix1, by0, z0,  ix0, by0, z0,  ix0, ty, z0,  ix1, ty, z0, 0.78f32, 0.78f32, 0.98f32, 0.98f32, tag)
+    push_quad(mut verts, mut indices, x1, by0, iz1,  x1, by0, iz0,  x1, ty, iz0,  x1, ty, iz1, 0.78f32, 0.78f32, 0.98f32, 0.98f32, tag)
+    push_quad(mut verts, mut indices, x0, by0, iz0,  x0, by0, iz1,  x0, ty, iz1,  x0, ty, iz0, 0.78f32, 0.78f32, 0.98f32, 0.98f32, tag)
+
+    // 4. 4 Vertical Corner Chamfer Strips (creates unmistakable LEGO brick seam vertical lines & highlights!)
+    push_quad(mut verts, mut indices, ix1, by0, z1,  x1, by0, iz1,  x1, ty, iz1,  ix1, ty, z1, 0.68f32, 0.68f32, 0.90f32, 0.90f32, edge_tag)
+    push_quad(mut verts, mut indices, x1, by0, iz0,  ix1, by0, z0,  ix1, ty, z0,  x1, ty, iz0, 0.68f32, 0.68f32, 0.90f32, 0.90f32, edge_tag)
+    push_quad(mut verts, mut indices, ix0, by0, z0,  x0, by0, iz0,  x0, ty, iz0,  ix0, ty, z0, 0.68f32, 0.68f32, 0.90f32, 0.90f32, edge_tag)
+    push_quad(mut verts, mut indices, x0, by0, iz1,  ix0, by0, z1,  ix0, ty, z1,  x0, ty, iz1, 0.68f32, 0.68f32, 0.90f32, 0.90f32, edge_tag)
+
+    // 5. Bottom 4 micro-bevel seam lips (recessed dark stacking shadow groove AO = 0.56!)
+    push_quad(mut verts, mut indices, ix0, y0, iz1,  ix1, y0, iz1,  ix1, by0, z1,  ix0, by0, z1, 0.56f32, 0.56f32, 0.76f32, 0.76f32, tag)
+    push_quad(mut verts, mut indices, ix1, y0, iz0,  ix0, y0, iz0,  ix0, by0, z0,  ix1, by0, z0, 0.56f32, 0.56f32, 0.76f32, 0.76f32, tag)
+    push_quad(mut verts, mut indices, ix1, y0, iz1,  ix1, y0, iz0,  x1, by0, iz0,  x1, by0, iz1, 0.56f32, 0.56f32, 0.76f32, 0.76f32, tag)
+    push_quad(mut verts, mut indices, ix0, y0, iz0,  ix0, y0, iz1,  x0, by0, iz1,  x0, by0, iz0, 0.56f32, 0.56f32, 0.76f32, 0.76f32, tag)
+
+    // Bottom 4 corner triangles
+    push_tri_auto(mut verts, mut indices, ix1, y0, iz1,  x1, by0, iz1,  ix1, by0, z1, 0.54f32, 0.68f32, 0.68f32, tag)
+    push_tri_auto(mut verts, mut indices, ix1, y0, iz0,  ix1, by0, z0,  x1, by0, iz0, 0.54f32, 0.68f32, 0.68f32, tag)
+    push_tri_auto(mut verts, mut indices, ix0, y0, iz0,  x0, by0, iz0,  ix0, by0, z0, 0.54f32, 0.68f32, 0.68f32, tag)
+    push_tri_auto(mut verts, mut indices, ix0, y0, iz1,  ix0, by0, z1,  x0, by0, iz1, 0.54f32, 0.68f32, 0.68f32, tag)
+
+    // The 3005 socket clears a .30-radius stud projecting .20 above
+    // the previous course. Wind the four inner walls toward the cavity.
+    if socket {
+        let rim: Vec<f32> = [ix0, iz0, ix1, iz0, ix1, iz1, ix0, iz1]
+        let hole: Vec<f32> = [-0.66f32, -0.66f32, 0.66f32, -0.66f32,
+                               0.66f32, 0.66f32, -0.66f32, 0.66f32]
+        let ceiling: f32 = y0 + 0.38f32
+        for side in 0u64..4u64 {
+            let a: u64 = 2u64 * side
+            let b: u64 = (a + 2u64) % 8u64
+            push_quad(mut verts, mut indices,
+                      rim[a], y0, rim[a + 1u64], rim[b], y0, rim[b + 1u64],
+                      hole[b], y0, hole[b + 1u64], hole[a], y0, hole[a + 1u64],
+                      0.56f32, 0.56f32, 0.48f32, 0.48f32, tag)
+            push_quad(mut verts, mut indices,
+                      hole[a], y0, hole[a + 1u64], hole[b], y0, hole[b + 1u64],
+                      hole[b], ceiling, hole[b + 1u64], hole[a], ceiling, hole[a + 1u64],
+                      0.48f32, 0.48f32, 0.32f32, 0.32f32, tag)
+        }
+        push_quad(mut verts, mut indices,
+                  hole[0u64], ceiling, hole[1u64], hole[2u64], ceiling, hole[3u64],
+                  hole[4u64], ceiling, hole[5u64], hole[6u64], ceiling, hole[7u64],
+                  0.32f32, 0.32f32, 0.32f32, 0.32f32, tag)
+        return
+    }
+    // 6. Bottom face (shadowed underside)
+    push_quad(mut verts, mut indices, ix0, y0, iz0,  ix1, y0, iz0,  ix1, y0, iz1,  ix0, y0, iz1, 0.52f32, 0.52f32, 0.52f32, 0.52f32, tag)
+}
+
+// Smooth cylinder primitive (used for minifigure heads, columns, splash cones, lamp globes)
+priv fn add_cylinder(mut verts: Vec<f32>, mut indices: Vec<u32>,
+                     cx: f32, y0: f32, y1: f32, cz: f32,
+                     r_bot: f32, r_top: f32, segs: i32, ao_bot: f32, ao_top: f32, tag: f32) {
+    let top_center: u32 = push_vert(mut verts, cx, y1, cz, 0.0f32, 1.0f32, 0.0f32, 1.0f32, tag)
+    let bot_center: u32 = push_vert(mut verts, cx, y0, cz, 0.0f32, -1.0f32, 0.0f32, 0.58f32, tag)
+    let fsegs: f32 = segs.to_f32()
+    for s in 0i32..segs {
+        let a0: f32 = (s.to_f32() / fsegs) * std.f32.TAU
+        let a1: f32 = ((s + 1i32).to_f32() / fsegs) * std.f32.TAU
+        let c0: f32 = std.f32.cos(a0)
+        let s0: f32 = std.f32.sin(a0)
+        let c1: f32 = std.f32.cos(a1)
+        let s1: f32 = std.f32.sin(a1)
+
+        let bx0: f32 = cx + r_bot * c0
+        let bz0: f32 = cz + r_bot * s0
+        let bx1: f32 = cx + r_bot * c1
+        let bz1: f32 = cz + r_bot * s1
+        let tx0: f32 = cx + r_top * c0
+        let tz0: f32 = cz + r_top * s0
+        let tx1: f32 = cx + r_top * c1
+        let tz1: f32 = cz + r_top * s1
+
+        let dy: f32 = y1 - y0
+        let dr: f32 = r_bot - r_top
+        let nl: f32 = std.f32.sqrt(dy * dy + dr * dr)
+        let ny: f32 = if nl > 0.0001f32 { dr / nl } else { 0.0f32 }
+        let nr: f32 = if nl > 0.0001f32 { dy / nl } else { 1.0f32 }
+
+        let v0: u32 = push_vert(mut verts, bx0, y0, bz0, c0 * nr, ny, s0 * nr, ao_bot, tag)
+        let v1: u32 = push_vert(mut verts, bx1, y0, bz1, c1 * nr, ny, s1 * nr, ao_bot, tag)
+        let v2: u32 = push_vert(mut verts, tx1, y1, tz1, c1 * nr, ny, s1 * nr, ao_top, tag)
+        let v3: u32 = push_vert(mut verts, tx0, y1, tz0, c0 * nr, ny, s0 * nr, ao_top, tag)
+        push_tri(mut indices, v0, v3, v2)
+        push_tri(mut indices, v0, v2, v1)
+
+        let t0: u32 = push_vert(mut verts, tx0, y1, tz0, 0.0f32, 1.0f32, 0.0f32, 0.99f32, tag)
+        let t1: u32 = push_vert(mut verts, tx1, y1, tz1, 0.0f32, 1.0f32, 0.0f32, 0.99f32, tag)
+        push_tri(mut indices, top_center, t1, t0)
+
+        let b0: u32 = push_vert(mut verts, bx0, y0, bz0, 0.0f32, -1.0f32, 0.0f32, 0.58f32, tag)
+        let b1: u32 = push_vert(mut verts, bx1, y0, bz1, 0.0f32, -1.0f32, 0.0f32, 0.58f32, tag)
+        push_tri(mut indices, bot_center, b0, b1)
+    }
+}
+
+// Sculpted Feature-Film Raised Cylindrical LEGO Stud:
+// - 12-sided smooth silhouette for razor-sharp close-ups!
+// - Darkened base collar AO (0.56) where stud rises from brick face
+// - 45-degree beveled top collar ring (detail_tag = 1.2) catching iconic glossy ABS specular rings!
+priv fn add_lego_stud(mut verts: Vec<f32>, mut indices: Vec<u32>,
+                      cx: f32, y0: f32, y1: f32, cz: f32, rad: f32, segs: i32) {
+    let h: f32 = y1 - y0
+    let y_bev: f32 = y1 - h * 0.22f32
+    let r_top: f32 = rad * 0.84f32
+    let top_center: u32 = push_vert(mut verts, cx, y1, cz, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32)
+    let fsegs: f32 = segs.to_f32()
+    for s in 0i32..segs {
+        let a0: f32 = (s.to_f32() / fsegs) * std.f32.TAU
+        let a1: f32 = ((s + 1i32).to_f32() / fsegs) * std.f32.TAU
+        let c0: f32 = std.f32.cos(a0)
+        let s0: f32 = std.f32.sin(a0)
+        let c1: f32 = std.f32.cos(a1)
+        let s1: f32 = std.f32.sin(a1)
+
+        // Vertical cylindrical shaft (base collar dark AO = 0.56 -> upper wall 0.96)
+        let bx0: f32 = cx + rad * c0
+        let bz0: f32 = cz + rad * s0
+        let bx1: f32 = cx + rad * c1
+        let bz1: f32 = cz + rad * s1
+        let mx0: f32 = cx + rad * 0.98f32 * c0
+        let mz0: f32 = cz + rad * 0.98f32 * s0
+        let mx1: f32 = cx + rad * 0.98f32 * c1
+        let mz1: f32 = cz + rad * 0.98f32 * s1
+        let tx0: f32 = cx + r_top * c0
+        let tz0: f32 = cz + r_top * s0
+        let tx1: f32 = cx + r_top * c1
+        let tz1: f32 = cz + r_top * s1
+
+        let v0: u32 = push_vert(mut verts, bx0, y0, bz0, c0, 0.04f32, s0, 0.56f32, 1.0f32)
+        let v1: u32 = push_vert(mut verts, bx1, y0, bz1, c1, 0.04f32, s1, 0.56f32, 1.0f32)
+        let v2: u32 = push_vert(mut verts, mx1, y_bev, mz1, c1, 0.08f32, s1, 0.96f32, 1.0f32)
+        let v3: u32 = push_vert(mut verts, mx0, y_bev, mz0, c0, 0.08f32, s0, 0.96f32, 1.0f32)
+        push_tri(mut indices, v0, v3, v2)
+        push_tri(mut indices, v0, v2, v1)
+
+        // 45-degree beveled top specular collar ring (tag = 1.2!)
+        let inv_sq2: f32 = 0.7071f32
+        let b0: u32 = push_vert(mut verts, mx0, y_bev, mz0, c0 * inv_sq2, inv_sq2, s0 * inv_sq2, 0.98f32, 1.2f32)
+        let b1: u32 = push_vert(mut verts, mx1, y_bev, mz1, c1 * inv_sq2, inv_sq2, s1 * inv_sq2, 0.98f32, 1.2f32)
+        let b2: u32 = push_vert(mut verts, tx1, y1, tz1, c1 * 0.55f32, 0.835f32, s1 * 0.55f32, 1.0f32, 1.2f32)
+        let b3: u32 = push_vert(mut verts, tx0, y1, tz0, c0 * 0.55f32, 0.835f32, s0 * 0.55f32, 1.0f32, 1.2f32)
+        push_tri(mut indices, b0, b3, b2)
+        push_tri(mut indices, b0, b2, b1)
+
+        // Flat glossy top cap
+        let t0: u32 = push_vert(mut verts, tx0, y1, tz0, 0.0f32, 1.0f32, 0.0f32, 0.97f32, 1.0f32)
+        let t1: u32 = push_vert(mut verts, tx1, y1, tz1, 0.0f32, 1.0f32, 0.0f32, 0.97f32, 1.0f32)
+        push_tri(mut indices, top_center, t1, t0)
+    }
+}
+
+priv fn add_stud_grid(mut verts: Vec<f32>, mut indices: Vec<u32>, nx: i32, nz: i32, y_top: f32, stud_h: f32) {
+    let dx: f32 = 2.0f32 / nx.to_f32()
+    let dz: f32 = 2.0f32 / nz.to_f32()
+    let rad: f32 = std.f32.min(dx, dz) * 0.305f32
+    let segs: i32 = if (nx * nz) <= 4i32 { 12i32 } else { 10i32 }
+    for ix in 0i32..nx {
+        let cx: f32 = -1.0f32 + (ix.to_f32() + 0.5f32) * dx
+        for iz in 0i32..nz {
+            let cz: f32 = -1.0f32 + (iz.to_f32() + 0.5f32) * dz
+            add_lego_stud(mut verts, mut indices, cx, y_top, y_top + stud_h, cz, rad, segs)
+        }
+    }
+}
+
+// Extruded 2D profile (x in [-1,1], y in [-1,1]) along z in [z0,z1]
+priv fn add_profile_extrude(mut verts: Vec<f32>, mut indices: Vec<u32>,
+                            px: [f32], py: [f32], z0: f32, z1: f32, tag: f32) {
+    let n: u64 = px.len()
+    for i in 0u64..n {
+        let j: u64 = (i + 1u64) % n
+        let x0: f32 = px[i]
+        let y0: f32 = py[i]
+        let x1: f32 = px[j]
+        let y1: f32 = py[j]
+        let ao_a: f32 = 0.72f32 + 0.28f32 * ((y0 + 1.0f32) * 0.5f32)
+        let ao_b: f32 = 0.72f32 + 0.28f32 * ((y1 + 1.0f32) * 0.5f32)
+        push_quad(mut verts, mut indices,
+                  x0, y0, z0,  x1, y1, z0,  x1, y1, z1,  x0, y0, z1,
+                  ao_a, ao_b, ao_b, ao_a, tag)
+    }
+    let cx: f32 = 0.0f32
+    let cy: f32 = 0.0f32
+    for i in 0u64..n {
+        cx += px[i]
+        cy += py[i]
+    }
+    cx = cx / n.to_f32()
+    cy = cy / n.to_f32()
+    for i in 0u64..n {
+        let j: u64 = (i + 1u64) % n
+        let ao_i: f32 = 0.72f32 + 0.28f32 * ((py[i] + 1.0f32) * 0.5f32)
+        let ao_j: f32 = 0.72f32 + 0.28f32 * ((py[j] + 1.0f32) * 0.5f32)
+        push_tri_auto(mut verts, mut indices,
+                      cx, cy, z1,  px[i], py[i], z1,  px[j], py[j], z1,
+                      0.90f32, ao_i, ao_j, tag)
+        push_tri_auto(mut verts, mut indices,
+                      cx, cy, z0,  px[j], py[j], z0,  px[i], py[i], z0,
+                      0.90f32, ao_j, ao_i, tag)
+    }
+}
+
+// A closed strip between adjacent points in an (r, y, z-offset) lathe profile.
+// The return side of the loop makes the inside wall of the hollow head stud.
+priv fn add_fig_loft(mut verts: Vec<f32>, mut indices: Vec<u32>,
+                     radius: [f32], height: [f32], depth: [f32], sides: i32) {
+    for k in 1u64..radius.len() {
+        let j: u64 = k - 1u64
+        let dr: f32 = radius[k] - radius[j]
+        let dy: f32 = height[k] - height[j]
+        let dz: f32 = depth[k] - depth[j]
+        let start: u32 = (verts.len() / 8u64).to_u32()
+        for i in 0i32..(sides + 1i32) {
+            let a: f32 = std.f32.TAU * (i % sides).to_f32() / sides.to_f32()
+            let ca: f32 = std.f32.cos(a)
+            let sa: f32 = std.f32.sin(a)
+            let ny: f32 = -dr - dz * sa
+            let inv: f32 = 1.0f32 / std.f32.max(0.00001f32, std.f32.sqrt(ny * ny + dy * dy))
+            let nx: f32 = ca * dy * inv
+            let nz: f32 = sa * dy * inv
+            let ao: f32 = if dy < 0.0f32 { 0.48f32 } else { 0.96f32 }
+            let _ = push_vert(mut verts, radius[j] * ca, height[j], depth[j] + radius[j] * sa,
+                              nx, ny * inv, nz, ao, 0.0f32)
+            let _ = push_vert(mut verts, radius[k] * ca, height[k], depth[k] + radius[k] * sa,
+                              nx, ny * inv, nz, ao, 0.0f32)
+            if i > 0i32 {
+                let p: u32 = start + (i.to_u32() - 1u32) * 2u32
+                if radius[k] > 0.0f32 { push_tri(mut indices, p, p + 1u32, p + 3u32) }
+                if radius[j] > 0.0f32 { push_tri(mut indices, p, p + 3u32, p + 2u32) }
+            }
+        }
+    }
+}
+
+// Extrude one segment of a planar ring. The four faces leave the shaft
+// and the gaps between spokes open. The rim path runs counterclockwise.
+priv fn add_ring_span(mut verts: Vec<f32>, mut indices: Vec<u32>,
+                      x0: f32, y0: f32, x1: f32, y1: f32,
+                      inner: f32, h: f32, close_start: bool, close_end: bool) {
+    let s0: f32 = inner / std.f32.sqrt(x0 * x0 + y0 * y0)
+    let s1: f32 = inner / std.f32.sqrt(x1 * x1 + y1 * y1)
+    let u0: f32 = s0 * x0
+    let v0: f32 = s0 * y0
+    let u1: f32 = s1 * x1
+    let v1: f32 = s1 * y1
+    push_quad(mut verts, mut indices, x0, y0, -h, x1, y1, -h, x1, y1, h, x0, y0, h,
+              0.98f32, 0.98f32, 0.98f32, 0.98f32, 0.5f32)
+    push_quad(mut verts, mut indices, u1, v1, -h, u0, v0, -h, u0, v0, h, u1, v1, h,
+              0.68f32, 0.68f32, 0.68f32, 0.68f32, 0.0f32)
+    push_quad(mut verts, mut indices, u0, v0, h, x0, y0, h, x1, y1, h, u1, v1, h,
+              0.90f32, 1.0f32, 1.0f32, 0.90f32, 0.0f32)
+    push_quad(mut verts, mut indices, u1, v1, -h, x1, y1, -h, x0, y0, -h, u0, v0, -h,
+              0.90f32, 1.0f32, 1.0f32, 0.90f32, 0.0f32)
+    if close_start {
+        push_quad(mut verts, mut indices, u0, v0, -h, x0, y0, -h, x0, y0, h, u0, v0, h,
+                  0.80f32, 0.98f32, 0.98f32, 0.80f32, 0.5f32)
+    }
+    if close_end {
+        push_quad(mut verts, mut indices, x1, y1, -h, u1, v1, -h, u1, v1, h, x1, y1, h,
+                  0.98f32, 0.80f32, 0.80f32, 0.98f32, 0.5f32)
+    }
+}
+
+priv fn add_ring_arc(mut verts: Vec<f32>, mut indices: Vec<u32>,
+                     inner: f32, outer: f32, h: f32, a: f32, span: f32, n: i32, ends: bool) {
+    for i in 0i32..n {
+        let t0: f32 = a + span * i.to_f32() / n.to_f32()
+        let t1: f32 = a + span * (i + 1i32).to_f32() / n.to_f32()
+        add_ring_span(mut verts, mut indices, outer * std.f32.cos(t0), outer * std.f32.sin(t0),
+                      outer * std.f32.cos(t1), outer * std.f32.sin(t1),
+                      inner, h, ends && i == 0i32, ends && i + 1i32 == n)
+    }
+}
+
+// Unit outside radius. Multiply by module*(teeth+2)/2 when instancing.
+// 20 degree pressure angle, one module addendum, 1.25 module dedendum.
+// Rolling the tangent off the base circle by t gives
+// p(t) = rb * Rot(t) * (1,-t). Mirror that flank around each tooth centre.
+priv fn add_involute_gear(mut verts: Vec<f32>, mut indices: Vec<u32>, teeth: i32) {
+    let n: f32 = teeth.to_f32()
+    let pitch: f32 = n / (n + 2.0f32)
+    let base: f32 = pitch * 0.93969262f32
+    let root: f32 = (n - 2.5f32) / (n + 2.0f32)
+    let end_roll: f32 = std.f32.sqrt(1.0f32 / (base * base) - 1.0f32)
+    // inv(20 deg) = tan(20 deg) - 20 deg in radians. A narrow backlash
+    // allowance on both flanks keeps the ABS teeth from bottoming out.
+    let half_angle: f32 = (std.f32.PI * 0.5f32 - 0.054f32) / n + 0.01490438f32
+    let inner: f32 = if teeth == 8i32 { 0.31f32 } else { root - 0.105f32 }
+    let xs: Vec<f32> = Vec.with_capacity(17u64)
+    let ys: Vec<f32> = Vec.with_capacity(17u64)
+    // Undercut the short pinion at its foot to admit the idler's tip
+    // below the base circle. Keep the pressure angle above it unchanged.
+    let relief: f32 = if teeth == 8i32 { 0.12f32 } else { half_angle + 0.12f32 / n }
+    xs.push(root * std.f32.cos(relief))
+    ys.push(-root * std.f32.sin(relief))
+    for i in 0i32..7i32 {
+        let t: f32 = end_roll * i.to_f32() / 6.0f32
+        let ca: f32 = std.f32.cos(t - half_angle)
+        let sa: f32 = std.f32.sin(t - half_angle)
+        xs.push(base * (ca + t * sa))
+        ys.push(base * (sa - t * ca))
+    }
+    for i in 0u64..8u64 {
+        let xm: f32 = xs[7u64 - i]
+        let ym: f32 = ys[7u64 - i]
+        xs.push(xm)
+        ys.push(-ym)
+    }
+    if teeth == 8i32 {
+        // A radial strip cannot represent the re-entrant fillet. The
+        // pinion instead has a solid hub and separately extruded teeth.
+        add_ring_arc(mut verts, mut indices, inner, root, 0.78f32, 0.0f32, std.f32.TAU, 64i32, false)
+        for i in 0i32..teeth {
+            let a: f32 = std.f32.TAU * i.to_f32() / n
+            let ca: f32 = std.f32.cos(a)
+            let sa: f32 = std.f32.sin(a)
+            let px: Vec<f32> = Vec.with_capacity(16u64)
+            let py: Vec<f32> = Vec.with_capacity(16u64)
+            for j in 0u64..xs.len() {
+                px.push(ca * xs[j] - sa * ys[j])
+                py.push(sa * xs[j] + ca * ys[j])
+            }
+            add_profile_extrude(mut verts, mut indices, px, py, -0.84f32, 0.84f32, 0.5f32)
+        }
+        return
+    }
+    let gap: f32 = std.f32.PI / n
+    xs.push(root * std.f32.cos(gap))
+    ys.push(root * std.f32.sin(gap))
+    for i in 0i32..teeth {
+        let a: f32 = std.f32.TAU * i.to_f32() / n
+        let ca: f32 = std.f32.cos(a)
+        let sa: f32 = std.f32.sin(a)
+        let x: f32 = root * std.f32.cos(a - gap)
+        let y: f32 = root * std.f32.sin(a - gap)
+        for j in 0u64..xs.len() {
+            let xp: f32 = ca * xs[j] - sa * ys[j]
+            let yp: f32 = sa * xs[j] + ca * ys[j]
+            add_ring_span(mut verts, mut indices, x, y, xp, yp, inner, 0.84f32, false, false)
+            x = xp
+            y = yp
+        }
+    }
+    let hub: f32 = 6.4f32 / (n + 2.0f32)
+    add_ring_arc(mut verts, mut indices, 3.1f32 / (n + 2.0f32), hub, 1.0f32,
+                 0.0f32, std.f32.TAU, 32i32, false)
+    let spokes: i32 = if teeth == 24i32 { 6i32 } else { 8i32 }
+    for j in 0i32..spokes {
+        let a: f32 = std.f32.TAU * j.to_f32() / spokes.to_f32()
+        add_ring_arc(mut verts, mut indices, hub - 0.01f32, inner + 0.01f32, 0.61f32,
+                     a - 0.085f32, 0.17f32, 4i32, true)
+    }
+}
+
+pub fn build_all_lego_meshes() -> BrickMeshPack {
+    let verts: Vec<f32> = Vec.with_capacity(262144u64)
+    let indices: Vec<u32> = Vec.with_capacity(65536u64)
+    let slices: Vec<MeshSlice> = Vec.with_capacity(NUM_SHAPES.to_u64())
+
+    // 0: SHAPE_BRICK_2X4 (12-edge micro-bevelled brick + 8 sculpted beveled studs!)
+    let s0: u32 = indices.len().to_u32()
+    add_box(mut verts, mut indices, -0.982f32, -1.0f32, -0.982f32, 0.982f32, 0.92f32, 0.982f32, 0.0f32)
+    add_stud_grid(mut verts, mut indices, 4i32, 2i32, 0.92f32, 0.29f32)
+    slices.push(MeshSlice { first_index: s0, index_count: indices.len().to_u32() - s0, vertex_offset: 0i32 })
+
+    // 1: SHAPE_BRICK_2X2 (12-edge micro-bevelled brick + 4 sculpted 12-sided studs)
+    let s1: u32 = indices.len().to_u32()
+    add_box(mut verts, mut indices, -0.982f32, -1.0f32, -0.982f32, 0.982f32, 0.92f32, 0.982f32, 0.0f32)
+    add_stud_grid(mut verts, mut indices, 2i32, 2i32, 0.92f32, 0.30f32)
+    slices.push(MeshSlice { first_index: s1, index_count: indices.len().to_u32() - s1, vertex_offset: 0i32 })
+
+    // 2: SHAPE_BRICK_1X2 (12-edge micro-bevelled brick + 2 sculpted 12-sided studs)
+    let s2: u32 = indices.len().to_u32()
+    add_box(mut verts, mut indices, -0.982f32, -1.0f32, -0.982f32, 0.982f32, 0.92f32, 0.982f32, 0.0f32)
+    add_stud_grid(mut verts, mut indices, 2i32, 1i32, 0.92f32, 0.30f32)
+    slices.push(MeshSlice { first_index: s2, index_count: indices.len().to_u32() - s2, vertex_offset: 0i32 })
+
+    // 3: SHAPE_TILE_2X4 (glossy micro-bevelled flat LEGO tile + iconic bottom fingernail groove!)
+    let s3: u32 = indices.len().to_u32()
+    add_box(mut verts, mut indices, -0.975f32, -0.76f32, -0.975f32, 0.975f32, 0.98f32, 0.975f32, 0.2f32)
+    add_box(mut verts, mut indices, -0.91f32, -1.0f32, -0.91f32, 0.91f32, -0.76f32, 0.91f32, 0.0f32)
+    slices.push(MeshSlice { first_index: s3, index_count: indices.len().to_u32() - s3, vertex_offset: 0i32 })
+
+    // 4: 3040. At half extents (1, .6, .5) the rise equals the run.
+    // The rear stud sits on the -X cell. The downhill edge faces +X.
+    let s4: u32 = indices.len().to_u32()
+    let px4: Vec<f32> = [-0.984f32, 0.984f32, 0.984f32, 0.0f32, -0.984f32]
+    let py4: Vec<f32> = [-1.0f32, -1.0f32, -0.64f32, 1.0f32, 1.0f32]
+    add_profile_extrude(mut verts, mut indices, px4, py4, -0.98f32, 0.98f32, 0.3f32)
+    let rear_start: u64 = verts.len() / 8u64
+    add_lego_stud(mut verts, mut indices, -1.0f32, 1.0f32, 1.333333f32, 0.0f32, 0.60f32, 12i32)
+    // Encode the round .30 radius in the 2:1 footprint's local basis.
+    let rear_end: u64 = verts.len() / 8u64
+    for vid in rear_start..rear_end {
+        let v: u64 = vid * 8u64
+        verts[v] = verts[v] * 0.5f32
+        verts[v + 3u64] = verts[v + 3u64] * 2.0f32
+    }
+    slices.push(MeshSlice { first_index: s4, index_count: indices.len().to_u32() - s4, vertex_offset: 0i32 })
+
+    // 5: SHAPE_SLOPE_33 (LEGO 3298 33-degree wave/roof slope + sculpted rear stud)
+    let s5: u32 = indices.len().to_u32()
+    let px5: Vec<f32> = [-0.975f32, 0.975f32, 0.975f32, -0.35f32, -0.975f32]
+    let py5: Vec<f32> = [-1.0f32, -1.0f32, -0.45f32, 0.78f32, 0.78f32]
+    add_profile_extrude(mut verts, mut indices, px5, py5, -0.975f32, 0.975f32, 0.3f32)
+    add_lego_stud(mut verts, mut indices, -0.64f32, 0.78f32, 1.07f32, 0.0f32, 0.26f32, 10i32)
+    slices.push(MeshSlice { first_index: s5, index_count: indices.len().to_u32() - s5, vertex_offset: 0i32 })
+
+    // 6: SHAPE_CURVED_WEDGE (LEGO 11477 / 6091 smooth 10-point curved arch wave breaker & car fender!)
+    let s6: u32 = indices.len().to_u32()
+    let px6: Vec<f32> = [-0.975f32, 0.975f32, 0.975f32, 0.82f32, 0.56f32, 0.24f32, -0.10f32, -0.48f32, -0.82f32, -0.975f32]
+    let py6: Vec<f32> = [-1.0f32, -1.0f32, -0.58f32, -0.10f32, 0.34f32, 0.68f32, 0.88f32, 0.95f32, 0.96f32, 0.96f32]
+    add_profile_extrude(mut verts, mut indices, px6, py6, -0.975f32, 0.975f32, 0.4f32)
+    slices.push(MeshSlice { first_index: s6, index_count: indices.len().to_u32() - s6, vertex_offset: 0i32 })
+
+    // 7: SHAPE_CHEESE_SLOPE (LEGO 54200 sharp 1x1 cheese wedge!)
+    let s7: u32 = indices.len().to_u32()
+    let px7: Vec<f32> = [-0.975f32, 0.975f32, 0.975f32, -0.82f32, -0.975f32]
+    let py7: Vec<f32> = [-1.0f32, -1.0f32, -0.65f32, 0.96f32, 0.96f32]
+    add_profile_extrude(mut verts, mut indices, px7, py7, -0.975f32, 0.975f32, 0.4f32)
+    slices.push(MeshSlice { first_index: s7, index_count: indices.len().to_u32() - s7, vertex_offset: 0i32 })
+
+    // 8: SHAPE_FOAM_PLATE (LEGO 1x2 jumper plate with sculpted center stud — foaming crests & detailing!)
+    let s8: u32 = indices.len().to_u32()
+    add_box(mut verts, mut indices, -0.975f32, -0.65f32, -0.975f32, 0.975f32, 0.45f32, 0.975f32, 0.6f32)
+    add_lego_stud(mut verts, mut indices, 0.0f32, 0.45f32, 1.06f32, 0.0f32, 0.34f32, 10i32)
+    slices.push(MeshSlice { first_index: s8, index_count: indices.len().to_u32() - s8, vertex_offset: 0i32 })
+
+    // 9: 4073. One plate body at half extents (.5, .2, .5) plus a .2 high
+    // stud. A .32 radius, .22 deep underside socket takes the stud below.
+    // Build the inset foot, rim and shoulder without an internal cap.
+    let s9: u32 = indices.len().to_u32()
+    let r9: Vec<f32> = [0.0f32, 0.64f32, 0.64f32, 0.80f32, 0.80f32, 0.98f32, 0.98f32, 0.94f32, 0.60f32]
+    let y9: Vec<f32> = [0.10f32, 0.10f32, -1.0f32, -1.0f32, -0.38f32, -0.38f32, 0.90f32, 1.0f32, 1.0f32]
+    let z9: Vec<f32> = Vec.filled(r9.len(), 0.0f32)
+    add_fig_loft(mut verts, mut indices, r9, y9, z9, 12i32)
+    add_lego_stud(mut verts, mut indices, 0.0f32, 1.0f32, 2.0f32, 0.0f32, 0.60f32, 12i32)
+    slices.push(MeshSlice { first_index: s9, index_count: indices.len().to_u32() - s9, vertex_offset: 0i32 })
+
+    // 10: 4589. Three plates at half extents (.5, .6, .5). The taper
+    // ends in an open stud with a rolled lip and recessed central bore.
+    let s10: u32 = indices.len().to_u32()
+    let r10: Vec<f32> = [0.0f32, 0.64f32, 0.64f32, 0.98f32, 0.98f32, 0.66f32, 0.60f32,
+                         0.60f32, 0.56f32, 0.40f32, 0.40f32, 0.0f32]
+    let y10: Vec<f32> = [-0.62f32, -0.62f32, -1.0f32, -1.0f32, -0.86f32, 1.0f32, 1.0f32,
+                         1.30f32, 1.333333f32, 1.333333f32, 0.74f32, 0.74f32]
+    let z10: Vec<f32> = Vec.filled(r10.len(), 0.0f32)
+    add_fig_loft(mut verts, mut indices, r10, y10, z10, 12i32)
+    slices.push(MeshSlice { first_index: s10, index_count: indices.len().to_u32() - s10, vertex_offset: 0i32 })
+
+    // 11: SHAPE_CYLINDER (16-sided smooth cylinder with beveled top/bottom — minifig heads, lamp globes, car wheels, domes!)
+    let s11: u32 = indices.len().to_u32()
+    add_cylinder(mut verts, mut indices, 0.0f32, -0.92f32, 0.92f32, 0.0f32, 0.96f32, 0.96f32, 16i32, 0.80f32, 0.98f32, 0.0f32)
+    add_cylinder(mut verts, mut indices, 0.0f32, 0.92f32, 1.0f32, 0.0f32, 0.96f32, 0.88f32, 16i32, 0.98f32, 1.0f32, 0.5f32)
+    add_cylinder(mut verts, mut indices, 0.0f32, -1.0f32, -0.92f32, 0.0f32, 0.88f32, 0.96f32, 16i32, 0.62f32, 0.80f32, 0.5f32)
+    slices.push(MeshSlice { first_index: s11, index_count: indices.len().to_u32() - s11, vertex_offset: 0i32 })
+
+    // 12: 3626c. Neck, round cheek, rolled crown, raised hollow stud and
+    // recessed floor share a single continuous lathe profile.
+    let s12: u32 = indices.len().to_u32()
+    let hr: Vec<f32> = [0.0f32, 0.59f32, 0.59f32, 0.77f32, 0.91f32, 0.98f32, 1.0f32,
+                         1.0f32, 0.98f32, 0.91f32, 0.77f32, 0.61f32, 0.46f32, 0.46f32,
+                         0.435f32, 0.335f32, 0.315f32, 0.315f32, 0.0f32]
+    let hy: Vec<f32> = [-1.0f32, -1.0f32, -0.786f32, -0.756f32, -0.685f32, -0.60f32, -0.5f32,
+                          0.429f32, 0.529f32, 0.615f32, 0.686f32, 0.714f32, 0.714f32, 0.97f32,
+                          1.0f32, 1.0f32, 0.973f32, 0.72f32, 0.72f32]
+    let hz: Vec<f32> = Vec.filled(hr.len(), 0.0f32)
+    add_fig_loft(mut verts, mut indices, hr, hy, hz, 32i32)
+    slices.push(MeshSlice { first_index: s12, index_count: indices.len().to_u32() - s12, vertex_offset: 0i32 })
+
+    // 13: 973. Belt and shoulder chamfers are part of the tapered silhouette.
+    let s13: u32 = indices.len().to_u32()
+    let tx: Vec<f32> = [-1.0f32, 1.0f32, 1.0f32, 0.755f32, 0.632f32, -0.632f32, -0.755f32, -1.0f32]
+    let ty: Vec<f32> = [-1.0f32, -1.0f32, -0.8125f32, 0.875f32, 1.0f32, 1.0f32, 0.875f32, -0.8125f32]
+    add_profile_extrude(mut verts, mut indices, tx, ty, -1.0f32, 1.0f32, 0.0f32)
+    slices.push(MeshSlice { first_index: s13, index_count: indices.len().to_u32() - s13, vertex_offset: 0i32 })
+
+    // 14: Angled sleeve with a round shoulder, bent elbow and cuff.
+    let s14: u32 = indices.len().to_u32()
+    let ar: Vec<f32> = [0.0f32, 0.66f32, 0.73f32, 0.85f32, 0.88f32, 0.95f32, 0.99f32, 0.86f32, 0.56f32, 0.0f32]
+    let ay: Vec<f32> = [-1.0f32, -1.0f32, -0.92f32, -0.45f32, -0.26f32, 0.32f32, 0.54f32, 0.78f32, 0.94f32, 1.0f32]
+    let az: Vec<f32> = [-0.64f32, -0.64f32, -0.60f32, 0.04f32, 0.15f32, 0.15f32, 0.15f32, 0.15f32, 0.15f32, 0.15f32]
+    add_fig_loft(mut verts, mut indices, ar, ay, az, 16i32)
+    slices.push(MeshSlice { first_index: s14, index_count: indices.len().to_u32() - s14, vertex_offset: 0i32 })
+
+    // 15: 3820 clip. Leave a real opening between the two jaws.
+    let s15: u32 = indices.len().to_u32()
+    add_ring_arc(mut verts, mut indices, 0.59f32, 1.0f32, 0.84f32, -1.047198f32, 5.235988f32, 26i32, true)
+    add_cylinder(mut verts, mut indices, 0.0f32, 0.90f32, 1.40f32, 0.0f32,
+                 0.44f32, 0.44f32, 12i32, 0.85f32, 0.79f32, 0.0f32)
+    slices.push(MeshSlice { first_index: s15, index_count: indices.len().to_u32() - s15, vertex_offset: 0i32 })
+
+    // 16: One independent leg. Remap the rounded 2D hip profile into the
+    // sagittal plane with a proper rotation so the axle runs along X.
+    let s16: u32 = indices.len().to_u32()
+    let leg_start: u64 = verts.len() / 8u64
+    let lx: Vec<f32> = [0.82f32, 0.82f32, 0.755f32, 0.577f32, 0.31f32, 0.0f32,
+                        -0.31f32, -0.577f32, -0.755f32, -0.82f32, -0.755f32, -0.545f32, -0.545f32]
+    let ly: Vec<f32> = [-1.0f32, 0.51f32, 0.69f32, 0.845f32, 0.963f32, 1.0f32,
+                        0.963f32, 0.845f32, 0.69f32, 0.51f32, 0.32f32, 0.105f32,
+                        -1.0f32]
+    add_profile_extrude(mut verts, mut indices, lx, ly, -0.99f32, 0.99f32, 0.0f32)
+    let leg_end: u64 = verts.len() / 8u64
+    for vid in leg_start..leg_end {
+        for field in 0u64..2u64 {
+            let v: u64 = vid * 8u64 + field * 3u64
+            let old_x: f32 = verts[v]
+            verts[v] = -verts[v + 2u64]
+            verts[v + 2u64] = old_x
+        }
+    }
+    add_box(mut verts, mut indices, -0.99f32, -1.0f32, -1.0f32, 0.99f32, -0.57f32, -0.545f32, 0.0f32)
+    slices.push(MeshSlice { first_index: s16, index_count: indices.len().to_u32() - s16, vertex_offset: 0i32 })
+
+    let gear_teeth: Vec<i32> = [8i32, 24i32, 40i32]
+    for gear in 0u64..gear_teeth.len() {
+        let first: u32 = indices.len().to_u32()
+        add_involute_gear(mut verts, mut indices, gear_teeth[gear])
+        slices.push(MeshSlice { first_index: first, index_count: indices.len().to_u32() - first, vertex_offset: 0i32 })
+    }
+
+    // 20: 3005. One stud wide, three plates high at (.5, .6, .5).
+    // Appended after the gears to preserve all existing part IDs.
+    let s20: u32 = indices.len().to_u32()
+    add_box_body(mut verts, mut indices, -0.98f32, -1.0f32, -0.98f32, 0.98f32, 1.0f32, 0.98f32, 0.0f32, true)
+    add_lego_stud(mut verts, mut indices, 0.0f32, 1.0f32, 1.333333f32, 0.0f32, 0.60f32, 12i32)
+    slices.push(MeshSlice { first_index: s20, index_count: indices.len().to_u32() - s20, vertex_offset: 0i32 })
+
+    BrickMeshPack { verts: verts, indices: indices, slices: slices }
+}

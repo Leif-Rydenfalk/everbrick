@@ -1,0 +1,193 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630" role="img" aria-labelledby="ebSocialTitle ebSocialDesc">
+  <title id="ebSocialTitle">EVERBRICK Official Launch Social Card</title>
+  <desc id="ebSocialDesc">1200 by 630 launch banner for EVERBRICK featuring the iconic studded brick cube emblem, orbiting planets, tagline Build Everything Break Everything Fly Anywhere, verified performance badges, and play.ce-net.com/everbrick CTA.</desc>
+  <defs>
+    <linearGradient id="scBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070D1D"/>
+      <stop offset="52%" stop-color="#0D1936"/>
+      <stop offset="100%" stop-color="#13254F"/>
+    </linearGradient>
+    <radialGradient id="scGlow" cx="76%" cy="48%" r="44%">
+      <stop offset="0%" stop-color="#1D63ED" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#F7C92A" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#091124" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="scStudGrid" width="36" height="36" patternUnits="userSpaceOnUse">
+      <circle cx="18" cy="18" r="2.2" fill="#94A3B8" opacity="0.13"/>
+    </pattern>
+    <linearGradient id="scTop" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#FFF099"/>
+      <stop offset="55%" stop-color="#F7C92A"/>
+      <stop offset="100%" stop-color="#EAB308"/>
+    </linearGradient>
+    <linearGradient id="scLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F5C41E"/>
+      <stop offset="100%" stop-color="#D49608"/>
+    </linearGradient>
+    <linearGradient id="scRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E2A20C"/>
+      <stop offset="100%" stop-color="#B87A04"/>
+    </linearGradient>
+    <linearGradient id="scStudSide" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#D99808"/>
+      <stop offset="35%" stop-color="#FFEA88"/>
+      <stop offset="100%" stop-color="#BD8105"/>
+    </linearGradient>
+    <linearGradient id="scStudTop" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#FFF8C9"/>
+      <stop offset="100%" stop-color="#F7C92A"/>
+    </linearGradient>
+    <linearGradient id="scOrbit" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="52%" stop-color="#7DD3FC"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="scCta" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1D63ED"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="scMars" x1="20%" y1="15%" x2="85%" y2="85%">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="55%" stop-color="#E32929"/>
+      <stop offset="100%" stop-color="#7F1D1D"/>
+    </linearGradient>
+    <linearGradient id="scMoon" x1="20%" y1="15%" x2="85%" y2="85%">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="60%" stop-color="#94A3B8"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Cosmic backdrop + subtle stud dot matrix + studio glow -->
+  <rect width="1200" height="630" fill="url(#scBg)"/>
+  <rect width="1200" height="630" fill="url(#scStudGrid)"/>
+  <rect width="1200" height="630" fill="url(#scGlow)"/>
+
+  <!-- Crisp starfield accents -->
+  <g fill="#FFFFFF">
+    <circle cx="88" cy="74" r="1.8" opacity="0.8"/>
+    <circle cx="210" cy="48" r="1.4" opacity="0.55"/>
+    <circle cx="490" cy="64" r="2.0" opacity="0.7"/>
+    <circle cx="670" cy="96" r="1.6" opacity="0.65"/>
+    <circle cx="812" cy="52" r="2.2" opacity="0.85"/>
+    <circle cx="1095" cy="84" r="1.8" opacity="0.75"/>
+    <circle cx="1140" cy="210" r="1.5" opacity="0.6"/>
+    <circle cx="1062" cy="512" r="2.1" opacity="0.7"/>
+    <circle cx="718" cy="542" r="1.6" opacity="0.6"/>
+    <circle cx="144" cy="575" r="1.4" opacity="0.5"/>
+  </g>
+
+  <!-- Top editorial accent stripe -->
+  <rect x="0" y="0" width="360" height="8" fill="#F7C92A"/>
+  <rect x="360" y="0" width="300" height="8" fill="#1D63ED"/>
+  <rect x="660" y="0" width="270" height="8" fill="#E32929"/>
+  <rect x="930" y="0" width="270" height="8" fill="#189A5B"/>
+
+  <!-- Right Hero Composition: Orbiting Planets + Oversized Isometric EVERBRICK Emblem -->
+  <!-- Distant Red Mars -->
+  <g transform="translate(808, 128)">
+    <circle cx="0" cy="0" r="28" fill="url(#scMars)" stroke="#091124" stroke-width="2.5"/>
+    <path d="M -22 -6 Q 0 -16 23 -4" fill="none" stroke="#FED7AA" stroke-width="3" opacity="0.45"/>
+    <path d="M -18 11 Q 4 4 20 12" fill="none" stroke="#991B1B" stroke-width="3.5" opacity="0.55"/>
+  </g>
+
+  <!-- Distant Cratered Moon -->
+  <g transform="translate(1078, 152)">
+    <circle cx="0" cy="0" r="23" fill="url(#scMoon)" stroke="#091124" stroke-width="2.4"/>
+    <circle cx="-6" cy="-5" r="5" fill="#64748B" opacity="0.55"/>
+    <circle cx="8" cy="6" r="4" fill="#64748B" opacity="0.45"/>
+    <circle cx="-4" cy="9" r="2.6" fill="#475569" opacity="0.5"/>
+  </g>
+
+  <!-- Distant Ringed Planet -->
+  <g transform="translate(1062, 466)">
+    <ellipse cx="0" cy="0" rx="52" ry="14" fill="none" stroke="#F7C92A" stroke-width="5" opacity="0.65" transform="rotate(-18)"/>
+    <circle cx="0" cy="0" r="24" fill="#EAB308" stroke="#091124" stroke-width="2.4"/>
+    <path d="M -20 -4 Q 0 -10 20 -3" fill="none" stroke="#FFF099" stroke-width="3.5" opacity="0.6"/>
+    <path d="M -22 6 Q 0 1 22 6" fill="none" stroke="#B45309" stroke-width="3.5" opacity="0.55"/>
+    <path d="M 49 -15 A 52 14 -18 0 1 -49 15" fill="none" stroke="#FFE47A" stroke-width="5" stroke-linecap="round"/>
+  </g>
+
+  <!-- Oversized Hero Emblem -->
+  <g transform="translate(744, 130) scale(1.48)">
+    <g transform="rotate(-17 128 134)">
+      <path d="M 22 134 A 106 34 0 0 1 234 134" fill="none" stroke="#7DD3FC" stroke-width="7.5" stroke-linecap="round" opacity="0.48"/>
+    </g>
+    <g stroke="#091124" stroke-width="3" stroke-linejoin="round">
+      <polygon points="64,170 128,207 128,220 64,183" fill="#3B82F6"/>
+      <polygon points="128,207 192,170 192,183 128,220" fill="#1D4ED8"/>
+      <polygon points="64,108 128,145 128,207 64,170" fill="url(#scLeft)"/>
+      <polygon points="128,145 192,108 192,170 128,207" fill="url(#scRight)"/>
+      <polygon points="128,71 192,108 128,145 64,108" fill="url(#scTop)"/>
+    </g>
+    <polyline points="67,108 128,73.5 189,108" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" opacity="0.9"/>
+    <g stroke="#091124" stroke-width="2.4" stroke-linejoin="round">
+      <path d="M 112.5 78 L 112.5 90 A 15.5 9 0 0 0 143.5 90 L 143.5 78 Z" fill="url(#scStudSide)"/>
+      <ellipse cx="128" cy="78" rx="15.5" ry="9" fill="url(#scStudTop)"/>
+      <path d="M 80.5 96 L 80.5 108 A 15.5 9 0 0 0 111.5 108 L 111.5 96 Z" fill="url(#scStudSide)"/>
+      <ellipse cx="96" cy="96" rx="15.5" ry="9" fill="url(#scStudTop)"/>
+      <path d="M 144.5 96 L 144.5 108 A 15.5 9 0 0 0 175.5 108 L 175.5 96 Z" fill="url(#scStudSide)"/>
+      <ellipse cx="160" cy="96" rx="15.5" ry="9" fill="url(#scStudTop)"/>
+      <path d="M 112.5 114 L 112.5 126 A 15.5 9 0 0 0 143.5 126 L 143.5 114 Z" fill="url(#scStudSide)"/>
+      <ellipse cx="128" cy="114" rx="15.5" ry="9" fill="url(#scStudTop)"/>
+    </g>
+    <g transform="rotate(-17 128 134)">
+      <path d="M 234 134 A 106 34 0 0 1 22 134" fill="none" stroke="#091124" stroke-width="12.5" stroke-linecap="round"/>
+      <path d="M 234 134 A 106 34 0 0 1 22 134" fill="none" stroke="url(#scOrbit)" stroke-width="7.5" stroke-linecap="round"/>
+      <circle cx="215" cy="146" r="9.5" fill="#E32929" stroke="#091124" stroke-width="2.5"/>
+      <circle cx="44" cy="115" r="5.5" fill="#189A5B" stroke="#091124" stroke-width="2.2"/>
+    </g>
+  </g>
+
+  <!-- Left Editorial Content Stack -->
+  <g transform="translate(76, 86)">
+    <!-- Eyebrow Pill -->
+    <rect x="0" y="0" width="448" height="36" rx="18" fill="#162850" stroke="#3B82F6" stroke-width="1.5"/>
+    <circle cx="22" cy="18" r="5" fill="#F7C92A"/>
+    <text x="38" y="23" font-family="'Space Grotesk', 'Outfit', 'Avenir Next', system-ui, sans-serif" font-size="13.5" font-weight="700" letter-spacing="1.8" fill="#BAE6FD">OPEN-SOURCE INFINITE BRICK UNIVERSE</text>
+
+    <!-- Main Wordmark -->
+    <text x="0" y="136" font-family="'Space Grotesk', 'Outfit', 'Avenir Next', 'Segoe UI', system-ui, sans-serif" font-size="94" font-weight="800" letter-spacing="-3" fill="#FAF7F0">EVER<tspan fill="#F7C92A">BRICK</tspan></text>
+
+    <!-- Headline Tagline -->
+    <text x="2" y="188" font-family="'Space Grotesk', 'Outfit', 'Avenir Next', system-ui, sans-serif" font-size="30" font-weight="600" fill="#E2E8F0">Build Everything. Break Everything.</text>
+    <text x="2" y="226" font-family="'Space Grotesk', 'Outfit', 'Avenir Next', system-ui, sans-serif" font-size="30" font-weight="600" fill="#7DD3FC">Fly Anywhere.</text>
+
+    <!-- Feature Badges Row 1 -->
+    <g transform="translate(0, 260)">
+      <rect x="0" y="0" width="142" height="38" rx="10" fill="#162547" stroke="#F7C92A" stroke-width="1.5"/>
+      <text x="71" y="24" text-anchor="middle" font-family="'Space Grotesk', system-ui, sans-serif" font-size="15.5" font-weight="700" fill="#FDE047">1:1 Bricks</text>
+
+      <rect x="154" y="0" width="184" height="38" rx="10" fill="#162547" stroke="#38BDF8" stroke-width="1.5"/>
+      <text x="246" y="24" text-anchor="middle" font-family="'Space Grotesk', system-ui, sans-serif" font-size="15.5" font-weight="700" fill="#BAE6FD">6 Mega-Cities</text>
+
+      <rect x="350" y="0" width="232" height="38" rx="10" fill="#162547" stroke="#34D399" stroke-width="1.5"/>
+      <text x="466" y="24" text-anchor="middle" font-family="'Space Grotesk', system-ui, sans-serif" font-size="15.5" font-weight="700" fill="#A7F3D0">Real Sphere Planets</text>
+    </g>
+
+    <!-- Feature Badges Row 2 -->
+    <g transform="translate(0, 310)">
+      <rect x="0" y="0" width="142" height="38" rx="10" fill="#162547" stroke="#F43F5E" stroke-width="1.5"/>
+      <text x="71" y="24" text-anchor="middle" font-family="'Space Grotesk', system-ui, sans-serif" font-size="15.5" font-weight="700" fill="#FECDD3">200+ FPS</text>
+
+      <rect x="154" y="0" width="164" height="38" rx="10" fill="#162547" stroke="#94A3B8" stroke-width="1.5"/>
+      <text x="236" y="24" text-anchor="middle" font-family="'Space Grotesk', system-ui, sans-serif" font-size="15.5" font-weight="700" fill="#F1F5F9">iPad &amp; Web</text>
+
+      <rect x="330" y="0" width="252" height="38" rx="10" fill="#162547" stroke="#94A3B8" stroke-width="1.5"/>
+      <text x="456" y="24" text-anchor="middle" font-family="'Space Grotesk', system-ui, sans-serif" font-size="15.5" font-weight="700" fill="#F1F5F9">40+ Open-Source Sets</text>
+    </g>
+
+    <!-- Bottom CTA Pill + CE-Net URI -->
+    <g transform="translate(0, 386)">
+      <rect x="0" y="4" width="474" height="62" rx="14" fill="#0B2D7A"/>
+      <rect x="0" y="0" width="474" height="60" rx="14" fill="url(#scCta)" stroke="#60A5FA" stroke-width="1.5"/>
+      <text x="26" y="37" font-family="'Space Grotesk', system-ui, sans-serif" font-size="20" font-weight="800" fill="#FFFFFF">PLAY NOW</text>
+      <circle cx="144" cy="30" r="3.5" fill="#F7C92A"/>
+      <text x="160" y="36" font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace" font-size="17" font-weight="700" fill="#E0F2FE">play.ce-net.com/everbrick</text>
+
+      <rect x="492" y="2" width="194" height="58" rx="14" fill="#101E3F" stroke="#F7C92A" stroke-width="1.5"/>
+      <text x="589" y="37" text-anchor="middle" font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace" font-size="16.5" font-weight="700" fill="#F7C92A">ce://everbrick</text>
+    </g>
+  </g>
+</svg>

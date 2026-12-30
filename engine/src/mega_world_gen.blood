@@ -1,0 +1,2188 @@
+namespace everbrick
+
+// ============================================================================
+// Everbrick Pure-Blood (0.0.26) Unified Mega-City & 2048x2048 Continent World
+// Generator (`mega_world_gen.blood`, `caps: []`)
+// ============================================================================
+//
+// Single source of truth compiled into BOTH:
+//   - `engine/everbrick.wasm` (live playable browser / iPad / phone game)
+//   - `gpu_blood` (Pure-Blood Vulkan GTX 1060 gameplay renderer)
+//
+// Zero heap allocations (`@budget(max_heap_allocs: 0)` on all hot & exported
+// paths), zero external module dependencies (only `std.f64.*`), O(1) indexed
+// deterministic generation of 6 massive interconnected cities, 638 non-overlapping
+// grounded buildings, 62 iconic mega-landmarks, rivers, canals, highways,
+// elevated monorail ring, 165-stud Alpine peaks, 125-stud Red-Rock Grand Canyon
+// mesas, 165-stud Glowing Volcanic Caldera, and cascading 2048x2048 edge rim.
+
+// ----------------------------------------------------------------------------
+// 1. Canonical World, City, Building & Landmark Constants
+// ----------------------------------------------------------------------------
+
+pub const MW_WORLD_HALF: f64 = 1024.0
+pub const MW_SEA_Y: f64 = 36.0
+pub const MW_CITY_COUNT: u32 = 6u32
+
+pub const MW_CITY_METROPOLIS: u32 = 0u32
+pub const MW_CITY_VITRUVIAN: u32 = 1u32
+pub const MW_CITY_HARBOR: u32 = 2u32
+pub const MW_CITY_SPACEPORT: u32 = 3u32
+pub const MW_CITY_ALPINE: u32 = 4u32
+pub const MW_CITY_GIZA_CANYON: u32 = 5u32
+
+// Per-city deterministic building counts (sum = 638 >= 480)
+pub const MW_BLDG_C0_COUNT: u32 = 240u32
+pub const MW_BLDG_C1_COUNT: u32 = 208u32
+pub const MW_BLDG_C2_COUNT: u32 = 48u32
+pub const MW_BLDG_C3_COUNT: u32 = 36u32
+pub const MW_BLDG_C4_COUNT: u32 = 51u32
+pub const MW_BLDG_C5_COUNT: u32 = 55u32
+
+priv const MW_BLDG_C1_START: u32 = 240u32
+priv const MW_BLDG_C2_START: u32 = 448u32
+priv const MW_BLDG_C3_START: u32 = 496u32
+priv const MW_BLDG_C4_START: u32 = 532u32
+priv const MW_BLDG_C5_START: u32 = 583u32
+pub const MW_BUILDING_COUNT: u32 = 638u32
+
+pub const MW_LANDMARK_COUNT: u32 = 62u32
+
+// Building architectural styles
+pub const MW_STYLE_GLASS_SKYSCRAPER: f64 = 0.0
+pub const MW_STYLE_ART_DECO_STEPPED: f64 = 1.0
+pub const MW_STYLE_TWIN_SPIRE: f64 = 2.0
+pub const MW_STYLE_TERRACOTTA_CANAL: f64 = 3.0
+pub const MW_STYLE_CLASSICAL_VILLA: f64 = 4.0
+pub const MW_STYLE_PORT_WAREHOUSE: f64 = 5.0
+pub const MW_STYLE_AIRPORT_HANGAR: f64 = 6.0
+pub const MW_STYLE_ALPINE_CHALET: f64 = 7.0
+pub const MW_STYLE_DESERT_BAZAAR: f64 = 8.0
+pub const MW_STYLE_CAMPANILE: f64 = 9.0
+
+// Roof styles
+pub const MW_ROOF_FLAT_PARAPET: f64 = 0.0
+pub const MW_ROOF_STEPPED_ZIGGURAT: f64 = 1.0
+pub const MW_ROOF_PYRAMID_CROWN: f64 = 2.0
+pub const MW_ROOF_SPIRE_CROWN: f64 = 3.0
+pub const MW_ROOF_GABLED_TILE: f64 = 4.0
+pub const MW_ROOF_DOME_TERRACE: f64 = 5.0
+pub const MW_ROOF_CURVED_HANGAR: f64 = 6.0
+pub const MW_ROOF_ALPINE_SNOW: f64 = 7.0
+pub const MW_ROOF_CRENELLATED: f64 = 8.0
+
+// Landmark kinds (1..19)
+pub const MW_LM_SUSPENSION_BRIDGE: f64 = 1.0
+pub const MW_LM_MONORAIL_RING: f64 = 2.0
+pub const MW_LM_COLOSSEUM: f64 = 3.0
+pub const MW_LM_PANTHEON_ACROPOLIS: f64 = 4.0
+pub const MW_LM_STONE_AQUEDUCT: f64 = 5.0
+pub const MW_LM_GREAT_PYRAMID: f64 = 6.0
+pub const MW_LM_SPHINX: f64 = 7.0
+pub const MW_LM_RUNWAY: f64 = 8.0
+pub const MW_LM_AIRPORT_TERMINAL: f64 = 9.0
+pub const MW_LM_ATC_TOWER: f64 = 10.0
+pub const MW_LM_SPACEPORT_ROCKET: f64 = 11.0
+pub const MW_LM_PORT_GANTRY_CRANE: f64 = 12.0
+pub const MW_LM_CARGO_SHIP: f64 = 13.0
+pub const MW_LM_LIGHTHOUSE: f64 = 14.0
+pub const MW_LM_ALPINE_CASTLE: f64 = 15.0
+pub const MW_LM_CANYON_TRESTLE: f64 = 16.0
+pub const MW_LM_VOLCANO_CALDERA: f64 = 17.0
+pub const MW_LM_SKYBRIDGE: f64 = 18.0
+pub const MW_LM_PARK_FOUNTAIN: f64 = 19.0
+
+// Biome IDs
+pub const MW_BIOME_OCEAN: f64 = 0.0
+pub const MW_BIOME_METROPOLIS: f64 = 1.0
+pub const MW_BIOME_VITRUVIAN: f64 = 2.0
+pub const MW_BIOME_HARBOR: f64 = 3.0
+pub const MW_BIOME_SPACEPORT: f64 = 4.0
+pub const MW_BIOME_ALPINE: f64 = 5.0
+pub const MW_BIOME_FOREST: f64 = 6.0
+pub const MW_BIOME_DESERT: f64 = 7.0
+pub const MW_BIOME_RED_CANYON: f64 = 8.0
+pub const MW_BIOME_VOLCANO: f64 = 9.0
+pub const MW_BIOME_OASIS_PARK: f64 = 10.0
+
+// ----------------------------------------------------------------------------
+// 2. Value Types (Zero Heap Allocation)
+// ----------------------------------------------------------------------------
+
+pub struct MwCity {
+    pub cx: f64
+    pub cz: f64
+    pub half_w: f64
+    pub half_d: f64
+    pub base_y: f64
+    pub building_count: f64
+    pub landmark_count: f64
+    pub accent_rgb: f64
+    pub density: f64
+    pub style_id: f64
+}
+
+pub struct MwBuilding {
+    pub cx: f64
+    pub base_y: f64
+    pub cz: f64
+    pub w: f64
+    pub h: f64
+    pub d: f64
+    pub style: f64
+    pub roof_style: f64
+    pub base_rgb: f64
+    pub accent_rgb: f64
+    pub window_rgb: f64
+    pub tiers: f64
+    pub city_id: f64
+    pub seed: f64
+    pub has_helipad: f64
+    pub has_spire: f64
+}
+
+pub struct MwLandmark {
+    pub kind: f64
+    pub cx: f64
+    pub base_y: f64
+    pub cz: f64
+    pub sx: f64
+    pub sy: f64
+    pub sz: f64
+    pub rot_y: f64
+    pub primary_rgb: f64
+    pub secondary_rgb: f64
+    pub accent_rgb: f64
+    pub city_id: f64
+    pub p0: f64
+    pub p1: f64
+    pub p2: f64
+    pub p3: f64
+}
+
+@derive(Copy)
+pub struct MwTerrain {
+    pub height_y: f64
+    pub biome_id: f64
+    pub road_mask: f64
+    pub water_depth: f64
+    pub city_id: f64
+    pub slope: f64
+    pub surface_rgb: f64
+    pub rock_rgb: f64
+}
+
+// ----------------------------------------------------------------------------
+// 3. Deterministic Math, Hashing & Palette Helpers
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn mw_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mw_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mw_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mw_lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mw_smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let t: f64 = mw_clamp((x - e0) / (e1 - e0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+// Signed box mask: 1.0 inside [cx-hx, cx+hx] x [cz-hz, cz+hz], smoothly tapering
+// to 0.0 over `pad` studs outside the box.
+@budget(max_heap_allocs: 0)
+priv fn mw_box_mask(x: f64, z: f64, cx: f64, cz: f64, hx: f64, hz: f64, pad: f64) -> f64 {
+    let dx: f64 = mw_max(std.f64.abs(x - cx) - hx, 0.0)
+    let dz: f64 = mw_max(std.f64.abs(z - cz) - hz, 0.0)
+    let d: f64 = std.f64.sqrt(dx * dx + dz * dz)
+    1.0 - mw_smoothstep(0.0, pad, d)
+}
+
+// Distance from point (px, pz) to line segment (ax, az) -> (bx, bz)
+@budget(max_heap_allocs: 0)
+priv fn mw_seg_dist(px: f64, pz: f64, ax: f64, az: f64, bx: f64, bz: f64) -> f64 {
+    let vx: f64 = bx - ax
+    let vz: f64 = bz - az
+    let wx: f64 = px - ax
+    let wz: f64 = pz - az
+    let len2: f64 = vx * vx + vz * vz
+    if len2 <= 1.0e-12 {
+        return std.f64.sqrt(wx * wx + wz * wz)
+    }
+    let t: f64 = mw_clamp((wx * vx + wz * vz) / len2, 0.0, 1.0)
+    let dx: f64 = px - (ax + t * vx)
+    let dz: f64 = pz - (az + t * vz)
+    std.f64.sqrt(dx * dx + dz * dz)
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn mw_hash_u32(x: u32) -> u32 {
+    let h: u32 = x ^ 0x9E3779B9u32
+    h = (h ^ (h >> 16u32)) * 0x7FEB352Du32
+    h = (h ^ (h >> 15u32)) * 0x846CA68Bu32
+    h ^ (h >> 16u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mw_rand01(seed: u32, salt: u32) -> f64 {
+    let h: u32 = mw_hash_u32(seed ^ mw_hash_u32(salt))
+    (h & 0x00FFFFFFu32).to_f64() / 16777215.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mw_wave(x: f64, z: f64, fx: f64, fz: f64, ph: f64) -> f64 {
+    std.f64.sin(x * fx + z * fz + ph) * std.f64.cos(x * fz * 0.73 - z * fx * 0.81 + ph * 1.27)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mw_fbm(x: f64, z: f64) -> f64 {
+    let a: f64 = mw_wave(x, z, 0.0055, 0.0048, 0.35) * 0.52
+    let b: f64 = mw_wave(x, z, 0.0135, -0.0112, 1.85) * 0.30
+    let c: f64 = mw_wave(x, z, 0.0310, 0.0265, 3.10) * 0.18
+    a + b + c
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mw_rgb(hex: u32) -> f64 {
+    (hex & 0x00FFFFFFu32).to_f64()
+}
+
+// ----------------------------------------------------------------------------
+// 4. City Catalog (`MW_CITY_COUNT = 6`)
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+pub fn mw_city_desc(idx: u32) -> MwCity {
+    if idx == MW_CITY_METROPOLIS {
+        return MwCity {
+            cx: -40.0,
+            cz: 20.0,
+            half_w: 280.0,
+            half_d: 260.0,
+            base_y: 44.0,
+            building_count: MW_BLDG_C0_COUNT.to_f64(),
+            landmark_count: 7.0,
+            accent_rgb: mw_rgb(0x36A8F4u32),
+            density: 0.96,
+            style_id: MW_STYLE_GLASS_SKYSCRAPER,
+        }
+    }
+    if idx == MW_CITY_VITRUVIAN {
+        return MwCity {
+            cx: 480.0,
+            cz: 40.0,
+            half_w: 220.0,
+            half_d: 220.0,
+            base_y: 42.0,
+            building_count: MW_BLDG_C1_COUNT.to_f64(),
+            landmark_count: 8.0,
+            accent_rgb: mw_rgb(0xD86848u32),
+            density: 0.88,
+            style_id: MW_STYLE_TERRACOTTA_CANAL,
+        }
+    }
+    if idx == MW_CITY_HARBOR {
+        return MwCity {
+            cx: -520.0,
+            cz: 160.0,
+            half_w: 230.0,
+            half_d: 210.0,
+            base_y: 40.0,
+            building_count: MW_BLDG_C2_COUNT.to_f64(),
+            landmark_count: 18.0,
+            accent_rgb: mw_rgb(0xD63B2Eu32),
+            density: 0.72,
+            style_id: MW_STYLE_PORT_WAREHOUSE,
+        }
+    }
+    if idx == MW_CITY_SPACEPORT {
+        return MwCity {
+            cx: -460.0,
+            cz: -480.0,
+            half_w: 230.0,
+            half_d: 210.0,
+            base_y: 40.0,
+            building_count: MW_BLDG_C3_COUNT.to_f64(),
+            landmark_count: 11.0,
+            accent_rgb: mw_rgb(0xF07828u32),
+            density: 0.68,
+            style_id: MW_STYLE_AIRPORT_HANGAR,
+        }
+    }
+    if idx == MW_CITY_ALPINE {
+        return MwCity {
+            cx: 180.0,
+            cz: -640.0,
+            half_w: 290.0,
+            half_d: 210.0,
+            base_y: 58.0,
+            building_count: MW_BLDG_C4_COUNT.to_f64(),
+            landmark_count: 7.0,
+            accent_rgb: mw_rgb(0xE8F4FCu32),
+            density: 0.56,
+            style_id: MW_STYLE_ALPINE_CHALET,
+        }
+    }
+    MwCity {
+        cx: 380.0,
+        cz: 620.0,
+        half_w: 280.0,
+        half_d: 210.0,
+        base_y: 44.0,
+        building_count: MW_BLDG_C5_COUNT.to_f64(),
+        landmark_count: 9.0,
+        accent_rgb: mw_rgb(0xE5B45Cu32),
+        density: 0.64,
+        style_id: MW_STYLE_DESERT_BAZAAR,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. 2048x2048 Continent Terrain Heightfield, Roads, Rivers, Canals & Biomes
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn mw_city_id_at(x: f64, z: f64) -> f64 {
+    if x >= -320.0 && x <= 240.0 && z >= -240.0 && z <= 280.0 { return 0.0 }
+    if x >= 260.0 && x <= 700.0 && z >= -180.0 && z <= 260.0 { return 1.0 }
+    if x >= -750.0 && x <= -290.0 && z >= -50.0 && z <= 370.0 { return 2.0 }
+    if x >= -690.0 && x <= -230.0 && z >= -690.0 && z <= -270.0 { return 3.0 }
+    if x >= -110.0 && x <= 470.0 && z >= -850.0 && z <= -430.0 { return 4.0 }
+    if x >= 100.0 && x <= 660.0 && z >= 410.0 && z <= 830.0 { return 5.0 }
+    -1.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mw_canyon_center_x(z: f64) -> f64 {
+    585.0 + 34.0 * std.f64.sin((z - 520.0) * 0.015)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mw_road_mask_at(x: f64, z: f64) -> f64 {
+    let m: f64 = 0.0
+
+    // City 0: 6-lane avenue grid every 48 studs around (-40, 20), outside Central Park
+    if x >= -285.0 && x <= 205.0 && z >= -225.0 && z <= 265.0 {
+        let in_park: bool = x > -80.0 && x < 0.0 && z > -20.0 && z < 60.0
+        if !in_park {
+            let rx: f64 = (x + 40.0) - std.f64.floor((x + 40.0) / 48.0 + 0.5) * 48.0
+            let rz: f64 = (z - 20.0) - std.f64.floor((z - 20.0) / 48.0 + 0.5) * 48.0
+            let d_ave: f64 = mw_min(std.f64.abs(rx), std.f64.abs(rz))
+            let ave_m: f64 = 1.0 - mw_smoothstep(4.2, 5.4, d_ave)
+            if ave_m > m { m = ave_m }
+        }
+    }
+
+    // City 3: Twin 300-stud International Runways + central cross taxiway
+    if x >= -562.0 && x <= -258.0 {
+        let dr1: f64 = std.f64.abs(z + 460.0)
+        let dr2: f64 = std.f64.abs(z + 530.0)
+        let run_m: f64 = 1.0 - mw_smoothstep(11.0, 13.0, mw_min(dr1, dr2))
+        if run_m > m { m = run_m }
+    }
+    if z >= -540.0 && z <= -390.0 {
+        let dt1: f64 = std.f64.abs(x + 410.0)
+        let dt2: f64 = std.f64.abs(x + 530.0)
+        let tax_m: f64 = 1.0 - mw_smoothstep(5.0, 6.5, mw_min(dt1, dt2))
+        if tax_m > m { m = tax_m }
+    }
+
+    // Continental 6-City Highway Loop & Radial Connectors
+    let d_h0: f64 = mw_seg_dist(x, z, 200.0, 20.0, 276.0, 20.0)
+    let d_h1: f64 = mw_seg_dist(x, z, -280.0, 20.0, -480.0, 20.0)
+    let d_h2: f64 = mw_seg_dist(x, z, -240.0, -220.0, -340.0, -280.0)
+    let d_h3: f64 = mw_seg_dist(x, z, -40.0, -220.0, 80.0, -445.0)
+    let d_h4: f64 = mw_seg_dist(x, z, 80.0, 260.0, 200.0, 420.0)
+    let d_h5: f64 = mw_seg_dist(x, z, 480.0, 250.0, 380.0, 430.0)
+    let d_h6: f64 = mw_seg_dist(x, z, -480.0, 120.0, -480.0, 240.0)
+    let d_h7: f64 = mw_seg_dist(x, z, -240.0, -460.0, -90.0, -470.0)
+    let d_hw: f64 = mw_min(mw_min(mw_min(d_h0, d_h1), mw_min(d_h2, d_h3)),
+                           mw_min(mw_min(d_h4, d_h5), mw_min(d_h6, d_h7)))
+    let hw_m: f64 = 1.0 - mw_smoothstep(4.5, 6.5, d_hw)
+    if hw_m > m { m = hw_m }
+    m
+}
+
+// Core terrain elevation `mw_terrain_height(x, z)` in studs (`MW_SEA_Y = 36.0`).
+// Every building and grounded landmark calls this exact function so zero
+// structures ever float or sink.
+@budget(max_heap_allocs: 0)
+pub fn mw_terrain_height(x: f64, z: f64) -> f64 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(z) {
+        return MW_SEA_Y
+    }
+    let ax: f64 = std.f64.abs(x)
+    let az: f64 = std.f64.abs(z)
+    let edge: f64 = mw_max(ax, az)
+    let n: f64 = mw_fbm(x, z)
+
+    // 1) Base continental plateau (emerald rolling plains around y = 45)
+    let h: f64 = 45.0 + 7.5 * n + 3.0 * std.f64.sin(x * 0.0045) * std.f64.cos(z * 0.0045)
+
+    // 2) Alpine Glacier Mountain Range (north-central, peaks reaching 165-170 studs)
+    let alp_mask: f64 = mw_box_mask(x, z, 180.0, -680.0, 290.0, 170.0, 110.0)
+    if alp_mask > 0.001 {
+        let d_p1: f64 = std.f64.sqrt((x - 220.0) * (x - 220.0) + (z + 760.0) * (z + 760.0))
+        let d_p2: f64 = std.f64.sqrt((x - 40.0) * (x - 40.0) + (z + 740.0) * (z + 740.0))
+        let d_p3: f64 = std.f64.sqrt((x - 380.0) * (x - 380.0) + (z + 720.0) * (z + 720.0))
+        let d_p4: f64 = std.f64.sqrt((x + 65.0) * (x + 65.0) + (z + 670.0) * (z + 670.0))
+        let p1: f64 = 114.0 * (1.0 - mw_smoothstep(0.0, 195.0, d_p1))
+        let p2: f64 = 104.0 * (1.0 - mw_smoothstep(0.0, 175.0, d_p2))
+        let p3: f64 = 108.0 * (1.0 - mw_smoothstep(0.0, 185.0, d_p3))
+        let p4: f64 = 86.0 * (1.0 - mw_smoothstep(0.0, 155.0, d_p4))
+        let serrate: f64 = 14.0 * (1.0 - std.f64.abs(std.f64.sin(x * 0.022 + z * 0.017)))
+        let peak_h: f64 = mw_max(mw_max(p1, p2), mw_max(p3, p4))
+        let ridge_grad: f64 = mw_smoothstep(-430.0, -700.0, z)
+        let alp_h: f64 = 52.0 + peak_h + serrate * ridge_grad + 5.0 * n
+        h = mw_lerp(h, alp_h, alp_mask)
+
+        // Terraced cliff promontory for the Alpine Castle at (120, -560)
+        let dc: f64 = std.f64.sqrt((x - 120.0) * (x - 120.0) + (z + 560.0) * (z + 560.0))
+        let castle_m: f64 = 1.0 - mw_smoothstep(24.0, 48.0, dc)
+        h = mw_lerp(h, 94.0, castle_m)
+
+        // Gentle terraced ski village valley slopes along z in [-535, -435]
+        let ski_w: f64 = mw_box_mask(x, z, 0.0, -482.0, 96.0, 46.0, 22.0)
+        let ski_e: f64 = mw_box_mask(x, z, 314.0, -487.0, 140.0, 50.0, 22.0)
+        let ski_m: f64 = mw_max(ski_w, ski_e)
+        if ski_m > 0.001 {
+            let valley_h: f64 = 52.0 + 18.0 * mw_clamp((-440.0 - z) / 95.0, 0.0, 1.0)
+                + 2.5 * std.f64.sin(x * 0.018)
+            let stepped_v: f64 = std.f64.floor(valley_h / 2.0) * 2.0
+            h = mw_lerp(h, stepped_v, ski_m)
+        }
+    }
+
+    // 3) Glowing Volcanic Caldera at (720, -580): 165-stud rim, sunken magma pit
+    let vx: f64 = x - 720.0
+    let vz: f64 = z + 580.0
+    let vr: f64 = std.f64.sqrt(vx * vx + vz * vz)
+    if vr < 270.0 {
+        let vm: f64 = 1.0 - mw_smoothstep(145.0, 265.0, vr)
+        let cone: f64 = 110.0 * (1.0 - mw_smoothstep(26.0, 230.0, vr))
+        let rim_boost: f64 = 14.0 * (1.0 - mw_smoothstep(0.0, 22.0, std.f64.abs(vr - 44.0)))
+        let caldera_pit: f64 = 58.0 * (1.0 - mw_smoothstep(14.0, 42.0, vr))
+        let volc_h: f64 = 44.0 + cone + rim_boost - caldera_pit + 4.0 * n
+        h = mw_lerp(h, volc_h, vm)
+    }
+
+    // 4) Red-Rock Grand Canyon Mesas (x in [440, 740], z in [320, 760], peaks ~125 studs)
+    let can_mask: f64 = mw_box_mask(x, z, 590.0, 540.0, 145.0, 210.0, 55.0)
+    if can_mask > 0.001 {
+        let raw_mesa: f64 = 108.0 + 22.0 * (0.5 + 0.5 * std.f64.sin(x * 0.014 - z * 0.011))
+            + 8.0 * std.f64.cos((x - 590.0) * 0.013) + 5.0 * n
+        let strata: f64 = std.f64.floor(raw_mesa / 10.0) * 10.0
+        let mesa_h: f64 = mw_clamp(strata, 90.0, 130.0)
+        // Deep carved canyon gorge & turquoise river
+        let gorge_d: f64 = std.f64.abs(x - mw_canyon_center_x(z))
+        let wall_t: f64 = mw_smoothstep(14.0, 46.0, gorge_d)
+        let river_h: f64 = if gorge_d < 12.0 { 33.5 } else { 39.0 }
+        let canyon_h: f64 = mw_lerp(river_h, mesa_h, wall_t)
+        h = mw_lerp(h, canyon_h, can_mask)
+    }
+
+    // 5) Giza Desert Plateau & Oasis Bazaar (x in [100, 420], z in [410, 830])
+    let giza_mask: f64 = mw_box_mask(x, z, 260.0, 620.0, 155.0, 200.0, 40.0)
+    if giza_mask > 0.001 {
+        let dune: f64 = 44.0 + 5.5 * std.f64.sin(x * 0.025 + z * 0.018)
+        let bazaar_pad: f64 = mw_box_mask(x, z, 252.0, 486.0, 146.0, 68.0, 18.0)
+        let pyr_pad: f64 = mw_box_mask(x, z, 250.0, 675.0, 155.0, 120.0, 22.0)
+        let flat_giza: f64 = mw_max(bazaar_pad, pyr_pad)
+        let giza_h: f64 = mw_lerp(dune, 44.0, flat_giza)
+        // Lush Oasis Lagoon at (252, 480), radius 19
+        let doasis: f64 = std.f64.sqrt((x - 252.0) * (x - 252.0) + (z - 480.0) * (z - 480.0))
+        let oasis_m: f64 = 1.0 - mw_smoothstep(13.0, 21.0, doasis)
+        let giza_final: f64 = mw_lerp(giza_h, 33.0, oasis_m)
+        h = mw_lerp(h, giza_final, giza_mask)
+    }
+
+    // 6) City 3: International Airport & Orbital Spaceport (razor-flat y = 40.0)
+    let sp_mask: f64 = mw_box_mask(x, z, -460.0, -480.0, 220.0, 200.0, 38.0)
+    if sp_mask > 0.001 {
+        h = mw_lerp(h, 40.0, sp_mask)
+    }
+
+    // 7) City 2: Harbor Megaport, Deep Harbor Strait & Lighthouse Promontory
+    let harb_mask: f64 = mw_box_mask(x, z, -520.0, 160.0, 225.0, 205.0, 36.0)
+    if harb_mask > 0.001 {
+        let strait: f64 = mw_box_mask(x, z, -560.0, 127.0, 240.0, 82.0, 12.0)
+        let harb_h: f64 = mw_lerp(40.0, 26.0, strait)
+        // Rocky Lighthouse Headland at (-725, 200)
+        let dlh: f64 = std.f64.sqrt((x + 725.0) * (x + 725.0) + (z - 200.0) * (z - 200.0))
+        let lh_m: f64 = 1.0 - mw_smoothstep(14.0, 30.0, dlh)
+        let harb_final: f64 = mw_lerp(harb_h, 44.0, lh_m)
+        h = mw_lerp(h, harb_final, harb_mask)
+    }
+
+    // 8) City 1: Vitruvian Grand Acropolis & Venetian Canal Old Town
+    let vit_mask: f64 = mw_box_mask(x, z, 480.0, 40.0, 215.0, 215.0, 30.0)
+    if vit_mask > 0.001 {
+        let vit_h: f64 = 42.0
+        // Raised Acropolis Hill centered at (500, -40) -> flat summit plateau y = 66.0
+        let d_acr: f64 = std.f64.sqrt((x - 500.0) * (x - 500.0) + (z + 40.0) * (z + 40.0))
+        let acr_m: f64 = 1.0 - mw_smoothstep(42.0, 66.0, d_acr)
+        vit_h = mw_lerp(vit_h, 66.0, acr_m)
+        // Venetian Grand Canal (z in [78, 96]) and Side Canal (x in [562, 578], z >= 78)
+        let gc_m: f64 = mw_box_mask(x, z, 480.0, 87.0, 218.0, 7.0, 3.0)
+        let sc_m: f64 = mw_box_mask(x, z, 570.0, 172.0, 6.0, 88.0, 3.0)
+        let canal_m: f64 = mw_max(gc_m, sc_m)
+        vit_h = mw_lerp(vit_h, 32.0, canal_m)
+        h = mw_lerp(h, vit_h, vit_mask)
+    }
+
+    // 9) City 0: Neo-Brick Mega-Metropolis (flat pad y = 44.0 + Sunken Central Park Lake)
+    let met_mask: f64 = mw_box_mask(x, z, -40.0, 20.0, 270.0, 252.0, 32.0)
+    if met_mask > 0.001 {
+        let met_h: f64 = 44.0
+        let park_m: f64 = mw_box_mask(x, z, -40.0, 20.0, 34.0, 34.0, 8.0)
+        met_h = mw_lerp(met_h, 42.0, park_m)
+        let d_lake: f64 = std.f64.sqrt((x + 40.0) * (x + 40.0) + (z - 20.0) * (z - 20.0))
+        let lake_m: f64 = 1.0 - mw_smoothstep(14.0, 21.0, d_lake)
+        met_h = mw_lerp(met_h, 34.0, lake_m)
+        h = mw_lerp(h, met_h, met_mask)
+    }
+
+    // 10) Carved Continental Rivers (strictly outside all 6 city footprints)
+    if mw_city_id_at(x, z) < 0.0 {
+        let d_r1: f64 = mw_seg_dist(x, z, 150.0, -420.0, 245.0, -255.0)
+        let d_r2: f64 = mw_seg_dist(x, z, 720.0, 87.0, 960.0, 87.0)
+        let d_r3: f64 = mw_seg_dist(x, z, -750.0, 127.0, -980.0, 127.0)
+        let d_r4: f64 = mw_seg_dist(x, z, 585.0, 760.0, 585.0, 980.0)
+        let d_riv: f64 = mw_min(mw_min(d_r1, d_r2), mw_min(d_r3, d_r4))
+        let riv_m: f64 = 1.0 - mw_smoothstep(8.0, 18.0, d_riv)
+        h = mw_lerp(h, 32.5, riv_m)
+    }
+
+    // 11) 2048x2048 Square Flat-Earth Ocean Shelf & Cascading Edge Waterfall Rim
+    if edge > 875.0 {
+        let coast_t: f64 = mw_smoothstep(875.0, 955.0, edge)
+        let ocean_bed: f64 = 24.0 + 2.5 * n
+        h = mw_lerp(h, ocean_bed, coast_t)
+        if edge > MW_WORLD_HALF {
+            let drop: f64 = mw_clamp((edge - MW_WORLD_HALF) * 1.4, 0.0, 140.0)
+            h -= drop
+        }
+    }
+
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mw_terrain_sample_struct(x: f64, z: f64) -> MwTerrain {
+    let h: f64 = mw_terrain_height(x, z)
+    let hx_p: f64 = mw_terrain_height(x + 2.0, z)
+    let hx_m: f64 = mw_terrain_height(x - 2.0, z)
+    let hz_p: f64 = mw_terrain_height(x, z + 2.0)
+    let hz_m: f64 = mw_terrain_height(x, z - 2.0)
+    let gx: f64 = (hx_p - hx_m) * 0.25
+    let gz: f64 = (hz_p - hz_m) * 0.25
+    let slope: f64 = std.f64.sqrt(gx * gx + gz * gz)
+
+    let ax: f64 = std.f64.abs(x)
+    let az: f64 = std.f64.abs(z)
+    let edge: f64 = mw_max(ax, az)
+
+    let city_id: f64 = mw_city_id_at(x, z)
+    let road_mask: f64 = mw_road_mask_at(x, z)
+    let water_depth: f64 = if h < MW_SEA_Y && edge <= MW_WORLD_HALF + 8.0 {
+        MW_SEA_Y - h
+    } else {
+        0.0
+    }
+
+    // Biome classification & LEGO surface/rock RGB colors
+    let biome_id: f64 = MW_BIOME_FOREST
+    let surface_rgb: f64 = mw_rgb(0x3E8E41u32)
+    let rock_rgb: f64 = mw_rgb(0x6E7680u32)
+
+    let vr: f64 = std.f64.sqrt((x - 720.0) * (x - 720.0) + (z + 580.0) * (z + 580.0))
+    let in_canyon: bool = x >= 440.0 && x <= 740.0 && z >= 320.0 && z <= 760.0
+    let in_park: bool = x >= -80.0 && x <= 0.0 && z >= -20.0 && z <= 60.0
+    let d_oasis: f64 = std.f64.sqrt((x - 252.0) * (x - 252.0) + (z - 480.0) * (z - 480.0))
+
+    if edge >= 930.0 || water_depth > 0.0 {
+        biome_id = MW_BIOME_OCEAN
+        surface_rgb = if edge >= 995.0 {
+            mw_rgb(0xD8F2FFu32)
+        } else if water_depth > 6.0 {
+            mw_rgb(0x0E4C92u32)
+        } else {
+            mw_rgb(0x1CA8B8u32)
+        }
+        rock_rgb = mw_rgb(0x2A3644u32)
+    } else if vr < 230.0 {
+        biome_id = MW_BIOME_VOLCANO
+        surface_rgb = if vr < 36.0 { mw_rgb(0xFF5218u32) } else { mw_rgb(0x2C3038u32) }
+        rock_rgb = mw_rgb(0x22252Cu32)
+    } else if in_park || d_oasis < 32.0 {
+        biome_id = MW_BIOME_OASIS_PARK
+        surface_rgb = mw_rgb(0x4AB848u32)
+        rock_rgb = mw_rgb(0x7A8478u32)
+    } else if city_id == 0.0 {
+        biome_id = MW_BIOME_METROPOLIS
+        surface_rgb = mw_rgb(0x9AA2ACu32)
+        rock_rgb = mw_rgb(0x525A64u32)
+    } else if city_id == 1.0 {
+        biome_id = MW_BIOME_VITRUVIAN
+        surface_rgb = if h > 54.0 { mw_rgb(0xECE5D8u32) } else { mw_rgb(0xD8C7A8u32) }
+        rock_rgb = mw_rgb(0xB8A68Eu32)
+    } else if city_id == 2.0 {
+        biome_id = MW_BIOME_HARBOR
+        surface_rgb = mw_rgb(0x889098u32)
+        rock_rgb = mw_rgb(0x545C64u32)
+    } else if city_id == 3.0 {
+        biome_id = MW_BIOME_SPACEPORT
+        surface_rgb = mw_rgb(0x7C848Eu32)
+        rock_rgb = mw_rgb(0x4C545Cu32)
+    } else if city_id == 4.0 || (z < -430.0 && x > -160.0 && x < 510.0) {
+        biome_id = MW_BIOME_ALPINE
+        surface_rgb = if h > 95.0 { mw_rgb(0xF4F7FCu32) } else { mw_rgb(0x4A7E48u32) }
+        rock_rgb = mw_rgb(0x6D7580u32)
+    } else if in_canyon {
+        biome_id = MW_BIOME_RED_CANYON
+        surface_rgb = if h > 96.0 { mw_rgb(0xD4642Cu32) } else { mw_rgb(0xB84624u32) }
+        rock_rgb = mw_rgb(0x8C321Cu32)
+    } else if city_id == 5.0 || (z > 360.0 && x > 40.0 && x < 440.0) {
+        biome_id = MW_BIOME_DESERT
+        surface_rgb = mw_rgb(0xE8C984u32)
+        rock_rgb = mw_rgb(0xC69652u32)
+    }
+
+    if road_mask > 0.5 && water_depth <= 0.0 {
+        surface_rgb = mw_rgb(0x363C44u32)
+    }
+
+    MwTerrain {
+        height_y: h,
+        biome_id,
+        road_mask,
+        water_depth,
+        city_id,
+        slope,
+        surface_rgb,
+        rock_rgb,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 6. Architectural Palette Selectors
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn mw_metro_base_rgb(style: f64, seed: u32) -> f64 {
+    let pick: u32 = mw_hash_u32(seed ^ 0x101u32) % 6u32
+    if style == MW_STYLE_GLASS_SKYSCRAPER {
+        match pick {
+            0u32 => mw_rgb(0x2B5478u32),
+            1u32 => mw_rgb(0x346A82u32),
+            2u32 => mw_rgb(0x1E3C5Cu32),
+            3u32 => mw_rgb(0x5E829Cu32),
+            4u32 => mw_rgb(0x285E58u32),
+            _ => mw_rgb(0x748EA4u32),
+        }
+    } else if style == MW_STYLE_ART_DECO_STEPPED {
+        match pick {
+            0u32 => mw_rgb(0xD8CCB6u32),
+            1u32 => mw_rgb(0xC8B496u32),
+            2u32 => mw_rgb(0x88909Au32),
+            3u32 => mw_rgb(0x464C56u32),
+            4u32 => mw_rgb(0xA85E46u32),
+            _ => mw_rgb(0xBFB8ACu32),
+        }
+    } else {
+        match pick {
+            0u32 => mw_rgb(0xE8EEF2u32),
+            1u32 => mw_rgb(0x8E9BA8u32),
+            2u32 => mw_rgb(0x224A7Eu32),
+            3u32 => mw_rgb(0x303642u32),
+            4u32 => mw_rgb(0xC8D4DEu32),
+            _ => mw_rgb(0x4A6B8Au32),
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mw_metro_window_rgb(seed: u32) -> f64 {
+    match mw_hash_u32(seed ^ 0x202u32) % 4u32 {
+        0u32 => mw_rgb(0xFFE08Au32),
+        1u32 => mw_rgb(0x9CE2FFu32),
+        2u32 => mw_rgb(0xFFF0B8u32),
+        _ => mw_rgb(0xC4EEFFu32),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mw_vitruvian_base_rgb(style: f64, seed: u32) -> f64 {
+    let pick: u32 = mw_hash_u32(seed ^ 0x303u32) % 5u32
+    if style == MW_STYLE_CLASSICAL_VILLA {
+        match pick {
+            0u32 => mw_rgb(0xF2ECE2u32),
+            1u32 => mw_rgb(0xE6DAC4u32),
+            2u32 => mw_rgb(0xEDE4D4u32),
+            3u32 => mw_rgb(0xDDD0BAu32),
+            _ => mw_rgb(0xF5F0E8u32),
+        }
+    } else if style == MW_STYLE_CAMPANILE {
+        mw_rgb(0xB84E3Au32)
+    } else {
+        match pick {
+            0u32 => mw_rgb(0xE4B262u32),
+            1u32 => mw_rgb(0xD46E54u32),
+            2u32 => mw_rgb(0xF0DFC0u32),
+            3u32 => mw_rgb(0xE49662u32),
+            _ => mw_rgb(0xC85E4Cu32),
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 7. O(1) Deterministic Per-City Building Generators (638 Buildings Total)
+// ----------------------------------------------------------------------------
+
+// Maps inner-ring slot `0..32` onto the 6x6 downtown grid excluding the 4
+// Central Park blocks (raw indices 14, 15, 20, 21).
+@budget(max_heap_allocs: 0)
+priv fn mw_c0_inner_raw(slot: u32) -> u32 {
+    if slot < 14u32 {
+        slot
+    } else if slot < 18u32 {
+        slot + 2u32
+    } else {
+        slot + 4u32
+    }
+}
+
+// City 0: Neo-Brick Mega-Metropolis (240 non-overlapping multi-tier skyscrapers)
+@budget(max_heap_allocs: 0)
+priv fn mw_building_c0(local_idx: u32) -> MwBuilding {
+    let seed: u32 = mw_hash_u32(1000u32 + local_idx)
+    let r0: f64 = mw_rand01(seed, 1u32)
+    let r1: f64 = mw_rand01(seed, 2u32)
+    let r2: f64 = mw_rand01(seed, 3u32)
+    let r3: f64 = mw_rand01(seed, 4u32)
+
+    let bx: u32 = 0u32
+    let bz: u32 = 0u32
+    let ox: f64 = 0.0
+    let oz: f64 = 0.0
+    let w: f64 = 14.0
+    let d: f64 = 14.0
+    let h: f64 = 48.0
+    let style: f64 = MW_STYLE_GLASS_SKYSCRAPER
+    let roof: f64 = MW_ROOF_FLAT_PARAPET
+    let tiers: f64 = 2.0
+    let helipad: f64 = 0.0
+    let spire: f64 = 0.0
+
+    if local_idx < 48u32 {
+        // Inner Downtown Core: 16 pairs of blocks = 16 flagship + 32 tall dual towers
+        let pair_id: u32 = local_idx / 3u32
+        let in_pair: u32 = local_idx % 3u32
+        let raw_a: u32 = mw_c0_inner_raw(pair_id * 2u32)
+        let raw_b: u32 = mw_c0_inner_raw(pair_id * 2u32 + 1u32)
+        let ax: u32 = 2u32 + raw_a / 6u32
+        let az: u32 = 2u32 + raw_a % 6u32
+        let bx_tmp: u32 = 2u32 + raw_b / 6u32
+        let bz_tmp: u32 = 2u32 + raw_b % 6u32
+        let a_even: bool = ((ax + az) % 2u32) == 0u32
+
+        if in_pair == 0u32 {
+            // Flagship mega-tower centered on its 38x38 block
+            bx = if a_even { ax } else { bx_tmp }
+            bz = if a_even { az } else { bz_tmp }
+            w = 20.0 + 8.0 * r0
+            d = 20.0 + 8.0 * r1
+            // Iconic tallest centerpiece tower right west of Central Park (pair_id == 6)
+            h = if pair_id == 6u32 {
+                132.0
+            } else if pair_id == 9u32 {
+                124.0
+            } else {
+                86.0 + 36.0 * r2
+            }
+            let st_pick: u32 = seed % 3u32
+            style = if st_pick == 0u32 {
+                MW_STYLE_GLASS_SKYSCRAPER
+            } else if st_pick == 1u32 {
+                MW_STYLE_ART_DECO_STEPPED
+            } else {
+                MW_STYLE_TWIN_SPIRE
+            }
+            roof = if style == MW_STYLE_ART_DECO_STEPPED {
+                MW_ROOF_STEPPED_ZIGGURAT
+            } else if style == MW_STYLE_TWIN_SPIRE || h >= 115.0 {
+                MW_ROOF_SPIRE_CROWN
+            } else {
+                MW_ROOF_PYRAMID_CROWN
+            }
+            tiers = if h >= 110.0 { 4.0 } else { 3.0 }
+            helipad = if r3 > 0.45 { 1.0 } else { 0.0 }
+            spire = if h >= 100.0 || style == MW_STYLE_TWIN_SPIRE { 1.0 } else { 0.0 }
+        } else {
+            // Dual downtown towers sharing odd-parity 38x38 block with 4-stud alley
+            bx = if a_even { bx_tmp } else { ax }
+            bz = if a_even { bz_tmp } else { az }
+            let split_x: bool = (pair_id % 2u32) == 0u32
+            let side: f64 = if in_pair == 1u32 { -9.5 } else { 9.5 }
+            if split_x {
+                ox = side
+                w = 13.0 + 2.0 * r0
+                d = 16.0 + 6.0 * r1
+            } else {
+                oz = side
+                w = 16.0 + 6.0 * r0
+                d = 13.0 + 2.0 * r1
+            }
+            h = 58.0 + 46.0 * r2
+            style = if (seed % 2u32) == 0u32 {
+                MW_STYLE_GLASS_SKYSCRAPER
+            } else {
+                MW_STYLE_ART_DECO_STEPPED
+            }
+            roof = if r3 > 0.6 { MW_ROOF_STEPPED_ZIGGURAT } else { MW_ROOF_FLAT_PARAPET }
+            tiers = if h >= 82.0 { 3.0 } else { 2.0 }
+            helipad = if r3 > 0.72 { 1.0 } else { 0.0 }
+            spire = if h >= 92.0 { 1.0 } else { 0.0 }
+        }
+    } else {
+        // Outer Metropolis Ring: 64 blocks x 3 buildings = 192 mid-to-high-rise towers
+        let outer_idx: u32 = local_idx - 48u32
+        let bk: u32 = outer_idx / 3u32
+        let sub: u32 = outer_idx % 3u32
+        if bk < 20u32 {
+            bz = bk / 10u32
+            bx = bk % 10u32
+        } else if bk < 40u32 {
+            let k: u32 = bk - 20u32
+            bz = 8u32 + k / 10u32
+            bx = k % 10u32
+        } else if bk < 52u32 {
+            let k: u32 = bk - 40u32
+            bz = 2u32 + k / 2u32
+            bx = k % 2u32
+        } else {
+            let k: u32 = bk - 52u32
+            bz = 2u32 + k / 2u32
+            bx = 8u32 + k % 2u32
+        }
+        // Choose 3 of 4 quadrants deterministically (leaving 1 pocket plaza quadrant)
+        let q: u32 = (sub + (bk % 4u32)) % 4u32
+        ox = if (q % 2u32) == 0u32 { -9.5 } else { 9.5 }
+        oz = if q < 2u32 { -9.5 } else { 9.5 }
+        w = 11.0 + 3.5 * r0
+        d = 11.0 + 3.5 * r1
+        // Height tapers smoothly from downtown rim (78 studs) toward outer avenues (26 studs)
+        let fx: f64 = bx.to_f64() - 4.5
+        let fz: f64 = bz.to_f64() - 4.5
+        let dist_c: f64 = std.f64.sqrt(fx * fx + fz * fz)
+        let taper: f64 = mw_clamp(1.0 - (dist_c - 3.0) * 0.14, 0.35, 1.0)
+        h = 26.0 + (52.0 * taper) * (0.25 + 0.75 * r2)
+        style = if (seed % 3u32) == 0u32 {
+            MW_STYLE_ART_DECO_STEPPED
+        } else {
+            MW_STYLE_GLASS_SKYSCRAPER
+        }
+        roof = if r3 > 0.75 {
+            MW_ROOF_STEPPED_ZIGGURAT
+        } else if r3 > 0.50 {
+            MW_ROOF_PYRAMID_CROWN
+        } else {
+            MW_ROOF_FLAT_PARAPET
+        }
+        tiers = if h >= 55.0 { 2.0 } else { 1.0 }
+        helipad = if h >= 64.0 && r3 > 0.8 { 1.0 } else { 0.0 }
+        spire = if h >= 70.0 { 1.0 } else { 0.0 }
+    }
+
+    let block_cx: f64 = -40.0 + (bx.to_f64() - 5.0) * 48.0 + 24.0
+    let block_cz: f64 = 20.0 + (bz.to_f64() - 5.0) * 48.0 + 24.0
+    let cx: f64 = block_cx + ox
+    let cz: f64 = block_cz + oz
+    let base_y: f64 = mw_terrain_height(cx, cz)
+    let base_rgb: f64 = mw_metro_base_rgb(style, seed)
+    let accent_rgb: f64 = if style == MW_STYLE_ART_DECO_STEPPED {
+        mw_rgb(0xD8B468u32)
+    } else {
+        mw_rgb(0xDCE6F0u32)
+    }
+
+    MwBuilding {
+        cx,
+        base_y,
+        cz,
+        w,
+        h,
+        d,
+        style,
+        roof_style: roof,
+        base_rgb,
+        accent_rgb,
+        window_rgb: mw_metro_window_rgb(seed),
+        tiers,
+        city_id: 0.0,
+        seed: seed.to_f64(),
+        has_helipad: helipad,
+        has_spire: spire,
+    }
+}
+
+// City 1: Vitruvian Grand Acropolis & Venetian Canal Old Town (208 buildings)
+@budget(max_heap_allocs: 0)
+priv fn mw_building_c1(local_idx: u32) -> MwBuilding {
+    let seed: u32 = mw_hash_u32(2000u32 + local_idx)
+    let r0: f64 = mw_rand01(seed, 1u32)
+    let r1: f64 = mw_rand01(seed, 2u32)
+    let r2: f64 = mw_rand01(seed, 3u32)
+    let r3: f64 = mw_rand01(seed, 4u32)
+
+    let cx: f64 = 300.0
+    let cz: f64 = 0.0
+    if local_idx < 49u32 {
+        // Quarter 1A: NW Canal Quarter (7 cols x 7 rows, x in [282..402], z in [-62..58])
+        let col: u32 = local_idx % 7u32
+        let row: u32 = local_idx / 7u32
+        cx = 282.0 + col.to_f64() * 20.0
+        cz = -62.0 + row.to_f64() * 20.0
+    } else if local_idx < 104u32 {
+        // Quarter 1B: NE Hillfoot Villas (5 cols x 11 rows, x in [586..674], z in [-158..62])
+        let k: u32 = local_idx - 49u32
+        let col: u32 = k % 5u32
+        let row: u32 = k / 5u32
+        cx = 586.0 + col.to_f64() * 22.0
+        cz = -158.0 + row.to_f64() * 22.0
+    } else if local_idx < 139u32 {
+        // Quarter 1C-West: SE Venetian West Island (5 cols x 7 rows, x in [466..546], z in [116..236])
+        let k: u32 = local_idx - 104u32
+        let col: u32 = k % 5u32
+        let row: u32 = k / 5u32
+        cx = 466.0 + col.to_f64() * 20.0
+        cz = 116.0 + row.to_f64() * 20.0
+    } else if local_idx < 174u32 {
+        // Quarter 1C-East: SE Venetian East Island (5 cols x 7 rows, x in [594..674], z in [116..236])
+        let k: u32 = local_idx - 139u32
+        let col: u32 = k % 5u32
+        let row: u32 = k / 5u32
+        cx = 594.0 + col.to_f64() * 20.0
+        cz = 116.0 + row.to_f64() * 20.0
+    } else if local_idx < 194u32 {
+        // Quarter 1D: North Aqueduct Terraces (10 cols x 2 rows, x in [286..484], z in [-164..-142])
+        let k: u32 = local_idx - 174u32
+        let col: u32 = k % 10u32
+        let row: u32 = k / 10u32
+        cx = 286.0 + col.to_f64() * 22.0
+        cz = -164.0 + row.to_f64() * 22.0
+    } else {
+        // Quarter 1E: West Colosseum Promenade (2 cols x 7 rows, x in [284..306], z in [116..236])
+        let k: u32 = local_idx - 194u32
+        let col: u32 = k % 2u32
+        let row: u32 = k / 2u32
+        cx = 284.0 + col.to_f64() * 22.0
+        cz = 116.0 + row.to_f64() * 20.0
+    }
+
+    let is_campanile: bool = (local_idx % 23u32) == 5u32
+    let is_villa: bool = !is_campanile && ((local_idx % 4u32) == 0u32)
+    let style: f64 = if is_campanile {
+        MW_STYLE_CAMPANILE
+    } else if is_villa {
+        MW_STYLE_CLASSICAL_VILLA
+    } else {
+        MW_STYLE_TERRACOTTA_CANAL
+    }
+
+    let w: f64 = if is_campanile { 8.0 + 1.5 * r0 } else { 11.0 + 4.0 * r0 }
+    let d: f64 = if is_campanile { 8.0 + 1.5 * r1 } else { 11.0 + 4.0 * r1 }
+    let h: f64 = if is_campanile {
+        38.0 + 16.0 * r2
+    } else if is_villa {
+        16.0 + 12.0 * r2
+    } else {
+        14.0 + 16.0 * r2
+    }
+    let roof: f64 = if is_campanile {
+        MW_ROOF_SPIRE_CROWN
+    } else if is_villa && r3 > 0.55 {
+        MW_ROOF_DOME_TERRACE
+    } else {
+        MW_ROOF_GABLED_TILE
+    }
+
+    MwBuilding {
+        cx,
+        base_y: mw_terrain_height(cx, cz),
+        cz,
+        w,
+        h,
+        d,
+        style,
+        roof_style: roof,
+        base_rgb: mw_vitruvian_base_rgb(style, seed),
+        accent_rgb: mw_rgb(0xB84A32u32),
+        window_rgb: mw_rgb(0xFFE6A8u32),
+        tiers: if is_campanile { 3.0 } else { 2.0 },
+        city_id: 1.0,
+        seed: seed.to_f64(),
+        has_helipad: 0.0,
+        has_spire: if is_campanile { 1.0 } else { 0.0 },
+    }
+}
+
+// City 2: Harbor Megaport & Waterfront Towers (48 buildings)
+@budget(max_heap_allocs: 0)
+priv fn mw_building_c2(local_idx: u32) -> MwBuilding {
+    let seed: u32 = mw_hash_u32(3000u32 + local_idx)
+    let r0: f64 = mw_rand01(seed, 1u32)
+    let r1: f64 = mw_rand01(seed, 2u32)
+    let r2: f64 = mw_rand01(seed, 3u32)
+
+    let north: bool = local_idx < 24u32
+    let k: u32 = if north { local_idx } else { local_idx - 24u32 }
+    let col: u32 = k % 8u32
+    let row: u32 = k / 8u32
+    let cx: f64 = -700.0 + col.to_f64() * 48.0
+    let cz: f64 = if north {
+        -36.0 + row.to_f64() * 22.0
+    } else {
+        250.0 + row.to_f64() * 34.0
+    }
+
+    let is_tower: bool = (col == 6u32 || col == 7u32) && row == 0u32
+    let style: f64 = if is_tower { MW_STYLE_GLASS_SKYSCRAPER } else { MW_STYLE_PORT_WAREHOUSE }
+    let w: f64 = if is_tower { 18.0 + 4.0 * r0 } else { 24.0 + 10.0 * r0 }
+    let d: f64 = if is_tower { 15.0 + 3.0 * r1 } else { 13.0 + 4.0 * r1 }
+    let h: f64 = if is_tower { 44.0 + 22.0 * r2 } else { 14.0 + 14.0 * r2 }
+    let base_rgb: f64 = match seed % 5u32 {
+        0u32 => mw_rgb(0x4E6274u32),
+        1u32 => mw_rgb(0x2E5D88u32),
+        2u32 => mw_rgb(0xC23D34u32),
+        3u32 => mw_rgb(0xD48A2Au32),
+        _ => mw_rgb(0x88929Cu32),
+    }
+
+    MwBuilding {
+        cx,
+        base_y: mw_terrain_height(cx, cz),
+        cz,
+        w,
+        h,
+        d,
+        style,
+        roof_style: if is_tower { MW_ROOF_FLAT_PARAPET } else { MW_ROOF_CURVED_HANGAR },
+        base_rgb,
+        accent_rgb: mw_rgb(0xE8B838u32),
+        window_rgb: mw_rgb(0xB8E4FFu32),
+        tiers: if is_tower { 3.0 } else { 1.0 },
+        city_id: 2.0,
+        seed: seed.to_f64(),
+        has_helipad: if is_tower { 1.0 } else { 0.0 },
+        has_spire: 0.0,
+    }
+}
+
+// City 3: International Airport & Orbital Spaceport (36 hangars/ops buildings)
+@budget(max_heap_allocs: 0)
+priv fn mw_building_c3(local_idx: u32) -> MwBuilding {
+    let seed: u32 = mw_hash_u32(4000u32 + local_idx)
+    let r0: f64 = mw_rand01(seed, 1u32)
+    let r1: f64 = mw_rand01(seed, 2u32)
+    let r2: f64 = mw_rand01(seed, 3u32)
+
+    let north: bool = local_idx < 18u32
+    let k: u32 = if north { local_idx } else { local_idx - 18u32 }
+    let col: u32 = k % 9u32
+    let row: u32 = k / 9u32
+    let cx: f64 = -540.0 + col.to_f64() * 34.0
+    let cz: f64 = if north {
+        -652.0 + row.to_f64() * 44.0
+    } else {
+        -336.0 + row.to_f64() * 42.0
+    }
+
+    let is_vab: bool = col <= 1u32 && row == 0u32
+    let style: f64 = if is_vab { MW_STYLE_ART_DECO_STEPPED } else { MW_STYLE_AIRPORT_HANGAR }
+    let w: f64 = 18.0 + 6.0 * r0
+    let d: f64 = 16.0 + 6.0 * r1
+    let h: f64 = if is_vab { 38.0 + 18.0 * r2 } else { 14.0 + 12.0 * r2 }
+
+    MwBuilding {
+        cx,
+        base_y: mw_terrain_height(cx, cz),
+        cz,
+        w,
+        h,
+        d,
+        style,
+        roof_style: if is_vab { MW_ROOF_FLAT_PARAPET } else { MW_ROOF_CURVED_HANGAR },
+        base_rgb: if is_vab { mw_rgb(0xDCE4ECu32) } else { mw_rgb(0xC2CCD6u32) },
+        accent_rgb: if (seed % 2u32) == 0u32 { mw_rgb(0x22589Au32) } else { mw_rgb(0xE86624u32) },
+        window_rgb: mw_rgb(0xA6E0FFu32),
+        tiers: if is_vab { 2.0 } else { 1.0 },
+        city_id: 3.0,
+        seed: seed.to_f64(),
+        has_helipad: if is_vab { 1.0 } else { 0.0 },
+        has_spire: 0.0,
+    }
+}
+
+// City 4: Alpine Citadel & Glacier Mountain Ski Village (51 chalets & lodges)
+@budget(max_heap_allocs: 0)
+priv fn mw_building_c4(local_idx: u32) -> MwBuilding {
+    let seed: u32 = mw_hash_u32(5000u32 + local_idx)
+    let r0: f64 = mw_rand01(seed, 1u32)
+    let r1: f64 = mw_rand01(seed, 2u32)
+    let r2: f64 = mw_rand01(seed, 3u32)
+
+    let cx: f64 = 0.0
+    let cz: f64 = -480.0
+    if local_idx < 21u32 {
+        // West Ski Village (7 cols x 3 rows)
+        let col: u32 = local_idx % 7u32
+        let row: u32 = local_idx / 7u32
+        cx = -78.0 + col.to_f64() * 26.0
+        cz = -512.0 + row.to_f64() * 28.0
+    } else {
+        // East Glacier Resort (10 cols x 3 rows)
+        let k: u32 = local_idx - 21u32
+        let col: u32 = k % 10u32
+        let row: u32 = k / 10u32
+        cx = 194.0 + col.to_f64() * 26.0
+        cz = -518.0 + row.to_f64() * 30.0
+    }
+
+    let is_lodge: bool = (local_idx % 7u32) == 2u32
+    let w: f64 = if is_lodge { 14.0 + 3.0 * r0 } else { 10.0 + 4.0 * r0 }
+    let d: f64 = if is_lodge { 14.0 + 3.0 * r1 } else { 10.0 + 4.0 * r1 }
+    let h: f64 = if is_lodge { 24.0 + 12.0 * r2 } else { 12.0 + 10.0 * r2 }
+    let base_rgb: f64 = match seed % 3u32 {
+        0u32 => mw_rgb(0x8C5832u32),
+        1u32 => mw_rgb(0xEDE4D6u32),
+        _ => mw_rgb(0x684228u32),
+    }
+
+    MwBuilding {
+        cx,
+        base_y: mw_terrain_height(cx, cz),
+        cz,
+        w,
+        h,
+        d,
+        style: MW_STYLE_ALPINE_CHALET,
+        roof_style: MW_ROOF_ALPINE_SNOW,
+        base_rgb,
+        accent_rgb: mw_rgb(0xF4F7FCu32),
+        window_rgb: mw_rgb(0xFFCE6Cu32),
+        tiers: if is_lodge { 2.0 } else { 1.0 },
+        city_id: 4.0,
+        seed: seed.to_f64(),
+        has_helipad: 0.0,
+        has_spire: 0.0,
+    }
+}
+
+// City 5: Giza Oasis Bazaar & Minarets (55 desert courtyard buildings)
+@budget(max_heap_allocs: 0)
+priv fn mw_building_c5(local_idx: u32) -> MwBuilding {
+    let seed: u32 = mw_hash_u32(6000u32 + local_idx)
+    let r0: f64 = mw_rand01(seed, 1u32)
+    let r1: f64 = mw_rand01(seed, 2u32)
+    let r2: f64 = mw_rand01(seed, 3u32)
+
+    let cx: f64 = 200.0
+    let cz: f64 = 460.0
+    if local_idx < 30u32 {
+        // West Oasis Bazaar (5 cols x 6 rows, x in [124..204], z in [432..532])
+        let col: u32 = local_idx % 5u32
+        let row: u32 = local_idx / 5u32
+        cx = 124.0 + col.to_f64() * 20.0
+        cz = 432.0 + row.to_f64() * 20.0
+    } else {
+        // East Oasis Bazaar (5 cols x 5 rows, x in [294..374], z in [432..512])
+        let k: u32 = local_idx - 30u32
+        let col: u32 = k % 5u32
+        let row: u32 = k / 5u32
+        cx = 294.0 + col.to_f64() * 20.0
+        cz = 432.0 + row.to_f64() * 20.0
+    }
+
+    let is_minaret: bool = (local_idx % 11u32) == 3u32
+    let w: f64 = if is_minaret { 8.0 + 1.5 * r0 } else { 11.0 + 3.5 * r0 }
+    let d: f64 = if is_minaret { 8.0 + 1.5 * r1 } else { 11.0 + 3.5 * r1 }
+    let h: f64 = if is_minaret { 34.0 + 14.0 * r2 } else { 11.0 + 12.0 * r2 }
+    let base_rgb: f64 = match seed % 3u32 {
+        0u32 => mw_rgb(0xE2C48Eu32),
+        1u32 => mw_rgb(0xCCA46Eu32),
+        _ => mw_rgb(0xEFE0BEu32),
+    }
+
+    MwBuilding {
+        cx,
+        base_y: mw_terrain_height(cx, cz),
+        cz,
+        w,
+        h,
+        d,
+        style: MW_STYLE_DESERT_BAZAAR,
+        roof_style: if is_minaret { MW_ROOF_DOME_TERRACE } else { MW_ROOF_CRENELLATED },
+        base_rgb,
+        accent_rgb: mw_rgb(0x28A89Cu32),
+        window_rgb: mw_rgb(0xFFDC82u32),
+        tiers: if is_minaret { 3.0 } else { 1.0 },
+        city_id: 5.0,
+        seed: seed.to_f64(),
+        has_helipad: 0.0,
+        has_spire: if is_minaret { 1.0 } else { 0.0 },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mw_building_desc(idx: u32) -> MwBuilding {
+    if idx < MW_BLDG_C1_START {
+        return mw_building_c0(idx)
+    }
+    if idx < MW_BLDG_C2_START {
+        return mw_building_c1(idx - MW_BLDG_C1_START)
+    }
+    if idx < MW_BLDG_C3_START {
+        return mw_building_c2(idx - MW_BLDG_C2_START)
+    }
+    if idx < MW_BLDG_C4_START {
+        return mw_building_c3(idx - MW_BLDG_C3_START)
+    }
+    if idx < MW_BLDG_C5_START {
+        return mw_building_c4(idx - MW_BLDG_C4_START)
+    }
+    mw_building_c5(idx - MW_BLDG_C5_START)
+}
+
+// ----------------------------------------------------------------------------
+// 8. 62 Iconic Mega-Landmarks (`kinds 1..19`)
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn mw_make_lm(
+    kind: f64,
+    cx: f64,
+    base_y: f64,
+    cz: f64,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    rot_y: f64,
+    primary_rgb: u32,
+    secondary_rgb: u32,
+    accent_rgb: u32,
+    city_id: f64,
+    p0: f64,
+    p1: f64,
+    p2: f64,
+    p3: f64,
+) -> MwLandmark {
+    MwLandmark {
+        kind,
+        cx,
+        base_y,
+        cz,
+        sx,
+        sy,
+        sz,
+        rot_y,
+        primary_rgb: mw_rgb(primary_rgb),
+        secondary_rgb: mw_rgb(secondary_rgb),
+        accent_rgb: mw_rgb(accent_rgb),
+        city_id,
+        p0,
+        p1,
+        p2,
+        p3,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mw_landmark_desc(idx: u32) -> MwLandmark {
+    // 0: Colossal 320-Stud Twin-Tower Red Suspension Bridge (Golden-Gate)
+    if idx == 0u32 {
+        return mw_make_lm(
+            MW_LM_SUSPENSION_BRIDGE, -480.0, MW_SEA_Y, 120.0, 320.0, 108.0, 24.0, 0.0,
+            0xC83428u32, 0x3C444Eu32, 0xE8D8B8u32, 2.0,
+            -560.0, -400.0, 26.0, 108.0,
+        )
+    }
+
+    // 1..12: 12-Segment Continental Elevated Monorail Ring linking all 6 cities
+    if idx >= 1u32 && idx <= 12u32 {
+        let s: u32 = idx - 1u32
+        let ax: f64 = 0.0
+        let az: f64 = 0.0
+        let bx: f64 = 0.0
+        let bz: f64 = 0.0
+        let cid: f64 = 0.0
+        match s {
+            0u32 => { ax = -40.0; az = -190.0; bx = 180.0; bz = -190.0; cid = 0.0 }
+            1u32 => { ax = 180.0; az = -190.0; bx = 380.0; bz = -120.0; cid = 1.0 }
+            2u32 => { ax = 380.0; az = -120.0; bx = 540.0; bz = 200.0; cid = 1.0 }
+            3u32 => { ax = 540.0; az = 200.0; bx = 380.0; bz = 440.0; cid = 5.0 }
+            4u32 => { ax = 380.0; az = 440.0; bx = 160.0; bz = 440.0; cid = 5.0 }
+            5u32 => { ax = 160.0; az = 440.0; bx = -40.0; bz = 250.0; cid = 0.0 }
+            6u32 => { ax = -40.0; az = 250.0; bx = -320.0; bz = 250.0; cid = 2.0 }
+            7u32 => { ax = -320.0; az = 250.0; bx = -480.0; bz = 20.0; cid = 2.0 }
+            8u32 => { ax = -480.0; az = 20.0; bx = -460.0; bz = -290.0; cid = 3.0 }
+            9u32 => { ax = -460.0; az = -290.0; bx = -260.0; bz = -460.0; cid = 3.0 }
+            10u32 => { ax = -260.0; az = -460.0; bx = 120.0; bz = -470.0; cid = 4.0 }
+            _ => { ax = 120.0; az = -470.0; bx = -40.0; bz = -190.0; cid = 4.0 }
+        }
+        let cx: f64 = 0.5 * (ax + bx)
+        let cz: f64 = 0.5 * (az + bz)
+        let dx: f64 = bx - ax
+        let dz: f64 = bz - az
+        let len: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        let rot: f64 = std.f64.atan2(dz, dx)
+        let base_y: f64 = mw_max(mw_terrain_height(cx, cz), MW_SEA_Y) + 18.0
+        return mw_make_lm(
+            MW_LM_MONORAIL_RING, cx, base_y, cz, len, 8.0, 6.0, rot,
+            0xE6ECF2u32, 0x2468B8u32, 0xF4C430u32, cid,
+            ax, az, bx, bz,
+        )
+    }
+
+    // 13: 96-Stud Roman Colosseum (City 1)
+    if idx == 13u32 {
+        return mw_make_lm(
+            MW_LM_COLOSSEUM, 380.0, mw_terrain_height(380.0, 140.0), 140.0,
+            96.0, 36.0, 80.0, 0.0,
+            0xE4D6BCu32, 0xC6B292u32, 0x9C442Cu32, 1.0,
+            48.0, 40.0, 3.0, 24.0,
+        )
+    }
+
+    // 14..15: Marble Parthenon & Pantheon on Raised Acropolis Hill (City 1)
+    if idx == 14u32 {
+        return mw_make_lm(
+            MW_LM_PANTHEON_ACROPOLIS, 500.0, mw_terrain_height(500.0, -40.0), -40.0,
+            56.0, 28.0, 36.0, 0.0,
+            0xF4EFE6u32, 0xDFD4C0u32, 0xD8A842u32, 1.0,
+            8.0, 12.0, 1.0, 0.0,
+        )
+    }
+    if idx == 15u32 {
+        return mw_make_lm(
+            MW_LM_PANTHEON_ACROPOLIS, 472.0, mw_terrain_height(472.0, -16.0), -16.0,
+            36.0, 26.0, 36.0, 0.0,
+            0xEFEAE0u32, 0xC8A882u32, 0x4888A8u32, 1.0,
+            18.0, 1.0, 2.0, 0.0,
+        )
+    }
+
+    // 16..17: 260-Stud Multi-Arch Stone Aqueduct & East Canal Branch (City 1)
+    if idx == 16u32 {
+        return mw_make_lm(
+            MW_LM_STONE_AQUEDUCT, 370.0, mw_terrain_height(370.0, -100.0), -100.0,
+            260.0, 28.0, 10.0, 0.0,
+            0xDDD0B8u32, 0xB8A68Eu32, 0x28A8D8u32, 1.0,
+            240.0, 500.0, 13.0, 2.0,
+        )
+    }
+    if idx == 17u32 {
+        return mw_make_lm(
+            MW_LM_STONE_AQUEDUCT, 560.0, mw_terrain_height(560.0, -100.0), -100.0,
+            116.0, 24.0, 10.0, 0.0,
+            0xDDD0B8u32, 0xB8A68Eu32, 0x28A8D8u32, 1.0,
+            502.0, 618.0, 6.0, 2.0,
+        )
+    }
+
+    // 18..20: 3 Monumental Stepped Great Pyramids (Khufu, Khafre, Menkaure — City 5)
+    if idx == 18u32 {
+        return mw_make_lm(
+            MW_LM_GREAT_PYRAMID, 220.0, mw_terrain_height(220.0, 640.0), 640.0,
+            112.0, 78.0, 112.0, 0.0,
+            0xE6C682u32, 0xCFA862u32, 0xF4D04Cu32, 5.0,
+            26.0, 1.0, 0.0, 0.0,
+        )
+    }
+    if idx == 19u32 {
+        return mw_make_lm(
+            MW_LM_GREAT_PYRAMID, 340.0, mw_terrain_height(340.0, 700.0), 700.0,
+            88.0, 62.0, 88.0, 0.0,
+            0xDFBC78u32, 0xF0E6CCu32, 0xE6C448u32, 5.0,
+            21.0, 2.0, 0.0, 0.0,
+        )
+    }
+    if idx == 20u32 {
+        return mw_make_lm(
+            MW_LM_GREAT_PYRAMID, 150.0, mw_terrain_height(150.0, 740.0), 740.0,
+            64.0, 46.0, 64.0, 0.0,
+            0xD6B06Au32, 0xC29856u32, 0xE0BC44u32, 5.0,
+            16.0, 3.0, 0.0, 0.0,
+        )
+    }
+
+    // 21: Great Sphinx (City 5)
+    if idx == 21u32 {
+        return mw_make_lm(
+            MW_LM_SPHINX, 290.0, mw_terrain_height(290.0, 560.0), 560.0,
+            44.0, 24.0, 18.0, 0.0,
+            0xDEB874u32, 0xC49852u32, 0x2668A8u32, 5.0,
+            1.0, 0.0, 0.0, 0.0,
+        )
+    }
+
+    // 22..23: Twin 300-Stud International Airport Runways (City 3)
+    if idx == 22u32 {
+        return mw_make_lm(
+            MW_LM_RUNWAY, -410.0, mw_terrain_height(-410.0, -460.0), -460.0,
+            300.0, 1.5, 24.0, 0.0,
+            0x363C44u32, 0xF0F4F8u32, 0xF4C430u32, 3.0,
+            9.0, 27.0, 1.0, 0.0,
+        )
+    }
+    if idx == 23u32 {
+        return mw_make_lm(
+            MW_LM_RUNWAY, -410.0, mw_terrain_height(-410.0, -530.0), -530.0,
+            300.0, 1.5, 24.0, 0.0,
+            0x363C44u32, 0xF0F4F8u32, 0xF4C430u32, 3.0,
+            9.0, 27.0, 2.0, 0.0,
+        )
+    }
+
+    // 24..25: Main Concourse Terminal & Spaceport Assembly Terminal (City 3)
+    if idx == 24u32 {
+        return mw_make_lm(
+            MW_LM_AIRPORT_TERMINAL, -410.0, mw_terrain_height(-410.0, -390.0), -390.0,
+            140.0, 22.0, 36.0, 0.0,
+            0xE8EEF4u32, 0x2E74B8u32, 0x9EE2FFu32, 3.0,
+            8.0, 1.0, 0.0, 0.0,
+        )
+    }
+    if idx == 25u32 {
+        return mw_make_lm(
+            MW_LM_AIRPORT_TERMINAL, -520.0, mw_terrain_height(-520.0, -390.0), -390.0,
+            64.0, 34.0, 42.0, 0.0,
+            0xDCE4ECu32, 0xE86424u32, 0x24589Au32, 3.0,
+            2.0, 2.0, 0.0, 0.0,
+        )
+    }
+
+    // 26..27: 68-Stud ATC Control Tower & Deep-Space Radar Dish (City 3)
+    if idx == 26u32 {
+        return mw_make_lm(
+            MW_LM_ATC_TOWER, -320.0, mw_terrain_height(-320.0, -415.0), -415.0,
+            18.0, 68.0, 18.0, 0.0,
+            0xECF0F4u32, 0x244C74u32, 0xFF4228u32, 3.0,
+            1.0, 16.0, 0.0, 0.0,
+        )
+    }
+    if idx == 27u32 {
+        return mw_make_lm(
+            MW_LM_ATC_TOWER, -560.0, mw_terrain_height(-560.0, -580.0), -580.0,
+            22.0, 42.0, 22.0, 0.5,
+            0xE2E8EEu32, 0x4E5C6Au32, 0x48D8FFu32, 3.0,
+            2.0, 22.0, 0.0, 0.0,
+        )
+    }
+
+    // 28..30: 3 Saturn-V / Heavy Starship Launch Pads (96-stud gantries + rockets — City 3)
+    if idx >= 28u32 && idx <= 30u32 {
+        let pad_i: u32 = idx - 28u32
+        let pz: f64 = -370.0 - pad_i.to_f64() * 120.0
+        return mw_make_lm(
+            MW_LM_SPACEPORT_ROCKET, -620.0, mw_terrain_height(-620.0, pz), pz,
+            34.0, 96.0, 34.0, 0.0,
+            0xD63224u32, 0xF4F7FCu32, 0x1E242Cu32, 3.0,
+            (pad_i + 1u32).to_f64(), 86.0, 10.0, 1.0,
+        )
+    }
+
+    // 31..38: 8 Port Container Gantry Cranes (4 North Quay + 4 South Quay — City 2)
+    if idx >= 31u32 && idx <= 38u32 {
+        let ci: u32 = idx - 31u32
+        let is_north: bool = ci < 4u32
+        let slot: u32 = ci % 4u32
+        let cx: f64 = -610.0 + slot.to_f64() * 80.0
+        let cz: f64 = if is_north { 30.0 } else { 224.0 }
+        let rot: f64 = if is_north { 0.0 } else { std.f64.PI }
+        return mw_make_lm(
+            MW_LM_PORT_GANTRY_CRANE, cx, mw_terrain_height(cx, cz), cz,
+            18.0, 48.0, 42.0, rot,
+            0xE85A24u32, 0xF4C430u32, 0x2E3842u32, 2.0,
+            (ci + 1u32).to_f64(), 36.0, 0.0, 0.0,
+        )
+    }
+
+    // 39..44: 6 Docked LEGO Container Ships & Cruise Liners (City 2)
+    if idx >= 39u32 && idx <= 44u32 {
+        let si: u32 = idx - 39u32
+        let is_north: bool = si < 3u32
+        let slot: u32 = si % 3u32
+        let cx: f64 = -605.0 + slot.to_f64() * 115.0
+        let cz: f64 = if is_north { 66.0 } else { 190.0 }
+        let is_cruise: bool = si == 5u32
+        let hull_rgb: u32 = if is_cruise {
+            0xF4F7FCu32
+        } else if (si % 2u32) == 0u32 {
+            0x1E4E7Eu32
+        } else {
+            0xA82E26u32
+        }
+        return mw_make_lm(
+            MW_LM_CARGO_SHIP, cx, MW_SEA_Y, cz,
+            82.0, if is_cruise { 28.0 } else { 22.0 }, 20.0, 0.0,
+            hull_rgb, 0xC83C2Eu32, 0xE8B42Cu32, 2.0,
+            if is_cruise { 2.0 } else { 1.0 }, 6.0, 0.0, 0.0,
+        )
+    }
+
+    // 45..46: Coastal Harbor Lighthouse (City 2) & East Cape Lighthouse (Continent)
+    if idx == 45u32 {
+        return mw_make_lm(
+            MW_LM_LIGHTHOUSE, -725.0, mw_terrain_height(-725.0, 200.0), 200.0,
+            14.0, 54.0, 14.0, 0.0,
+            0xF4F7FCu32, 0xD42E24u32, 0xFFF09Au32, 2.0,
+            1.0, 54.0, 0.0, 0.0,
+        )
+    }
+    if idx == 46u32 {
+        return mw_make_lm(
+            MW_LM_LIGHTHOUSE, 840.0, mw_terrain_height(840.0, 140.0), 140.0,
+            12.0, 48.0, 12.0, 0.0,
+            0xF4F7FCu32, 0x22589Au32, 0xFFF09Au32, -1.0,
+            2.0, 48.0, 0.0, 0.0,
+        )
+    }
+
+    // 47..51: Terraced Cliffside Alpine Castle + 4 Gondola Pylons/Stations (City 4)
+    if idx == 47u32 {
+        return mw_make_lm(
+            MW_LM_ALPINE_CASTLE, 120.0, mw_terrain_height(120.0, -560.0), -560.0,
+            52.0, 56.0, 44.0, 0.0,
+            0xE6E8ECu32, 0x2A5284u32, 0xD8A842u32, 4.0,
+            4.0, 1.0, 0.0, 0.0,
+        )
+    }
+    if idx >= 48u32 && idx <= 51u32 {
+        let gi: u32 = idx - 48u32
+        let gx: f64 = 120.0 + gi.to_f64() * 34.0
+        let gz: f64 = -485.0 - gi.to_f64() * 90.0
+        return mw_make_lm(
+            MW_LM_ALPINE_CASTLE, gx, mw_terrain_height(gx, gz), gz,
+            12.0, 26.0, 12.0, 0.35,
+            0xC83C2Eu32, 0x56606Au32, 0xF4F7FCu32, 4.0,
+            0.0, (gi + 1u32).to_f64(), 1.0, 0.0,
+        )
+    }
+
+    // 52..53: Red-Rock Grand Canyon Iron Railway Trestle Bridges (City 5)
+    if idx == 52u32 {
+        return mw_make_lm(
+            MW_LM_CANYON_TRESTLE, 585.0, 96.0, 520.0,
+            150.0, 58.0, 16.0, 0.0,
+            0x4A3A32u32, 0x8C422Cu32, 0xD8A848u32, 5.0,
+            7.0, 96.0, 0.0, 0.0,
+        )
+    }
+    if idx == 53u32 {
+        return mw_make_lm(
+            MW_LM_CANYON_TRESTLE, 575.0, 92.0, 660.0,
+            132.0, 52.0, 14.0, 0.0,
+            0x4A3A32u32, 0x8C422Cu32, 0xD8A848u32, 5.0,
+            6.0, 92.0, 0.0, 0.0,
+        )
+    }
+
+    // 54: 165-Stud Glowing Volcanic Caldera (NE Continent)
+    if idx == 54u32 {
+        return mw_make_lm(
+            MW_LM_VOLCANO_CALDERA, 720.0, mw_terrain_height(720.0, -580.0), -580.0,
+            220.0, 168.0, 220.0, 0.0,
+            0x282C34u32, 0xFF4C14u32, 0xFFB828u32, -1.0,
+            44.0, 32.0, 168.0, 1.0,
+        )
+    }
+
+    // 55..58: 4 High-Altitude Glass Skybridges linking Metropolis towers (City 0)
+    if idx >= 55u32 && idx <= 58u32 {
+        let bi: u32 = idx - 55u32
+        let sx_pos: f64 = -112.0
+        let sz_pos: f64 = 20.0
+        let rot: f64 = 0.0
+        let elev: f64 = 104.0
+        match bi {
+            0u32 => { sx_pos = -112.0; sz_pos = 20.0; rot = 0.0; elev = 108.0 }
+            1u32 => { sx_pos = 32.0; sz_pos = 20.0; rot = 0.0; elev = 102.0 }
+            2u32 => { sx_pos = -40.0; sz_pos = -52.0; rot = 0.5 * std.f64.PI; elev = 114.0 }
+            _ => { sx_pos = -40.0; sz_pos = 92.0; rot = 0.5 * std.f64.PI; elev = 98.0 }
+        }
+        return mw_make_lm(
+            MW_LM_SKYBRIDGE, sx_pos, elev, sz_pos,
+            48.0, 7.0, 8.0, rot,
+            0x8AD8FFu32, 0xDCE6F0u32, 0xFFE690u32, 0.0,
+            elev, 48.0, 0.0, 0.0,
+        )
+    }
+
+    // 59..61: Central Park Grand Fountain (City 0), Vitruvian Piazza Fountain (City 1), Oasis Shrine (City 5)
+    if idx == 59u32 {
+        return mw_make_lm(
+            MW_LM_PARK_FOUNTAIN, -40.0, MW_SEA_Y, 20.0,
+            24.0, 18.0, 24.0, 0.0,
+            0xECEFF4u32, 0x4AD4F8u32, 0xF4C844u32, 0.0,
+            1.0, 12.0, 0.0, 0.0,
+        )
+    }
+    if idx == 60u32 {
+        return mw_make_lm(
+            MW_LM_PARK_FOUNTAIN, 434.0, mw_terrain_height(434.0, 48.0), 48.0,
+            18.0, 14.0, 18.0, 0.0,
+            0xF0E8DCu32, 0x3AC8E8u32, 0xD8A842u32, 1.0,
+            2.0, 9.0, 0.0, 0.0,
+        )
+    }
+    mw_make_lm(
+        MW_LM_PARK_FOUNTAIN, 252.0, MW_SEA_Y, 480.0,
+        22.0, 16.0, 22.0, 0.0,
+        0xE6C88Au32, 0x28B8A8u32, 0x3CA84Cu32, 5.0,
+        3.0, 11.0, 0.0, 0.0,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 9. Internal Implementation Functions (`mw_*_impl`, Called by `@export` & Tests)
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+pub fn mw_city_count_impl() -> u32 {
+    MW_CITY_COUNT
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mw_city_info_impl(idx: u32, mut out: [f64]) -> u32 {
+    if idx >= MW_CITY_COUNT || out.len() < 10u64 {
+        return 0u32
+    }
+    let c: MwCity = mw_city_desc(idx)
+    out[0] = c.cx
+    out[1] = c.cz
+    out[2] = c.half_w
+    out[3] = c.half_d
+    out[4] = c.base_y
+    out[5] = c.building_count
+    out[6] = c.landmark_count
+    out[7] = c.accent_rgb
+    out[8] = c.density
+    out[9] = c.style_id
+    1u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mw_building_count_impl() -> u32 {
+    MW_BUILDING_COUNT
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mw_building_info_impl(idx: u32, mut out: [f64]) -> u32 {
+    if idx >= MW_BUILDING_COUNT || out.len() < 16u64 {
+        return 0u32
+    }
+    let b: MwBuilding = mw_building_desc(idx)
+    out[0] = b.cx
+    out[1] = b.base_y
+    out[2] = b.cz
+    out[3] = b.w
+    out[4] = b.h
+    out[5] = b.d
+    out[6] = b.style
+    out[7] = b.roof_style
+    out[8] = b.base_rgb
+    out[9] = b.accent_rgb
+    out[10] = b.window_rgb
+    out[11] = b.tiers
+    out[12] = b.city_id
+    out[13] = b.seed
+    out[14] = b.has_helipad
+    out[15] = b.has_spire
+    1u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mw_landmark_count_impl() -> u32 {
+    MW_LANDMARK_COUNT
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mw_landmark_info_impl(idx: u32, mut out: [f64]) -> u32 {
+    if idx >= MW_LANDMARK_COUNT || out.len() < 16u64 {
+        return 0u32
+    }
+    let lm: MwLandmark = mw_landmark_desc(idx)
+    out[0] = lm.kind
+    out[1] = lm.cx
+    out[2] = lm.base_y
+    out[3] = lm.cz
+    out[4] = lm.sx
+    out[5] = lm.sy
+    out[6] = lm.sz
+    out[7] = lm.rot_y
+    out[8] = lm.primary_rgb
+    out[9] = lm.secondary_rgb
+    out[10] = lm.accent_rgb
+    out[11] = lm.city_id
+    out[12] = lm.p0
+    out[13] = lm.p1
+    out[14] = lm.p2
+    out[15] = lm.p3
+    1u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mw_terrain_sample_impl(x: f64, z: f64, mut out: [f64]) -> u32 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(z) || out.len() < 8u64 {
+        return 0u32
+    }
+    let t: MwTerrain = mw_terrain_sample_struct(x, z)
+    out[0] = t.height_y
+    out[1] = t.biome_id
+    out[2] = t.road_mask
+    out[3] = t.water_depth
+    out[4] = t.city_id
+    out[5] = t.slope
+    out[6] = t.surface_rgb
+    out[7] = t.rock_rgb
+    1u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mw_city_bldg_start(cid: u32) -> u32 {
+    match cid {
+        0u32 => 0u32,
+        1u32 => MW_BLDG_C1_START,
+        2u32 => MW_BLDG_C2_START,
+        3u32 => MW_BLDG_C3_START,
+        4u32 => MW_BLDG_C4_START,
+        _ => MW_BLDG_C5_START,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mw_city_bldg_end(cid: u32) -> u32 {
+    match cid {
+        0u32 => MW_BLDG_C1_START,
+        1u32 => MW_BLDG_C2_START,
+        2u32 => MW_BLDG_C3_START,
+        3u32 => MW_BLDG_C4_START,
+        4u32 => MW_BLDG_C5_START,
+        _ => MW_BUILDING_COUNT,
+    }
+}
+
+// Fast spatial query with city-level AABB rejection for street-level LOD streaming.
+@budget(max_heap_allocs: 0)
+pub fn mw_chunk_buildings_impl(cx: f64, cz: f64, radius: f64, mut out_ids: [u32]) -> u32 {
+    if !std.f64.is_finite(cx) || !std.f64.is_finite(cz) || !std.f64.is_finite(radius) {
+        return 0u32
+    }
+    if radius <= 0.0 || out_ids.len() == 0u64 {
+        return 0u32
+    }
+    let r2: f64 = radius * radius
+    let cap: u64 = out_ids.len()
+    let written: u64 = 0u64
+
+    for cid in 0u32..MW_CITY_COUNT {
+        let city: MwCity = mw_city_desc(cid)
+        let dx_box: f64 = mw_max(std.f64.abs(cx - city.cx) - city.half_w, 0.0)
+        let dz_box: f64 = mw_max(std.f64.abs(cz - city.cz) - city.half_d, 0.0)
+        if dx_box * dx_box + dz_box * dz_box <= r2 {
+            let start: u32 = mw_city_bldg_start(cid)
+            let end: u32 = mw_city_bldg_end(cid)
+            for idx in start..end {
+                let b: MwBuilding = mw_building_desc(idx)
+                let bx: f64 = b.cx - cx
+                let bz: f64 = b.cz - cz
+                if bx * bx + bz * bz <= r2 {
+                    if written < cap {
+                        out_ids[written] = idx
+                        written += 1u64
+                    }
+                }
+            }
+        }
+    }
+    written.to_u32()
+}
+
+// ----------------------------------------------------------------------------
+// 10. Thin C-ABI `@export("eb_mw_*")` Wrappers (Never Called Internally)
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@export("eb_mw_city_count")
+pub fn eb_mw_city_count() -> u32 {
+    mw_city_count_impl()
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_mw_city_info")
+pub fn eb_mw_city_info(idx: u32, mut out: [f64]) -> u32 {
+    mw_city_info_impl(idx, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_mw_building_count")
+pub fn eb_mw_building_count() -> u32 {
+    mw_building_count_impl()
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_mw_building_info")
+pub fn eb_mw_building_info(idx: u32, mut out: [f64]) -> u32 {
+    mw_building_info_impl(idx, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_mw_landmark_count")
+pub fn eb_mw_landmark_count() -> u32 {
+    mw_landmark_count_impl()
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_mw_landmark_info")
+pub fn eb_mw_landmark_info(idx: u32, mut out: [f64]) -> u32 {
+    mw_landmark_info_impl(idx, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_mw_terrain_sample")
+pub fn eb_mw_terrain_sample(x: f64, z: f64, mut out: [f64]) -> u32 {
+    mw_terrain_sample_impl(x, z, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_mw_chunk_buildings")
+pub fn eb_mw_chunk_buildings(cx: f64, cz: f64, radius: f64, mut out_ids: [u32]) -> u32 {
+    mw_chunk_buildings_impl(cx, cz, radius, mut out_ids)
+}
+
+// ----------------------------------------------------------------------------
+// 11. Pure-Blood Verification Test Suite (12 Tests, VM & Native Release)
+// ----------------------------------------------------------------------------
+
+test "mw city, building and landmark catalog counts meet scale targets" {
+    assert mw_city_count_impl() == 6u32
+    assert mw_building_count_impl() >= 480u32
+    assert mw_building_count_impl() == 638u32
+    assert mw_landmark_count_impl() >= 50u32
+    assert mw_landmark_count_impl() == 62u32
+
+    let city_out: [f64; 10] = [0.0; 10]
+    let total_b: f64 = 0.0
+    for i in 0u32..6u32 {
+        assert mw_city_info_impl(i, mut city_out) == 1u32
+        assert city_out[2] >= 175.0 && city_out[3] >= 175.0
+        assert city_out[5] >= 30.0 && city_out[6] >= 7.0
+        total_b += city_out[5]
+    }
+    assert total_b == 638.0
+    // Per-city minimums: Metropolis >= 180, Vitruvian >= 160, Harbor >= 36, Spaceport >= 30, Alpine >= 45, Giza >= 50
+    assert mw_city_info_impl(0u32, mut city_out) == 1u32 && city_out[5] >= 180.0
+    assert mw_city_info_impl(1u32, mut city_out) == 1u32 && city_out[5] >= 160.0
+    assert mw_city_info_impl(2u32, mut city_out) == 1u32 && city_out[5] >= 36.0
+    assert mw_city_info_impl(3u32, mut city_out) == 1u32 && city_out[5] >= 30.0
+    assert mw_city_info_impl(4u32, mut city_out) == 1u32 && city_out[5] >= 45.0
+    assert mw_city_info_impl(5u32, mut city_out) == 1u32 && city_out[5] >= 50.0
+}
+
+test "mw zero NaNs and finite bounds across all buildings, landmarks and 1000 terrain samples" {
+    let b_out: [f64; 16] = [0.0; 16]
+    let n_b: u32 = mw_building_count_impl()
+    for i in 0u32..n_b {
+        assert mw_building_info_impl(i, mut b_out) == 1u32
+        for k in 0u64..16u64 {
+            assert std.f64.is_finite(b_out[k])
+        }
+        assert b_out[3] > 0.0 && b_out[4] > 0.0 && b_out[5] > 0.0
+        assert std.f64.abs(b_out[0]) < MW_WORLD_HALF && std.f64.abs(b_out[2]) < MW_WORLD_HALF
+    }
+
+    let lm_out: [f64; 16] = [0.0; 16]
+    let n_lm: u32 = mw_landmark_count_impl()
+    for i in 0u32..n_lm {
+        assert mw_landmark_info_impl(i, mut lm_out) == 1u32
+        for k in 0u64..16u64 {
+            assert std.f64.is_finite(lm_out[k])
+        }
+        assert lm_out[0] >= 1.0 && lm_out[0] <= 19.0
+        assert lm_out[4] > 0.0 && lm_out[5] > 0.0 && lm_out[6] > 0.0
+    }
+
+    // 1024-point grid across the entire 2048x2048 continent
+    let t_out: [f64; 8] = [0.0; 8]
+    for gx in 0i32..32i32 {
+        let sx: f64 = -1000.0 + gx.to_f64() * 64.5
+        for gz in 0i32..32i32 {
+            let sz: f64 = -1000.0 + gz.to_f64() * 64.5
+            assert mw_terrain_sample_impl(sx, sz, mut t_out) == 1u32
+            for k in 0u64..8u64 {
+                assert std.f64.is_finite(t_out[k])
+            }
+            assert t_out[2] >= 0.0 && t_out[2] <= 1.0
+            assert t_out[3] >= 0.0
+            assert t_out[5] >= 0.0
+        }
+    }
+}
+
+test "mw every single building is grounded flush on terrain height with zero water immersion" {
+    let b_out: [f64; 16] = [0.0; 16]
+    let t_out: [f64; 8] = [0.0; 8]
+    let n_b: u32 = mw_building_count_impl()
+    for i in 0u32..n_b {
+        assert mw_building_info_impl(i, mut b_out) == 1u32
+        let cx: f64 = b_out[0]
+        let base_y: f64 = b_out[1]
+        let cz: f64 = b_out[2]
+        let th: f64 = mw_terrain_height(cx, cz)
+        assert std.f64.abs(base_y - th) < 1.0e-6
+        assert mw_terrain_sample_impl(cx, cz, mut t_out) == 1u32
+        assert t_out[3] == 0.0
+        assert base_y >= MW_SEA_Y + 3.0
+    }
+}
+
+test "mw iconic scale benchmarks: skyscrapers >= 100, bridge >= 300, pyramid >= 100, alpine >= 140, volcano >= 150" {
+    // Tallest Metropolis skyscraper >= 100 studs (reaches 132)
+    let b_out: [f64; 16] = [0.0; 16]
+    let max_metro_h: f64 = 0.0
+    for i in 0u32..MW_BLDG_C0_COUNT {
+        assert mw_building_info_impl(i, mut b_out) == 1u32
+        if b_out[4] > max_metro_h { max_metro_h = b_out[4] }
+    }
+    assert max_metro_h >= 100.0 && max_metro_h >= 130.0
+
+    // Suspension bridge length >= 300 studs & towers >= 100 studs
+    let lm_out: [f64; 16] = [0.0; 16]
+    assert mw_landmark_info_impl(0u32, mut lm_out) == 1u32
+    assert lm_out[0] == MW_LM_SUSPENSION_BRIDGE
+    assert lm_out[4] >= 300.0 && lm_out[5] >= 100.0
+
+    // Great Pyramid base >= 100 studs & height >= 70 studs
+    assert mw_landmark_info_impl(18u32, mut lm_out) == 1u32
+    assert lm_out[0] == MW_LM_GREAT_PYRAMID
+    assert lm_out[4] >= 100.0 && lm_out[6] >= 100.0 && lm_out[5] >= 70.0
+
+    // Alpine peaks >= 140 studs (summit near (220, -760) reaches ~165+)
+    let h_alpine: f64 = mw_terrain_height(220.0, -760.0)
+    assert h_alpine >= 140.0 && h_alpine >= 160.0
+
+    // Volcanic Caldera rim >= 150 studs & sunken magma crater inside
+    let h_volc_rim: f64 = mw_terrain_height(720.0 + 44.0, -580.0)
+    let h_volc_pit: f64 = mw_terrain_height(720.0, -580.0)
+    assert h_volc_rim >= 150.0
+    assert h_volc_pit < h_volc_rim - 30.0
+
+    // Red-Rock Grand Canyon mesas >= 120 studs & carved river gorge below sea level
+    let max_mesa: f64 = 0.0
+    for mz in 0i32..10i32 {
+        let sz: f64 = 380.0 + mz.to_f64() * 35.0
+        let hm_e: f64 = mw_terrain_height(675.0, sz)
+        let hm_w: f64 = mw_terrain_height(495.0, sz)
+        if hm_e > max_mesa { max_mesa = hm_e }
+        if hm_w > max_mesa { max_mesa = hm_w }
+    }
+    let h_gorge: f64 = mw_terrain_height(mw_canyon_center_x(520.0), 520.0)
+    assert max_mesa >= 120.0
+    assert h_gorge < MW_SEA_Y
+}
+
+test "mw zero overlapping building footprints across entire Metropolis" {
+    let a: [f64; 16] = [0.0; 16]
+    let b: [f64; 16] = [0.0; 16]
+    for i in 0u32..MW_BLDG_C0_COUNT {
+        assert mw_building_info_impl(i, mut a) == 1u32
+        let ax: f64 = a[0]
+        let az: f64 = a[2]
+        let ahw: f64 = a[3] * 0.5
+        let ahd: f64 = a[5] * 0.5
+        // Verify none encroach into the 80x80 Central Park at (-40, 20)
+        let in_park_x: bool = std.f64.abs(ax + 40.0) < 40.0 + ahw - 2.0
+        let in_park_z: bool = std.f64.abs(az - 20.0) < 40.0 + ahd - 2.0
+        assert !(in_park_x && in_park_z)
+
+        for j in (i + 1u32)..MW_BLDG_C0_COUNT {
+            assert mw_building_info_impl(j, mut b) == 1u32
+            let dx: f64 = std.f64.abs(ax - b[0])
+            let dz: f64 = std.f64.abs(az - b[2])
+            let sep_x: f64 = ahw + b[3] * 0.5
+            let sep_z: f64 = ahd + b[5] * 0.5
+            assert !(dx < sep_x && dz < sep_z)
+        }
+    }
+}
+
+test "mw zero overlapping building footprints across cities 1 through 5" {
+    let a: [f64; 16] = [0.0; 16]
+    let b: [f64; 16] = [0.0; 16]
+    for cid in 1u32..MW_CITY_COUNT {
+        let start: u32 = mw_city_bldg_start(cid)
+        let end: u32 = mw_city_bldg_end(cid)
+        for i in start..end {
+            assert mw_building_info_impl(i, mut a) == 1u32
+            for j in (i + 1u32)..end {
+                assert mw_building_info_impl(j, mut b) == 1u32
+                let dx: f64 = std.f64.abs(a[0] - b[0])
+                let dz: f64 = std.f64.abs(a[2] - b[2])
+                let sep_x: f64 = (a[3] + b[3]) * 0.5
+                let sep_z: f64 = (a[5] + b[5]) * 0.5
+                assert !(dx < sep_x && dz < sep_z)
+            }
+        }
+    }
+}
+
+test "mw all 19 landmark kinds are represented and within continent bounds" {
+    let seen: [u32; 20] = [0u32; 20]
+    let lm_out: [f64; 16] = [0.0; 16]
+    let n_lm: u32 = mw_landmark_count_impl()
+    for i in 0u32..n_lm {
+        assert mw_landmark_info_impl(i, mut lm_out) == 1u32
+        let k: u32 = lm_out[0].to_u32()
+        assert k >= 1u32 && k <= 19u32
+        seen[k.to_u64()] += 1u32
+        assert std.f64.abs(lm_out[1]) <= MW_WORLD_HALF
+        assert std.f64.abs(lm_out[3]) <= MW_WORLD_HALF
+    }
+    for k in 1u64..20u64 {
+        assert seen[k] >= 1u32
+    }
+    // Check specific counts: 8 gantry cranes, 6 ships, 3 pyramids, 3 spaceport rockets, 2 runways
+    assert seen[12] == 8u32
+    assert seen[13] == 6u32
+    assert seen[6] == 3u32
+    assert seen[11] == 3u32
+    assert seen[8] == 2u32
+}
+
+test "mw spatial chunk query returns dense downtown cluster and zero outside continent" {
+    let ids: [u32; 128] = [0u32; 128]
+    // Downtown Metropolis around Central Park (-40, 20), radius 160 studs
+    let n_down: u32 = mw_chunk_buildings_impl(-40.0, 20.0, 160.0, mut ids)
+    assert n_down >= 36u32
+    let b_out: [f64; 16] = [0.0; 16]
+    for i in 0u32..n_down {
+        let bid: u32 = ids[i.to_u64()]
+        assert bid < MW_BUILDING_COUNT
+        assert mw_building_info_impl(bid, mut b_out) == 1u32
+        let dx: f64 = b_out[0] + 40.0
+        let dz: f64 = b_out[2] - 20.0
+        assert dx * dx + dz * dz <= 160.0 * 160.0 + 1.0e-6
+    }
+
+    // Outside continent (far ocean / space) returns 0
+    assert mw_chunk_buildings_impl(1800.0, 1800.0, 200.0, mut ids) == 0u32
+    assert mw_chunk_buildings_impl(-1500.0, -1500.0, 150.0, mut ids) == 0u32
+}
+
+test "mw terrain flattens airport runways, carves harbor & venetian canals, and drops at edge rim" {
+    let t_out: [f64; 8] = [0.0; 8]
+
+    // Airport runways razor-flat at y = 40.0 with road_mask == 1.0
+    assert mw_terrain_sample_impl(-410.0, -460.0, mut t_out) == 1u32
+    assert std.f64.abs(t_out[0] - 40.0) < 1.0e-6 && t_out[2] > 0.9 && t_out[3] == 0.0
+    assert mw_terrain_sample_impl(-410.0, -530.0, mut t_out) == 1u32
+    assert std.f64.abs(t_out[0] - 40.0) < 1.0e-6 && t_out[2] > 0.9 && t_out[3] == 0.0
+
+    // Deep Harbor Strait has water_depth >= 8 studs
+    assert mw_terrain_sample_impl(-480.0, 120.0, mut t_out) == 1u32
+    assert t_out[3] >= 8.0
+
+    // Venetian Grand Canal has water_depth >= 3 studs; Acropolis summit is high and dry at 66.0
+    assert mw_terrain_sample_impl(480.0, 87.0, mut t_out) == 1u32
+    assert t_out[3] >= 3.0
+    assert mw_terrain_sample_impl(500.0, -40.0, mut t_out) == 1u32
+    assert std.f64.abs(t_out[0] - 66.0) < 1.0e-6 && t_out[3] == 0.0
+
+    // Central Park Lake & Giza Oasis Lagoon both have positive water depth
+    assert mw_terrain_sample_impl(-40.0, 20.0, mut t_out) == 1u32 && t_out[3] > 1.0
+    assert mw_terrain_sample_impl(252.0, 480.0, mut t_out) == 1u32 && t_out[3] > 2.0
+
+    // Continent ocean rim has water; beyond +/-1024 cliff drops sharply
+    assert mw_terrain_sample_impl(980.0, 0.0, mut t_out) == 1u32 && t_out[3] > 5.0
+    assert mw_terrain_height(1060.0, 0.0) < 0.0
+}
+
+test "mw deterministic repeatability across repeated queries" {
+    let b1: [f64; 16] = [0.0; 16]
+    let b2: [f64; 16] = [0.0; 16]
+    let ids: [u32; 6] = [0u32, 18u32, 245u32, 460u32, 540u32, 610u32]
+    for i in 0u64..6u64 {
+        assert mw_building_info_impl(ids[i], mut b1) == 1u32
+        assert mw_building_info_impl(ids[i], mut b2) == 1u32
+        for k in 0u64..16u64 {
+            assert b1[k] == b2[k]
+        }
+    }
+
+    let t1: [f64; 8] = [0.0; 8]
+    let t2: [f64; 8] = [0.0; 8]
+    assert mw_terrain_sample_impl(220.0, -760.0, mut t1) == 1u32
+    assert mw_terrain_sample_impl(220.0, -760.0, mut t2) == 1u32
+    for k in 0u64..8u64 {
+        assert t1[k] == t2[k]
+    }
+}
+
+test "mw fail-closed bounds, short buffer and NaN rejection" {
+    let nan: f64 = 0.0 / 0.0
+    let inf: f64 = 1.0 / 0.0
+    let short4: [f64; 4] = [0.0; 4]
+    let city10: [f64; 10] = [0.0; 10]
+    let bldg16: [f64; 16] = [0.0; 16]
+    let terr8: [f64; 8] = [0.0; 8]
+    let ids8: [u32; 8] = [0u32; 8]
+
+    assert mw_city_info_impl(6u32, mut city10) == 0u32
+    assert mw_city_info_impl(0u32, mut short4) == 0u32
+
+    assert mw_building_info_impl(MW_BUILDING_COUNT, mut bldg16) == 0u32
+    assert mw_building_info_impl(0u32, mut short4) == 0u32
+
+    assert mw_landmark_info_impl(MW_LANDMARK_COUNT, mut bldg16) == 0u32
+    assert mw_landmark_info_impl(0u32, mut short4) == 0u32
+
+    assert mw_terrain_sample_impl(nan, 0.0, mut terr8) == 0u32
+    assert mw_terrain_sample_impl(0.0, inf, mut terr8) == 0u32
+    assert mw_terrain_sample_impl(0.0, 0.0, mut short4) == 0u32
+
+    assert mw_chunk_buildings_impl(nan, 0.0, 100.0, mut ids8) == 0u32
+    assert mw_chunk_buildings_impl(0.0, 0.0, -10.0, mut ids8) == 0u32
+    assert mw_chunk_buildings_impl(0.0, 0.0, 0.0, mut ids8) == 0u32
+}
+
+test "mw city building footprints stay cleanly within their declared city bounds" {
+    let c_out: [f64; 10] = [0.0; 10]
+    let b_out: [f64; 16] = [0.0; 16]
+    for cid in 0u32..MW_CITY_COUNT {
+        assert mw_city_info_impl(cid, mut c_out) == 1u32
+        let start: u32 = mw_city_bldg_start(cid)
+        let end: u32 = mw_city_bldg_end(cid)
+        for i in start..end {
+            assert mw_building_info_impl(i, mut b_out) == 1u32
+            assert b_out[12].to_u32() == cid
+            assert std.f64.abs(b_out[0] - c_out[0]) + b_out[3] * 0.5 <= c_out[2]
+            assert std.f64.abs(b_out[2] - c_out[1]) + b_out[5] * 0.5 <= c_out[3]
+        }
+    }
+}

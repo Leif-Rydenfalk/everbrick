@@ -1,0 +1,171 @@
+namespace everbrick
+
+/// Engine version identifier (v3.0 complete Blood engine: worldgen + brick mesher +
+/// 25,235-part SDF catalog & mesher + compound multi-box & PGS joint physics +
+/// Unified all-scales physics + LEGO water hydrodynamics + articulated LEGO Minifigure +
+/// Survival/Creative child-imagination multi-scale engine + Vitruvian brick cities +
+/// 4-tier trillion-brick planetary LOD destruction).
+@export("eb_engine_version")
+pub fn eb_engine_version() -> u32 {
+    300u32
+}
+
+/// Bitmask of integrated v3+ Pure Blood subsystems:
+///   bit 0: Unified Multi-Scale Physics (`unified_physics.blood`)
+///   bit 1: Articulated 9-Part LEGO Minifigure (`minifig.blood`)
+///   bit 2: LEGO Water Hydrodynamics & Splash Studs (`eb_water_height`)
+@export("eb_engine_capabilities")
+pub fn eb_engine_capabilities() -> u32 {
+    let has_uphys: u32 = if eb_uphys_version() >= 100u32 { 1u32 } else { 0u32 }
+    let has_minifig: u32 = if eb_minifig_part_count() == 9u32 { 2u32 } else { 0u32 }
+    let has_water: u32 = if std.f64.is_finite(eb_water_height(1.0, 2.0, 0.5)) { 4u32 } else { 0u32 }
+    has_uphys | has_minifig | has_water
+}
+
+// Immutable part descriptor. Low 16 bits index the shape table, six bits
+// select a finish, two turn the part and eight select a local variation.
+@export("part")
+pub fn part(shape: u32, finish: u32, turn: u32, variant: u32) -> u32 {
+    if shape == 0 || shape > 65535 || finish > 63 || turn > 3 || variant > 255 { return 0 }
+    shape | (finish << 16) | (turn << 22) | (variant << 24)
+}
+
+// Height on an oriented unit ramp, in studs. Direction points uphill.
+@inline(always)
+pub fn profile_impl(direction: u32, x: f64, z: f64) -> f64 {
+    let rise = match direction {
+        1 => x,
+        2 => 1.0 - x,
+        3 => z,
+        4 => 1.0 - z,
+        _ => 1.0,
+    }
+    rise * 1.2
+}
+
+@export("profile")
+pub fn profile(direction: u32, x: f64, z: f64) -> f64 {
+    profile_impl(direction, x, z)
+}
+
+// Friction-cone projection. The caller supplies the directional inverse
+// effective mass including both rotational Jacobians.
+@inline(always)
+pub fn impulse_impl(speed: f64, inverse: f64, bounce: f64, limit: f64) -> f64 {
+    if speed >= 0.0 || inverse <= 0.0 || limit <= 0.0 { return 0.0 }
+    let restitution = if speed < -2.0 { bounce } else { 0.0 }
+    let j = -speed * (1.0 + restitution) / inverse
+    if j > limit { limit } else { j }
+}
+
+@export("impulse")
+pub fn impulse(speed: f64, inverse: f64, bounce: f64, limit: f64) -> f64 {
+    impulse_impl(speed, inverse, bounce, limit)
+}
+
+// Reliable ordered stream. A duplicate is harmless, a gap requires resync.
+// 0 reject, 1 apply, 2 duplicate, 3 request snapshot.
+@export("edit")
+pub fn edit(last: u32, sequence: u32, index: u32, material: u32, count: u32) -> u32 {
+    if index < 256 || index >= 25600 || material >= count || sequence == 0 { return 0 }
+    if sequence <= last { return 2 }
+    if sequence - last > 1 { return 3 }
+    1
+}
+
+// Choose a running bond without crossing a chunk, elevation or material boundary.
+@inline(always)
+pub fn bond_impl(run: u32, course: u32) -> u32 {
+    if run == 0 { return 0 }
+    if run >= 3 && course % 4 != 0 { return 3 }
+    if run >= 2 { return 2 }
+    1
+}
+
+@export("bond")
+pub fn bond(run: u32, course: u32) -> u32 {
+    bond_impl(run, course)
+}
+
+// View buckets in squared chunk units. A zero bucket needs no GPU resources.
+@export("batch")
+pub fn batch(distance: u32, radius: u32) -> u32 {
+    if radius > 256 || distance > radius * radius { return 0 }
+    if distance <= 9 { return 3 }
+    if distance <= 22 { return 2 }
+    1
+}
+
+// Lamport stamp plus owner breaks simultaneous edit ties identically at
+// every replica. Zero is reserved for the unedited procedural world.
+@export("newer")
+pub fn newer(clock: u32, owner: u32, prior: u32, author: u32) -> u32 {
+    if clock == 0 || owner == 0 || clock >= 4294967294 { return 0 }
+    if clock > prior || (clock == prior && owner > author) { return 1 }
+    0
+}
+
+// Exact separating-axis depth for two oriented cuboids projected onto
+// one unit direction. Each projection is expressed in the body's frame.
+@inline(always)
+pub fn extent_impl(x: f64, y: f64, z: f64, w: f64, h: f64, d: f64) -> f64 {
+    x.abs() * w + y.abs() * h + z.abs() * d
+}
+
+@export("extent")
+pub fn extent(x: f64, y: f64, z: f64, w: f64, h: f64, d: f64) -> f64 {
+    extent_impl(x, y, z, w, h, d)
+}
+
+// Narrow phase for two oriented bricks. One 32-double workspace per
+// simulation thread, reused for every pair. No object allocation per axis.
+// [0..3] delta, [3..9] half sizes, [9..27] two orthonormal bases,
+// [27..31] contact axis A -> B and penetration depth.
+priv fn radius(box: [f64], base: u64, size: u64, x: f64, y: f64, z: f64) -> f64 {
+    let r = 0.0
+    for i in 0..3 {
+        let k = base + 3 * i
+        let projection = box[k] * x + box[k + 1] * y + box[k + 2] * z
+        r += projection.abs() * box[size + i]
+    }
+    r
+}
+
+pub fn contact_impl(mut box: [f64]) -> u32 {
+    if box.len() != 32 { return 0 }
+    let depth = 1.0e30
+    for i in 0..15 {
+        let a = if i < 6 { 9 + 3 * i } else { 9 + ((i - 6) / 3) * 3 }
+        let x = box[a]
+        let y = box[a + 1]
+        let z = box[a + 2]
+        if i >= 6 {
+            let b = 18 + (i % 3) * 3
+            let cx = y * box[b + 2] - z * box[b + 1]
+            let cy = z * box[b] - x * box[b + 2]
+            let cz = x * box[b + 1] - y * box[b]
+            let length = (cx * cx + cy * cy + cz * cz).sqrt()
+            if length < 0.00001 { continue }
+            x = cx / length
+            y = cy / length
+            z = cz / length
+        }
+        let d = x * box[0] + y * box[1] + z * box[2]
+        let overlap = radius(box, 9, 3, x, y, z) + radius(box, 18, 6, x, y, z) - d.abs()
+        if overlap <= 0.0 { return 0 }
+        if overlap < depth {
+            let sign = if d < 0.0 { -1.0 } else { 1.0 }
+            box[27] = x * sign
+            box[28] = y * sign
+            box[29] = z * sign
+            depth = overlap
+        }
+    }
+    box[30] = depth
+    1
+}
+
+@export("contact")
+pub fn contact(mut box: [f64]) -> u32 {
+    contact_impl(mut box)
+}

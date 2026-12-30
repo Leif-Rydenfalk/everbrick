@@ -1,0 +1,2539 @@
+namespace everbrick
+
+// ============================================================================
+// Everbrick Pure-Blood (0.0.26) Comprehensive 3,360-Part LEGO/LDraw Catalogue
+// & Connection-Port Geometry Core (`parts_catalogue_blood.blood`, `caps: []`)
+// ============================================================================
+//
+// Zero heap allocations (`@budget(max_heap_allocs: 0)`), O(1) constant-time
+// part resolution, bijective canonical LDraw ID lookup, physical ABS/PC/POM/PA/
+// TPE/PE/MABS mass calibration, real-world LDraw dimensions (1 stud = 8.0 mm =
+// 20 LDU, 1 plate = 3.2 mm = 8 LDU, 1 brick = 9.6 mm = 24 LDU), symmetric
+// fail-closed connection-port clutch-strength matrix, and exact analytic SDFs
+// across 10 geometric primitives and 20 complete LEGO part families.
+
+// ----------------------------------------------------------------------------
+// 1. Catalogue Totals, Exact LDraw Units & 20-Family Partition
+// ----------------------------------------------------------------------------
+
+pub const CAT2_TOTAL_PARTS: u32 = 3360u32
+pub const CAT2_FAMILY_COUNT: u32 = 20u32
+
+// Exact real-world LDraw / LEGO physical units
+pub const CAT2_STUD_MM: f64 = 8.0
+pub const CAT2_PLATE_MM: f64 = 3.2
+pub const CAT2_BRICK_MM: f64 = 9.6
+pub const CAT2_LDU_PER_STUD: f64 = 20.0
+pub const CAT2_PLATE_STUDS: f64 = 0.4
+
+// 20 Complete LEGO Part Families (IDs 0..19)
+pub const CAT2_FAM_BRICK: u32 = 0u32
+pub const CAT2_FAM_PLATE: u32 = 1u32
+pub const CAT2_FAM_TILE: u32 = 2u32
+pub const CAT2_FAM_SLOPE: u32 = 3u32
+pub const CAT2_FAM_WEDGE_WING: u32 = 4u32
+pub const CAT2_FAM_ARCH_DOME_CONE: u32 = 5u32
+pub const CAT2_FAM_WINDOW_DOOR: u32 = 6u32
+pub const CAT2_FAM_WHEEL_TIRE: u32 = 7u32
+pub const CAT2_FAM_TECHNIC_BEAM: u32 = 8u32
+pub const CAT2_FAM_TECHNIC_GEAR: u32 = 9u32
+pub const CAT2_FAM_COCKPIT_CTL: u32 = 10u32
+pub const CAT2_FAM_PROPULSION: u32 = 11u32
+pub const CAT2_FAM_MARINE: u32 = 12u32
+pub const CAT2_FAM_HINGE_JOINT: u32 = 13u32
+pub const CAT2_FAM_MINIFIG: u32 = 14u32
+pub const CAT2_FAM_FLORA_NATURE: u32 = 15u32
+pub const CAT2_FAM_FOOD_PROP: u32 = 16u32
+pub const CAT2_FAM_SPACECRAFT: u32 = 17u32
+pub const CAT2_FAM_ACTION_TOOL: u32 = 18u32
+pub const CAT2_FAM_ARCH_BRIDGE: u32 = 19u32
+
+// Contiguous family base offsets (sum of 20 family counts == 3,360 exactly)
+pub const CAT2_OFF_00: u32 = 0u32
+pub const CAT2_OFF_01: u32 = 210u32
+pub const CAT2_OFF_02: u32 = 480u32
+pub const CAT2_OFF_03: u32 = 710u32
+pub const CAT2_OFF_04: u32 = 1040u32
+pub const CAT2_OFF_05: u32 = 1250u32
+pub const CAT2_OFF_06: u32 = 1420u32
+pub const CAT2_OFF_07: u32 = 1570u32
+pub const CAT2_OFF_08: u32 = 1720u32
+pub const CAT2_OFF_09: u32 = 1930u32
+pub const CAT2_OFF_10: u32 = 2060u32
+pub const CAT2_OFF_11: u32 = 2130u32
+pub const CAT2_OFF_12: u32 = 2240u32
+pub const CAT2_OFF_13: u32 = 2340u32
+pub const CAT2_OFF_14: u32 = 2480u32
+pub const CAT2_OFF_15: u32 = 2670u32
+pub const CAT2_OFF_16: u32 = 2820u32
+pub const CAT2_OFF_17: u32 = 2990u32
+pub const CAT2_OFF_18: u32 = 3120u32
+pub const CAT2_OFF_19: u32 = 3230u32
+
+// Extended procedural LDraw base (strictly disjoint from real LDraw IDs < 199999)
+pub const CAT2_EXT_LDRAW_BASE: u32 = 200000u32
+
+// Physical polymer material IDs
+pub const CAT2_MAT_ABS: u32 = 0u32
+pub const CAT2_MAT_PC: u32 = 1u32
+pub const CAT2_MAT_POM: u32 = 2u32
+pub const CAT2_MAT_PA: u32 = 3u32
+pub const CAT2_MAT_TPE: u32 = 4u32
+pub const CAT2_MAT_PE: u32 = 5u32
+pub const CAT2_MAT_MABS: u32 = 6u32
+
+// Functional vehicle & imagination roles (0..15 match EVP_* roles identically)
+pub const CAT2_ROLE_STRUCTURAL: u32 = 0u32
+pub const CAT2_ROLE_WHEEL: u32 = 1u32
+pub const CAT2_ROLE_STEER_WHEEL: u32 = 2u32
+pub const CAT2_ROLE_SEAT: u32 = 3u32
+pub const CAT2_ROLE_STEERING_CTL: u32 = 4u32
+pub const CAT2_ROLE_ENGINE: u32 = 5u32
+pub const CAT2_ROLE_WING: u32 = 6u32
+pub const CAT2_ROLE_TAIL_FIN: u32 = 7u32
+pub const CAT2_ROLE_PROPELLER: u32 = 8u32
+pub const CAT2_ROLE_JET: u32 = 9u32
+pub const CAT2_ROLE_ROCKET: u32 = 10u32
+pub const CAT2_ROLE_ROTOR: u32 = 11u32
+pub const CAT2_ROLE_SAIL: u32 = 12u32
+pub const CAT2_ROLE_HULL_FLOAT: u32 = 13u32
+pub const CAT2_ROLE_WEAPON: u32 = 14u32
+pub const CAT2_ROLE_FLIGHT_STICK: u32 = 15u32
+pub const CAT2_ROLE_TECHNIC_BEAM: u32 = 16u32
+pub const CAT2_ROLE_TECHNIC_GEAR: u32 = 17u32
+pub const CAT2_ROLE_JOINT: u32 = 18u32
+pub const CAT2_ROLE_CANOPY_GLASS: u32 = 19u32
+pub const CAT2_ROLE_MINIFIG_PART: u32 = 20u32
+pub const CAT2_ROLE_FLORA_NATURE: u32 = 21u32
+pub const CAT2_ROLE_PROP_FOOD: u32 = 22u32
+pub const CAT2_ROLE_SPACE_MODULE: u32 = 23u32
+pub const CAT2_ROLE_TOOL: u32 = 24u32
+pub const CAT2_ROLE_RAIL_TRACK: u32 = 25u32
+pub const CAT2_ROLE_BASEPLATE: u32 = 26u32
+pub const CAT2_ROLE_SMOOTH_SLIDE: u32 = 27u32
+
+// Connection port kind IDs (for eb_cat2_port_compat)
+pub const CAT2_PORT_STUD: u32 = 0u32
+pub const CAT2_PORT_ANTISTUD: u32 = 1u32
+pub const CAT2_PORT_SNOT_STUD: u32 = 2u32
+pub const CAT2_PORT_PIN_PEG: u32 = 3u32
+pub const CAT2_PORT_TECHNIC_HOLE: u32 = 4u32
+pub const CAT2_PORT_AXLE_SHAFT: u32 = 5u32
+pub const CAT2_PORT_AXLE_BORE: u32 = 6u32
+pub const CAT2_PORT_BALL: u32 = 7u32
+pub const CAT2_PORT_SOCKET: u32 = 8u32
+pub const CAT2_PORT_BAR: u32 = 9u32
+pub const CAT2_PORT_CLIP: u32 = 10u32
+pub const CAT2_PORT_HINGE: u32 = 11u32
+pub const CAT2_PORT_GEAR_MESH: u32 = 12u32
+pub const CAT2_PORT_WHEEL_RIM: u32 = 13u32
+pub const CAT2_PORT_MINIFIG_JOINT: u32 = 14u32
+
+// Feature flag bitmask constants (returned in out[15])
+pub const CAT2_FLAG_HAS_STUD: u32 = 1u32
+pub const CAT2_FLAG_HAS_TUBE: u32 = 2u32
+pub const CAT2_FLAG_HAS_SNOT: u32 = 4u32
+pub const CAT2_FLAG_HAS_PIN_HOLE: u32 = 8u32
+pub const CAT2_FLAG_HAS_PIN_PEG: u32 = 16u32
+pub const CAT2_FLAG_HAS_AXLE_HOLE: u32 = 32u32
+pub const CAT2_FLAG_HAS_AXLE_SHAFT: u32 = 64u32
+pub const CAT2_FLAG_HAS_BALL: u32 = 128u32
+pub const CAT2_FLAG_HAS_SOCKET: u32 = 256u32
+pub const CAT2_FLAG_HAS_BAR: u32 = 512u32
+pub const CAT2_FLAG_HAS_CLIP: u32 = 1024u32
+pub const CAT2_FLAG_HAS_HINGE: u32 = 2048u32
+pub const CAT2_FLAG_HAS_GEAR_TEETH: u32 = 4096u32
+pub const CAT2_FLAG_HAS_TIRE_GROOVE: u32 = 8192u32
+pub const CAT2_FLAG_MINIFIG_JOINT: u32 = 16384u32
+pub const CAT2_FLAG_TRANSPARENT: u32 = 32768u32
+pub const CAT2_FLAG_SYMMETRIC: u32 = 65536u32
+pub const CAT2_FLAG_CANONICAL_LDRAW: u32 = 131072u32
+pub const CAT2_FLAG_HOLLOW_STUD: u32 = 262144u32
+pub const CAT2_FLAG_TIRE_RUBBER: u32 = 524288u32
+
+// Analytic SDF shape kind IDs
+pub const CAT2_SDF_BOX: u32 = 0u32
+pub const CAT2_SDF_SLOPE: u32 = 1u32
+pub const CAT2_SDF_INV_SLOPE: u32 = 2u32
+pub const CAT2_SDF_WEDGE: u32 = 3u32
+pub const CAT2_SDF_CYLINDER: u32 = 4u32
+pub const CAT2_SDF_CONE: u32 = 5u32
+pub const CAT2_SDF_ARCH: u32 = 6u32
+pub const CAT2_SDF_DOME: u32 = 7u32
+pub const CAT2_SDF_GEAR: u32 = 8u32
+pub const CAT2_SDF_FRAME: u32 = 9u32
+pub const CAT2_SDF_CAPSULE_BEAM: u32 = 10u32
+
+// ----------------------------------------------------------------------------
+// 2. Internal Zero-Alloc Part Record & Physical Helpers
+// ----------------------------------------------------------------------------
+
+priv struct Cat2PartSpec {
+    pub family_id: u32
+    pub ldraw_id: u32
+    pub studs_x: f64
+    pub plates_y: f64
+    pub studs_z: f64
+    pub mass_grams: f64
+    pub role_id: u32
+    pub top_studs: u32
+    pub bottom_tubes: u32
+    pub side_ports: u32
+    pub technic_holes: u32
+    pub material_id: u32
+    pub flags: u32
+    pub sdf_kind: u32
+    pub sdf_p0: f64
+    pub sdf_p1: f64
+}
+
+@inline(always)
+priv fn cat2_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn cat2_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn cat2_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline(always)
+priv fn cat2_material_density(material_id: u32) -> f64 {
+    match material_id {
+        0u32 => 1.04,
+        1u32 => 1.20,
+        2u32 => 1.41,
+        3u32 => 1.14,
+        4u32 => 1.18,
+        5u32 => 0.95,
+        _ => 1.08,
+    }
+}
+
+// Compute physically calibrated mass in grams from exact LDraw dimensions,
+// polymer density (g/cm^3), and shell fill ratio.
+@inline(always)
+priv fn cat2_calc_mass(sx: f64, py: f64, sz: f64, material_id: u32, fill: f64) -> f64 {
+    let vol_cm3: f64 = (sx * CAT2_STUD_MM) * (py * CAT2_PLATE_MM) * (sz * CAT2_STUD_MM) / 1000.0
+    let m: f64 = vol_cm3 * cat2_material_density(material_id) * fill
+    if m < 0.05 { 0.05 } else { m }
+}
+
+// Real LEGO underside anti-stud tube count for an sx * sz footprint:
+// 1x1 -> 1 cavity, 1xN -> N-1 center pins, MxN (M,N>=2) -> (M-1)*(N-1) tubes.
+@inline(always)
+priv fn cat2_std_tubes(sx: u32, sz: u32) -> u32 {
+    if sx == 0u32 || sz == 0u32 {
+        return 0u32
+    }
+    if sx == 1u32 && sz == 1u32 {
+        return 1u32
+    }
+    if sx == 1u32 {
+        return sz - 1u32
+    }
+    if sz == 1u32 {
+        return sx - 1u32
+    }
+    (sx - 1u32) * (sz - 1u32)
+}
+
+@inline(always)
+priv fn cat2_auto_flags(
+    top_studs: u32,
+    bottom_tubes: u32,
+    technic_holes: u32,
+    material_id: u32,
+    extra: u32,
+) -> u32 {
+    let f: u32 = extra
+    if top_studs > 0u32 { f = f | CAT2_FLAG_HAS_STUD }
+    if bottom_tubes > 0u32 { f = f | CAT2_FLAG_HAS_TUBE }
+    if technic_holes > 0u32 { f = f | CAT2_FLAG_HAS_PIN_HOLE }
+    if material_id == CAT2_MAT_PC { f = f | CAT2_FLAG_TRANSPARENT }
+    f
+}
+
+@inline(always)
+priv fn cat2_make_part(
+    family_id: u32,
+    ldraw_id: u32,
+    studs_x: f64,
+    plates_y: f64,
+    studs_z: f64,
+    mass_grams: f64,
+    role_id: u32,
+    top_studs: u32,
+    bottom_tubes: u32,
+    side_ports: u32,
+    technic_holes: u32,
+    material_id: u32,
+    extra_flags: u32,
+    sdf_kind: u32,
+    sdf_p0: f64,
+    sdf_p1: f64,
+) -> Cat2PartSpec {
+    Cat2PartSpec {
+        family_id,
+        ldraw_id,
+        studs_x,
+        plates_y,
+        studs_z,
+        mass_grams,
+        role_id,
+        top_studs,
+        bottom_tubes,
+        side_ports,
+        technic_holes,
+        material_id,
+        flags: cat2_auto_flags(top_studs, bottom_tubes, technic_holes, material_id, extra_flags),
+        sdf_kind,
+        sdf_p0,
+        sdf_p1,
+    }
+}
+
+// Lookup helper for common brick/plate/tile stud lengths
+@inline(always)
+priv fn cat2_len_lut(i: u32) -> u32 {
+    match i % 10u32 {
+        0u32 => 1u32,
+        1u32 => 2u32,
+        2u32 => 3u32,
+        3u32 => 4u32,
+        4u32 => 6u32,
+        5u32 => 8u32,
+        6u32 => 10u32,
+        7u32 => 12u32,
+        8u32 => 14u32,
+        _ => 16u32,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. Family Offsets & Sizes (O(1) Partition Over 20 Families = 3,360 Parts)
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+pub fn cat2_family_offset(family: u32) -> u32 {
+    match family {
+        0u32 => CAT2_OFF_00,
+        1u32 => CAT2_OFF_01,
+        2u32 => CAT2_OFF_02,
+        3u32 => CAT2_OFF_03,
+        4u32 => CAT2_OFF_04,
+        5u32 => CAT2_OFF_05,
+        6u32 => CAT2_OFF_06,
+        7u32 => CAT2_OFF_07,
+        8u32 => CAT2_OFF_08,
+        9u32 => CAT2_OFF_09,
+        10u32 => CAT2_OFF_10,
+        11u32 => CAT2_OFF_11,
+        12u32 => CAT2_OFF_12,
+        13u32 => CAT2_OFF_13,
+        14u32 => CAT2_OFF_14,
+        15u32 => CAT2_OFF_15,
+        16u32 => CAT2_OFF_16,
+        17u32 => CAT2_OFF_17,
+        18u32 => CAT2_OFF_18,
+        19u32 => CAT2_OFF_19,
+        _ => CAT2_TOTAL_PARTS,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cat2_family_size(family: u32) -> u32 {
+    match family {
+        0u32 => 210u32,
+        1u32 => 270u32,
+        2u32 => 230u32,
+        3u32 => 330u32,
+        4u32 => 210u32,
+        5u32 => 170u32,
+        6u32 => 150u32,
+        7u32 => 150u32,
+        8u32 => 210u32,
+        9u32 => 130u32,
+        10u32 => 70u32,
+        11u32 => 110u32,
+        12u32 => 100u32,
+        13u32 => 140u32,
+        14u32 => 190u32,
+        15u32 => 150u32,
+        16u32 => 170u32,
+        17u32 => 130u32,
+        18u32 => 110u32,
+        19u32 => 130u32,
+        _ => 0u32,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. Twenty Complete LEGO Part Family Evaluators (O(1), Zero Heap Alloc)
+// ----------------------------------------------------------------------------
+
+// Family 0: Standard Bricks (210 variants: 0..209)
+// Canonical real LDraw bricks (0..15) + 1x1..4x12/2x16 standard, corner, round,
+// hollow, masonry, grooved & SNOT bricks.
+priv fn cat2_fam_00(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 16u32 {
+        return match loc {
+            0u32 => cat2_make_part(0u32, 3001u32, 2.0, 3.0, 4.0, 2.32, CAT2_ROLE_STRUCTURAL, 8u32, 3u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            1u32 => cat2_make_part(0u32, 3005u32, 1.0, 3.0, 1.0, 0.43, CAT2_ROLE_STRUCTURAL, 1u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            2u32 => cat2_make_part(0u32, 3004u32, 1.0, 3.0, 2.0, 0.80, CAT2_ROLE_STRUCTURAL, 2u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            3u32 => cat2_make_part(0u32, 3003u32, 2.0, 3.0, 2.0, 1.15, CAT2_ROLE_STRUCTURAL, 4u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            4u32 => cat2_make_part(0u32, 3002u32, 2.0, 3.0, 3.0, 1.72, CAT2_ROLE_STRUCTURAL, 6u32, 2u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            5u32 => cat2_make_part(0u32, 3010u32, 1.0, 3.0, 4.0, 1.46, CAT2_ROLE_STRUCTURAL, 4u32, 3u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            6u32 => cat2_make_part(0u32, 3009u32, 1.0, 3.0, 6.0, 2.18, CAT2_ROLE_STRUCTURAL, 6u32, 5u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            7u32 => cat2_make_part(0u32, 3008u32, 1.0, 3.0, 8.0, 2.90, CAT2_ROLE_STRUCTURAL, 8u32, 7u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            8u32 => cat2_make_part(0u32, 2456u32, 2.0, 3.0, 6.0, 3.38, CAT2_ROLE_STRUCTURAL, 12u32, 5u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            9u32 => cat2_make_part(0u32, 3007u32, 2.0, 3.0, 8.0, 4.55, CAT2_ROLE_STRUCTURAL, 16u32, 7u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            10u32 => cat2_make_part(0u32, 3006u32, 2.0, 3.0, 10.0, 5.70, CAT2_ROLE_STRUCTURAL, 20u32, 9u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            11u32 => cat2_make_part(0u32, 2357u32, 2.0, 3.0, 2.0, 0.96, CAT2_ROLE_STRUCTURAL, 3u32, 2u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            12u32 => cat2_make_part(0u32, 3062u32, 1.0, 3.0, 1.0, 0.36, CAT2_ROLE_STRUCTURAL, 1u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HOLLOW_STUD | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 0.0, 0.0),
+            13u32 => cat2_make_part(0u32, 3941u32, 2.0, 3.0, 2.0, 1.08, CAT2_ROLE_STRUCTURAL, 4u32, 1u32, 0u32, 1u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 0.0, 0.0),
+            14u32 => cat2_make_part(0u32, 98283u32, 1.0, 3.0, 2.0, 0.82, CAT2_ROLE_STRUCTURAL, 2u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            _ => cat2_make_part(0u32, 4733u32, 1.0, 3.0, 1.0, 0.50, CAT2_ROLE_STRUCTURAL, 1u32, 1u32, 4u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_SNOT | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 16u32
+    let subtype: u32 = k / 32u32
+    let sub: u32 = k % 32u32
+    let sx_u: u32 = match (sub / 8u32) % 4u32 {
+        0u32 => 1u32,
+        1u32 => 2u32,
+        2u32 => 3u32,
+        _ => 4u32,
+    }
+    let sz_u: u32 = cat2_len_lut(sub % 8u32 + (if sx_u == 2u32 && subtype == 0u32 { 2u32 } else { 0u32 }))
+    let py_u: u32 = match subtype % 6u32 {
+        0u32 => 3u32,
+        1u32 => 6u32,
+        2u32 => 9u32,
+        3u32 => 15u32,
+        4u32 => 3u32,
+        _ => 5u32,
+    }
+    let is_round: bool = subtype == 2u32
+    let is_snot: bool = subtype == 4u32
+    let is_hollow: bool = subtype == 3u32
+    let sx_f: f64 = sx_u.to_f64()
+    let sz_f: f64 = if is_round { sx_u.to_f64() } else { sz_u.to_f64() }
+    let top_s: u32 = if is_round { sx_u * sx_u } else { sx_u * sz_u }
+    let bot_t: u32 = if is_round { cat2_std_tubes(sx_u, sx_u) } else { cat2_std_tubes(sx_u, sz_u) }
+    let side_p: u32 = if is_snot { sz_u * 2u32 } else { 0u32 }
+    let mat: u32 = if subtype == 5u32 && (sub % 4u32 == 0u32) { CAT2_MAT_PC } else { CAT2_MAT_ABS }
+    let fill: f64 = if is_hollow { 0.34 } else { 0.45 }
+    let extra: u32 = CAT2_FLAG_SYMMETRIC
+        | (if is_snot { CAT2_FLAG_HAS_SNOT } else { 0u32 })
+        | (if is_hollow || is_round { CAT2_FLAG_HOLLOW_STUD } else { 0u32 })
+    let sdf: u32 = if is_round { CAT2_SDF_CYLINDER } else { CAT2_SDF_BOX }
+    cat2_make_part(
+        CAT2_FAM_BRICK, ext_id, sx_f, py_u.to_f64(), sz_f,
+        cat2_calc_mass(sx_f, py_u.to_f64(), sz_f, mat, fill),
+        CAT2_ROLE_STRUCTURAL, top_s, bot_t, side_p, 0u32, mat, extra, sdf, 0.0, 0.0,
+    )
+}
+
+// Family 1: Plates & Baseplates (270 variants: 210..479)
+// Canonical plates (3020..3036, 3811 32x32, 4186 48x48, 15573 jumper) + modified plates w/ clips/bars/rails.
+priv fn cat2_fam_01(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 16u32 {
+        return match loc {
+            0u32 => cat2_make_part(1u32, 3020u32, 2.0, 1.0, 4.0, 1.06, CAT2_ROLE_STRUCTURAL, 8u32, 3u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            1u32 => cat2_make_part(1u32, 3024u32, 1.0, 1.0, 1.0, 0.18, CAT2_ROLE_STRUCTURAL, 1u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            2u32 => cat2_make_part(1u32, 3023u32, 1.0, 1.0, 2.0, 0.36, CAT2_ROLE_STRUCTURAL, 2u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            3u32 => cat2_make_part(1u32, 3022u32, 2.0, 1.0, 2.0, 0.57, CAT2_ROLE_STRUCTURAL, 4u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            4u32 => cat2_make_part(1u32, 3021u32, 2.0, 1.0, 3.0, 0.84, CAT2_ROLE_STRUCTURAL, 6u32, 2u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            5u32 => cat2_make_part(1u32, 3710u32, 1.0, 1.0, 4.0, 0.68, CAT2_ROLE_STRUCTURAL, 4u32, 3u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            6u32 => cat2_make_part(1u32, 3795u32, 2.0, 1.0, 6.0, 1.66, CAT2_ROLE_STRUCTURAL, 12u32, 5u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            7u32 => cat2_make_part(1u32, 3034u32, 2.0, 1.0, 8.0, 2.18, CAT2_ROLE_STRUCTURAL, 16u32, 7u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            8u32 => cat2_make_part(1u32, 3031u32, 4.0, 1.0, 4.0, 2.15, CAT2_ROLE_STRUCTURAL, 16u32, 9u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            9u32 => cat2_make_part(1u32, 3032u32, 4.0, 1.0, 6.0, 3.20, CAT2_ROLE_STRUCTURAL, 24u32, 15u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            10u32 => cat2_make_part(1u32, 3035u32, 4.0, 1.0, 8.0, 4.30, CAT2_ROLE_STRUCTURAL, 32u32, 21u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            11u32 => cat2_make_part(1u32, 3036u32, 6.0, 1.0, 8.0, 6.50, CAT2_ROLE_STRUCTURAL, 48u32, 35u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            12u32 => cat2_make_part(1u32, 3811u32, 32.0, 0.5, 32.0, 110.0, CAT2_ROLE_BASEPLATE, 1024u32, 0u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            13u32 => cat2_make_part(1u32, 4186u32, 48.0, 0.5, 48.0, 248.0, CAT2_ROLE_BASEPLATE, 2304u32, 0u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            14u32 => cat2_make_part(1u32, 15573u32, 1.0, 1.0, 2.0, 0.34, CAT2_ROLE_STRUCTURAL, 1u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HOLLOW_STUD | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            _ => cat2_make_part(1u32, 4073u32, 1.0, 1.0, 1.0, 0.14, CAT2_ROLE_STRUCTURAL, 1u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HOLLOW_STUD | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 0.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 16u32
+    let subtype: u32 = k / 32u32
+    let sub: u32 = k % 32u32
+    if subtype == 0u32 {
+        // Large baseplates 8x8..48x48
+        let s: u32 = match sub % 8u32 {
+            0u32 => 8u32,
+            1u32 => 10u32,
+            2u32 => 12u32,
+            3u32 => 16u32,
+            4u32 => 20u32,
+            5u32 => 24u32,
+            6u32 => 32u32,
+            _ => 48u32,
+        }
+        let s2: u32 = if (sub / 8u32) % 2u32 == 0u32 { s } else { if s >= 16u32 { s / 2u32 } else { s } }
+        let sf1: f64 = s.to_f64()
+        let sf2: f64 = s2.to_f64()
+        return cat2_make_part(
+            CAT2_FAM_PLATE, ext_id, sf1, 0.5, sf2,
+            cat2_calc_mass(sf1, 0.5, sf2, CAT2_MAT_ABS, 0.92),
+            CAT2_ROLE_BASEPLATE, s * s2, 0u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC, CAT2_SDF_BOX, 0.0, 0.0,
+        )
+    }
+    let sx_u: u32 = match (sub / 8u32) % 4u32 {
+        0u32 => 1u32,
+        1u32 => 2u32,
+        2u32 => 4u32,
+        _ => 6u32,
+    }
+    let sz_u: u32 = cat2_len_lut(sub % 8u32)
+    let sx_f: f64 = sx_u.to_f64()
+    let sz_f: f64 = sz_u.to_f64()
+    let py_f: f64 = if subtype == 7u32 { 2.0 } else { 1.0 }
+    let extra: u32 = match subtype % 7u32 {
+        1u32 => CAT2_FLAG_SYMMETRIC,
+        2u32 => CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HOLLOW_STUD,
+        3u32 => CAT2_FLAG_HAS_CLIP,
+        4u32 => CAT2_FLAG_HAS_BAR,
+        5u32 => CAT2_FLAG_HAS_SNOT,
+        6u32 => CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_HAS_CLIP,
+        _ => CAT2_FLAG_SYMMETRIC,
+    }
+    let side_p: u32 = if (extra & (CAT2_FLAG_HAS_CLIP | CAT2_FLAG_HAS_BAR | CAT2_FLAG_HAS_SNOT)) != 0u32 {
+        if sz_u > 2u32 { 2u32 } else { 1u32 }
+    } else {
+        0u32
+    }
+    let is_round: bool = subtype == 2u32 && sx_u == sz_u
+    let sdf: u32 = if is_round { CAT2_SDF_CYLINDER } else { CAT2_SDF_BOX }
+    let top_s: u32 = if subtype == 2u32 { (sx_u * sz_u + 1u32) / 2u32 } else { sx_u * sz_u }
+    cat2_make_part(
+        CAT2_FAM_PLATE, ext_id, sx_f, py_f, sz_f,
+        cat2_calc_mass(sx_f, py_f, sz_f, CAT2_MAT_ABS, 0.56),
+        CAT2_ROLE_STRUCTURAL, top_s, cat2_std_tubes(sx_u, sz_u), side_p, 0u32,
+        CAT2_MAT_ABS, extra, sdf, 0.0, 0.0,
+    )
+}
+
+// Family 2: Smooth Tiles & Water/Road Tiles (230 variants: 480..709)
+// Canonical tiles (3069 1x2, 3070 1x1, 3068 2x2, 2431 1x4, 6636 1x6, 87079 2x4, 2412 grille, 98138 round)
+priv fn cat2_fam_02(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 10u32 {
+        return match loc {
+            0u32 => cat2_make_part(2u32, 3069u32, 1.0, 1.0, 2.0, 0.28, CAT2_ROLE_SMOOTH_SLIDE, 0u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            1u32 => cat2_make_part(2u32, 3070u32, 1.0, 1.0, 1.0, 0.14, CAT2_ROLE_SMOOTH_SLIDE, 0u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            2u32 => cat2_make_part(2u32, 3068u32, 2.0, 1.0, 2.0, 0.50, CAT2_ROLE_SMOOTH_SLIDE, 0u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            3u32 => cat2_make_part(2u32, 2431u32, 1.0, 1.0, 4.0, 0.54, CAT2_ROLE_SMOOTH_SLIDE, 0u32, 3u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            4u32 => cat2_make_part(2u32, 6636u32, 1.0, 1.0, 6.0, 0.80, CAT2_ROLE_SMOOTH_SLIDE, 0u32, 5u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            5u32 => cat2_make_part(2u32, 87079u32, 2.0, 1.0, 4.0, 1.02, CAT2_ROLE_SMOOTH_SLIDE, 0u32, 3u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            6u32 => cat2_make_part(2u32, 2412u32, 1.0, 1.0, 2.0, 0.25, CAT2_ROLE_SMOOTH_SLIDE, 0u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            7u32 => cat2_make_part(2u32, 98138u32, 1.0, 1.0, 1.0, 0.12, CAT2_ROLE_SMOOTH_SLIDE, 0u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 0.0, 0.0),
+            8u32 => cat2_make_part(2u32, 4162u32, 1.0, 1.0, 8.0, 1.08, CAT2_ROLE_SMOOTH_SLIDE, 0u32, 7u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            _ => cat2_make_part(2u32, 69729u32, 2.0, 1.0, 6.0, 1.54, CAT2_ROLE_SMOOTH_SLIDE, 0u32, 5u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 10u32
+    let subtype: u32 = k / 32u32
+    let sub: u32 = k % 32u32
+    let sx_u: u32 = match (sub / 8u32) % 4u32 {
+        0u32 => 1u32,
+        1u32 => 2u32,
+        2u32 => 4u32,
+        _ => 8u32,
+    }
+    let sz_u: u32 = cat2_len_lut(sub % 8u32)
+    let is_round: bool = subtype == 2u32 || subtype == 3u32
+    let is_water: bool = subtype == 4u32
+    let is_road: bool = subtype == 5u32
+    let sx_f: f64 = if is_road { 8.0 } else { sx_u.to_f64() }
+    let sz_f: f64 = if is_road { 16.0 } else if is_round { sx_u.to_f64() } else { sz_u.to_f64() }
+    let mat: u32 = if is_water { CAT2_MAT_PC } else { CAT2_MAT_ABS }
+    let role: u32 = if is_road { CAT2_ROLE_BASEPLATE } else { CAT2_ROLE_SMOOTH_SLIDE }
+    let sdf: u32 = if is_round { CAT2_SDF_CYLINDER } else { CAT2_SDF_BOX }
+    let tubes: u32 = if is_road { 105u32 } else if is_round { cat2_std_tubes(sx_u, sx_u) } else { cat2_std_tubes(sx_u, sz_u) }
+    cat2_make_part(
+        CAT2_FAM_TILE, ext_id, sx_f, 1.0, sz_f,
+        cat2_calc_mass(sx_f, 1.0, sz_f, mat, 0.50),
+        role, 0u32, tubes, 0u32, 0u32, mat, CAT2_FLAG_SYMMETRIC, sdf, 0.0, 0.0,
+    )
+}
+
+// Family 3: Slopes & Inverted Slopes (330 variants: 710..1039)
+// 18, 33, 45, 65, 75 deg slopes, inverted slopes, double/corner/curved/cheese slopes.
+priv fn cat2_fam_03(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 10u32 {
+        return match loc {
+            0u32 => cat2_make_part(3u32, 3040u32, 1.0, 3.0, 2.0, 0.62, CAT2_ROLE_STRUCTURAL, 1u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_SLOPE, 45.0, 0.0),
+            1u32 => cat2_make_part(3u32, 3039u32, 2.0, 3.0, 2.0, 1.08, CAT2_ROLE_STRUCTURAL, 2u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_SLOPE, 45.0, 0.0),
+            2u32 => cat2_make_part(3u32, 3038u32, 2.0, 3.0, 3.0, 1.48, CAT2_ROLE_STRUCTURAL, 2u32, 2u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_SLOPE, 33.0, 0.0),
+            3u32 => cat2_make_part(3u32, 3037u32, 4.0, 3.0, 2.0, 2.06, CAT2_ROLE_STRUCTURAL, 4u32, 3u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_SLOPE, 45.0, 0.0),
+            4u32 => cat2_make_part(3u32, 54200u32, 1.0, 2.0, 1.0, 0.24, CAT2_ROLE_STRUCTURAL, 0u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_SLOPE, 33.0, 0.0),
+            5u32 => cat2_make_part(3u32, 3665u32, 1.0, 3.0, 2.0, 0.60, CAT2_ROLE_STRUCTURAL, 2u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_INV_SLOPE, 45.0, 0.0),
+            6u32 => cat2_make_part(3u32, 3660u32, 2.0, 3.0, 2.0, 1.04, CAT2_ROLE_STRUCTURAL, 4u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_INV_SLOPE, 45.0, 0.0),
+            7u32 => cat2_make_part(3u32, 11477u32, 1.0, 2.0, 2.0, 0.44, CAT2_ROLE_STRUCTURAL, 0u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_SLOPE, 33.0, 0.0),
+            8u32 => cat2_make_part(3u32, 50950u32, 1.0, 2.0, 3.0, 0.68, CAT2_ROLE_STRUCTURAL, 0u32, 2u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_SLOPE, 18.0, 0.0),
+            _ => cat2_make_part(3u32, 4286u32, 1.0, 3.0, 3.0, 0.88, CAT2_ROLE_STRUCTURAL, 1u32, 2u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_SLOPE, 33.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 10u32
+    let angle_idx: u32 = k % 5u32
+    let angle_deg: f64 = match angle_idx {
+        0u32 => 18.0,
+        1u32 => 33.0,
+        2u32 => 45.0,
+        3u32 => 65.0,
+        _ => 75.0,
+    }
+    let kind_idx: u32 = (k / 5u32) % 4u32
+    let size_idx: u32 = k / 20u32
+    let sx_u: u32 = (size_idx % 4u32) + 1u32
+    let sz_u: u32 = match (size_idx / 4u32) % 4u32 {
+        0u32 => 1u32,
+        1u32 => 2u32,
+        2u32 => 4u32,
+        _ => 8u32,
+    }
+    let py_u: u32 = match angle_idx {
+        0u32 => 2u32,
+        1u32 => 3u32,
+        2u32 => 3u32,
+        3u32 => 6u32,
+        _ => 9u32,
+    }
+    let is_inv: bool = kind_idx == 1u32
+    let is_curved: bool = kind_idx == 2u32
+    let sx_f: f64 = sx_u.to_f64()
+    let sz_f: f64 = sz_u.to_f64()
+    let py_f: f64 = py_u.to_f64()
+    let top_s: u32 = if is_inv { sx_u * sz_u } else if is_curved { 0u32 } else { sx_u }
+    let sdf: u32 = if is_inv { CAT2_SDF_INV_SLOPE } else { CAT2_SDF_SLOPE }
+    cat2_make_part(
+        CAT2_FAM_SLOPE, ext_id, sx_f, py_f, sz_f,
+        cat2_calc_mass(sx_f, py_f, sz_f, CAT2_MAT_ABS, 0.32),
+        CAT2_ROLE_STRUCTURAL, top_s, cat2_std_tubes(sx_u, sz_u), 0u32, 0u32,
+        CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC, sdf, angle_deg, 0.0,
+    )
+}
+
+// Family 4: Wedges, Wings & Aero Surfaces (210 variants: 1040..1249)
+priv fn cat2_fam_04(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 8u32 {
+        return match loc {
+            0u32 => cat2_make_part(4u32, 41770u32, 2.0, 1.0, 4.0, 0.80, CAT2_ROLE_WING, 6u32, 2u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_WEDGE, -1.0, 0.0),
+            1u32 => cat2_make_part(4u32, 41769u32, 2.0, 1.0, 4.0, 0.80, CAT2_ROLE_WING, 6u32, 2u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_WEDGE, 1.0, 0.0),
+            2u32 => cat2_make_part(4u32, 43723u32, 2.0, 1.0, 3.0, 0.56, CAT2_ROLE_WING, 4u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_WEDGE, -1.0, 0.0),
+            3u32 => cat2_make_part(4u32, 43722u32, 2.0, 1.0, 3.0, 0.56, CAT2_ROLE_WING, 4u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_WEDGE, 1.0, 0.0),
+            4u32 => cat2_make_part(4u32, 54384u32, 3.0, 1.0, 6.0, 1.68, CAT2_ROLE_WING, 12u32, 6u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_WEDGE, -1.0, 0.0),
+            5u32 => cat2_make_part(4u32, 54383u32, 3.0, 1.0, 6.0, 1.68, CAT2_ROLE_WING, 12u32, 6u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_WEDGE, 1.0, 0.0),
+            6u32 => cat2_make_part(4u32, 2340u32, 1.0, 9.0, 4.0, 1.95, CAT2_ROLE_TAIL_FIN, 1u32, 3u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_SLOPE, 65.0, 0.0),
+            _ => cat2_make_part(4u32, 47406u32, 2.0, 3.0, 4.0, 1.85, CAT2_ROLE_STRUCTURAL, 4u32, 3u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CONE, 0.25, 0.0),
+        }
+    }
+    let k: u32 = loc - 8u32
+    let subtype: u32 = k % 5u32
+    let sz_i: u32 = k / 5u32
+    let sx_u: u32 = (sz_i % 5u32) + 2u32
+    let sz_u: u32 = ((sz_i / 5u32) % 6u32) * 2u32 + 2u32
+    let sx_f: f64 = sx_u.to_f64()
+    let sz_f: f64 = sz_u.to_f64()
+    if subtype == 2u32 {
+        // Tail fins & vertical stabilizers
+        let py_f: f64 = ((sz_i % 4u32) * 3u32 + 6u32).to_f64()
+        return cat2_make_part(
+            CAT2_FAM_WEDGE_WING, ext_id, 1.0, py_f, sz_f,
+            cat2_calc_mass(1.0, py_f, sz_f, CAT2_MAT_ABS, 0.30),
+            CAT2_ROLE_TAIL_FIN, 2u32, cat2_std_tubes(1u32, sz_u), 0u32, 0u32,
+            CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC, CAT2_SDF_SLOPE, 65.0, 0.0,
+        )
+    }
+    if subtype == 4u32 {
+        // Nose cones & aero fairings
+        let d_u: u32 = (sz_i % 4u32) + 2u32
+        let d_f: f64 = d_u.to_f64()
+        let py_f: f64 = ((sz_i / 4u32) % 3u32 + 2u32).to_f64() * 3.0
+        return cat2_make_part(
+            CAT2_FAM_WEDGE_WING, ext_id, d_f, py_f, d_f,
+            cat2_calc_mass(d_f, py_f, d_f, CAT2_MAT_ABS, 0.26),
+            CAT2_ROLE_STRUCTURAL, 1u32, cat2_std_tubes(d_u, d_u), 0u32, 0u32,
+            CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC, CAT2_SDF_CONE, 0.18, 0.0,
+        )
+    }
+    let side: f64 = if subtype == 0u32 { -1.0 } else { 1.0 }
+    let py_f: f64 = if subtype == 3u32 { 3.0 } else { 1.0 }
+    let role: u32 = if subtype == 3u32 { CAT2_ROLE_STRUCTURAL } else { CAT2_ROLE_WING }
+    cat2_make_part(
+        CAT2_FAM_WEDGE_WING, ext_id, sx_f, py_f, sz_f,
+        cat2_calc_mass(sx_f, py_f, sz_f, CAT2_MAT_ABS, 0.42),
+        role, (sx_u * sz_u * 2u32) / 3u32, cat2_std_tubes(sx_u, sz_u), 0u32, 0u32,
+        CAT2_MAT_ABS, 0u32, CAT2_SDF_WEDGE, side, 0.0,
+    )
+}
+
+// Family 5: Arches, Domes, Cylinders & Cones (170 variants: 1250..1419)
+priv fn cat2_fam_05(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 8u32 {
+        return match loc {
+            0u32 => cat2_make_part(5u32, 4490u32, 3.0, 3.0, 1.0, 0.85, CAT2_ROLE_STRUCTURAL, 3u32, 2u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_ARCH, 0.58, 0.0),
+            1u32 => cat2_make_part(5u32, 3659u32, 4.0, 3.0, 1.0, 1.12, CAT2_ROLE_STRUCTURAL, 4u32, 2u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_ARCH, 0.62, 0.0),
+            2u32 => cat2_make_part(5u32, 6182u32, 4.0, 6.0, 1.0, 1.92, CAT2_ROLE_STRUCTURAL, 4u32, 2u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_ARCH, 0.66, 0.0),
+            3u32 => cat2_make_part(5u32, 6183u32, 6.0, 6.0, 1.0, 2.75, CAT2_ROLE_STRUCTURAL, 6u32, 2u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_ARCH, 0.72, 0.0),
+            4u32 => cat2_make_part(5u32, 4589u32, 1.0, 3.0, 1.0, 0.25, CAT2_ROLE_STRUCTURAL, 1u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HOLLOW_STUD | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CONE, 0.55, 0.0),
+            5u32 => cat2_make_part(5u32, 3942u32, 2.0, 6.0, 2.0, 1.48, CAT2_ROLE_STRUCTURAL, 1u32, 1u32, 0u32, 1u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CONE, 0.50, 0.0),
+            6u32 => cat2_make_part(5u32, 3943u32, 4.0, 6.0, 4.0, 4.10, CAT2_ROLE_STRUCTURAL, 4u32, 4u32, 0u32, 1u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CONE, 0.45, 0.0),
+            _ => cat2_make_part(5u32, 30151u32, 2.0, 5.0, 2.0, 1.22, CAT2_ROLE_CANOPY_GLASS, 1u32, 1u32, 0u32, 0u32, CAT2_MAT_PC, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_DOME, 0.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 8u32
+    let shape: u32 = k % 4u32
+    let sz_i: u32 = k / 4u32
+    if shape == 0u32 {
+        // Vitruvian arches & bridge spans (3..12 wide, 1..2 deep, 3..9 plates high)
+        let span: u32 = (sz_i % 6u32) * 2u32 + 3u32
+        let depth: u32 = if (sz_i / 6u32) % 2u32 == 0u32 { 1u32 } else { 2u32 }
+        let py_u: u32 = ((sz_i / 12u32) % 3u32 + 1u32) * 3u32
+        let sx_f: f64 = span.to_f64()
+        let py_f: f64 = py_u.to_f64()
+        let sz_f: f64 = depth.to_f64()
+        return cat2_make_part(
+            CAT2_FAM_ARCH_DOME_CONE, ext_id, sx_f, py_f, sz_f,
+            cat2_calc_mass(sx_f, py_f, sz_f, CAT2_MAT_ABS, 0.30),
+            CAT2_ROLE_STRUCTURAL, span * depth, depth * 2u32, 0u32, 0u32,
+            CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC, CAT2_SDF_ARCH, 0.65, 0.0,
+        )
+    }
+    let diam: u32 = (sz_i % 6u32) + 1u32
+    let d_f: f64 = diam.to_f64()
+    let py_f: f64 = (((sz_i / 6u32) % 5u32) + 1u32).to_f64() * 3.0
+    if shape == 1u32 {
+        let mat: u32 = if sz_i % 3u32 == 0u32 { CAT2_MAT_PC } else { CAT2_MAT_ABS }
+        return cat2_make_part(
+            CAT2_FAM_ARCH_DOME_CONE, ext_id, d_f, py_f, d_f,
+            cat2_calc_mass(d_f, py_f, d_f, mat, 0.28),
+            if mat == CAT2_MAT_PC { CAT2_ROLE_CANOPY_GLASS } else { CAT2_ROLE_STRUCTURAL },
+            if diam >= 2u32 { 4u32 } else { 1u32 }, cat2_std_tubes(diam, diam), 0u32, 0u32,
+            mat, CAT2_FLAG_SYMMETRIC, CAT2_SDF_DOME, 0.0, 0.0,
+        )
+    }
+    if shape == 2u32 {
+        return cat2_make_part(
+            CAT2_FAM_ARCH_DOME_CONE, ext_id, d_f, py_f, d_f,
+            cat2_calc_mass(d_f, py_f, d_f, CAT2_MAT_ABS, 0.36),
+            CAT2_ROLE_STRUCTURAL, diam * diam, cat2_std_tubes(diam, diam), 0u32, 1u32,
+            CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE, CAT2_SDF_CYLINDER, 0.0, 0.0,
+        )
+    }
+    cat2_make_part(
+        CAT2_FAM_ARCH_DOME_CONE, ext_id, d_f, py_f, d_f,
+        cat2_calc_mass(d_f, py_f, d_f, CAT2_MAT_ABS, 0.25),
+        CAT2_ROLE_STRUCTURAL, 1u32, cat2_std_tubes(diam, diam), 0u32, 1u32,
+        CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE, CAT2_SDF_CONE, 0.35, 0.0,
+    )
+}
+
+// Family 6: Windows, Doors, Frames & Glass Canopies (150 variants: 1420..1569)
+priv fn cat2_fam_06(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 5u32 {
+        return match loc {
+            0u32 => cat2_make_part(6u32, 60592u32, 2.0, 6.0, 1.0, 1.32, CAT2_ROLE_STRUCTURAL, 2u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_FRAME, 0.22, 0.0),
+            1u32 => cat2_make_part(6u32, 60594u32, 4.0, 9.0, 1.0, 2.86, CAT2_ROLE_STRUCTURAL, 4u32, 3u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_FRAME, 0.18, 0.0),
+            2u32 => cat2_make_part(6u32, 60601u32, 2.0, 6.0, 0.25, 0.65, CAT2_ROLE_CANOPY_GLASS, 0u32, 0u32, 2u32, 0u32, CAT2_MAT_PC, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_HINGE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            3u32 => cat2_make_part(6u32, 60616u32, 4.0, 18.0, 1.0, 4.80, CAT2_ROLE_STRUCTURAL, 0u32, 0u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_HAS_HINGE | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_FRAME, 0.20, 0.0),
+            _ => cat2_make_part(6u32, 41883u32, 4.0, 6.0, 6.0, 5.20, CAT2_ROLE_CANOPY_GLASS, 4u32, 8u32, 0u32, 0u32, CAT2_MAT_PC, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_DOME, 0.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 5u32
+    let subtype: u32 = k % 5u32
+    let sz_i: u32 = k / 5u32
+    let w_u: u32 = ((sz_i % 5u32) + 1u32) * 2u32
+    let h_u: u32 = (((sz_i / 5u32) % 4u32) + 2u32) * 3u32
+    let w_f: f64 = w_u.to_f64()
+    let h_f: f64 = h_u.to_f64()
+    if subtype == 1u32 {
+        // Curtain-wall glass panes
+        return cat2_make_part(
+            CAT2_FAM_WINDOW_DOOR, ext_id, w_f, h_f, 0.5,
+            cat2_calc_mass(w_f, h_f, 0.5, CAT2_MAT_PC, 0.72),
+            CAT2_ROLE_CANOPY_GLASS, w_u, cat2_std_tubes(w_u, 1u32), 0u32, 0u32,
+            CAT2_MAT_PC, CAT2_FLAG_SYMMETRIC, CAT2_SDF_BOX, 0.0, 0.0,
+        )
+    }
+    if subtype == 2u32 {
+        // Windscreens & bubble canopies
+        let d_f: f64 = ((sz_i % 4u32) + 3u32).to_f64()
+        return cat2_make_part(
+            CAT2_FAM_WINDOW_DOOR, ext_id, w_f, h_f, d_f,
+            cat2_calc_mass(w_f, h_f, d_f, CAT2_MAT_PC, 0.22),
+            CAT2_ROLE_CANOPY_GLASS, w_u, w_u, 0u32, 0u32,
+            CAT2_MAT_PC, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_HINGE, CAT2_SDF_SLOPE, 45.0, 0.0,
+        )
+    }
+    if subtype == 3u32 {
+        // Hinged doors & shutters
+        return cat2_make_part(
+            CAT2_FAM_WINDOW_DOOR, ext_id, w_f, h_f, 1.0,
+            cat2_calc_mass(w_f, h_f, 1.0, CAT2_MAT_ABS, 0.35),
+            CAT2_ROLE_STRUCTURAL, 0u32, 0u32, 2u32, 0u32,
+            CAT2_MAT_ABS, CAT2_FLAG_HAS_HINGE | CAT2_FLAG_HAS_BAR, CAT2_SDF_BOX, 0.0, 0.0,
+        )
+    }
+    // Window frames & jail bars
+    cat2_make_part(
+        CAT2_FAM_WINDOW_DOOR, ext_id, w_f, h_f, 1.0,
+        cat2_calc_mass(w_f, h_f, 1.0, CAT2_MAT_ABS, 0.28),
+        CAT2_ROLE_STRUCTURAL, w_u, cat2_std_tubes(w_u, 1u32), 2u32, 0u32,
+        CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | (if subtype == 4u32 { CAT2_FLAG_HAS_BAR } else { 0u32 }),
+        CAT2_SDF_FRAME, 0.20, 0.0,
+    )
+}
+
+// Family 7: Wheels, Tires, Axles, Treads & Bogies (150 variants: 1570..1719)
+priv fn cat2_fam_07(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 7u32 {
+        return match loc {
+            0u32 => cat2_make_part(7u32, 6014u32, 1.5, 3.5, 1.5, 0.72, CAT2_ROLE_WHEEL, 0u32, 0u32, 0u32, 1u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_HAS_TIRE_GROOVE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 1.0, 0.0),
+            1u32 => cat2_make_part(7u32, 6015u32, 1.5, 4.5, 1.5, 1.35, CAT2_ROLE_WHEEL, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_TPE, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_TIRE_GROOVE | CAT2_FLAG_TIRE_RUBBER | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 1.0, 0.0),
+            2u32 => cat2_make_part(7u32, 55981u32, 2.0, 5.5, 2.25, 2.10, CAT2_ROLE_WHEEL, 0u32, 0u32, 0u32, 1u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_HAS_TIRE_GROOVE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 1.0, 0.0),
+            3u32 => cat2_make_part(7u32, 56145u32, 2.5, 9.5, 3.8, 5.40, CAT2_ROLE_WHEEL, 0u32, 0u32, 0u32, 3u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_HAS_TIRE_GROOVE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 1.0, 0.0),
+            4u32 => cat2_make_part(7u32, 44771u32, 3.5, 17.5, 7.0, 32.0, CAT2_ROLE_WHEEL, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_TPE, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_TIRE_GROOVE | CAT2_FLAG_TIRE_RUBBER | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 1.0, 0.0),
+            5u32 => cat2_make_part(7u32, 2878u32, 4.0, 3.0, 6.0, 6.80, CAT2_ROLE_WHEEL, 4u32, 0u32, 2u32, 2u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            _ => cat2_make_part(7u32, 3873u32, 3.0, 1.0, 1.0, 0.52, CAT2_ROLE_WHEEL, 0u32, 0u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_HINGE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 7u32
+    let subtype: u32 = k % 5u32
+    let sz_i: u32 = k / 5u32
+    let diam_studs: f64 = 1.25 + (sz_i % 10u32).to_f64() * 0.75
+    let width_studs: f64 = 0.75 + ((sz_i / 10u32) % 4u32).to_f64() * 0.75
+    let py_f: f64 = diam_studs * 2.5
+    if subtype == 0u32 {
+        // Rigid wheel rims
+        return cat2_make_part(
+            CAT2_FAM_WHEEL_TIRE, ext_id, width_studs, py_f, diam_studs,
+            cat2_calc_mass(width_studs, py_f, diam_studs, CAT2_MAT_ABS, 0.34),
+            CAT2_ROLE_WHEEL, 0u32, 0u32, 0u32, 1u32, CAT2_MAT_ABS,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_HAS_TIRE_GROOVE,
+            CAT2_SDF_CYLINDER, 1.0, 0.0,
+        )
+    }
+    if subtype == 1u32 {
+        // Rubber tires (micro to monster truck)
+        return cat2_make_part(
+            CAT2_FAM_WHEEL_TIRE, ext_id, width_studs, py_f, diam_studs,
+            cat2_calc_mass(width_studs, py_f, diam_studs, CAT2_MAT_TPE, 0.42),
+            CAT2_ROLE_WHEEL, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_TPE,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_TIRE_GROOVE | CAT2_FLAG_TIRE_RUBBER,
+            CAT2_SDF_CYLINDER, 1.0, 0.0,
+        )
+    }
+    if subtype == 2u32 {
+        // Steerable wheel hubs & knuckles
+        return cat2_make_part(
+            CAT2_FAM_WHEEL_TIRE, ext_id, width_studs, py_f, diam_studs,
+            cat2_calc_mass(width_studs, py_f, diam_studs, CAT2_MAT_POM, 0.45),
+            CAT2_ROLE_STEER_WHEEL, 0u32, 0u32, 2u32, 3u32, CAT2_MAT_POM,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_HAS_BALL | CAT2_FLAG_HAS_TIRE_GROOVE,
+            CAT2_SDF_CYLINDER, 1.0, 0.0,
+        )
+    }
+    if subtype == 3u32 {
+        // Technic wheel axles
+        let len_f: f64 = ((sz_i % 10u32) + 2u32).to_f64()
+        return cat2_make_part(
+            CAT2_FAM_WHEEL_TIRE, ext_id, 0.6, 1.5, len_f,
+            cat2_calc_mass(0.6, 1.5, len_f, CAT2_MAT_POM, 0.55),
+            CAT2_ROLE_TECHNIC_BEAM, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_POM,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_SHAFT, CAT2_SDF_CYLINDER, 2.0, 0.0,
+        )
+    }
+    // Train bogies & tank tread assemblies
+    let len_f: f64 = ((sz_i % 6u32) + 2u32).to_f64()
+    cat2_make_part(
+        CAT2_FAM_WHEEL_TIRE, ext_id, 3.0, 2.5, len_f,
+        cat2_calc_mass(3.0, 2.5, len_f, CAT2_MAT_ABS, 0.38),
+        CAT2_ROLE_WHEEL, 4u32, 2u32, 2u32, 2u32, CAT2_MAT_ABS,
+        CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_HAS_HINGE, CAT2_SDF_BOX, 0.0, 0.0,
+    )
+}
+
+// Family 8: Technic Beams, Liftarms, Pins & Connectors (210 variants: 1720..1929)
+priv fn cat2_fam_08(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 13u32 {
+        return match loc {
+            0u32 => cat2_make_part(8u32, 2780u32, 0.6, 1.5, 2.0, 0.21, CAT2_ROLE_TECHNIC_BEAM, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_PA, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_PIN_PEG | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 2.0, 0.0),
+            1u32 => cat2_make_part(8u32, 3673u32, 0.6, 1.5, 2.0, 0.20, CAT2_ROLE_TECHNIC_BEAM, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_POM, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_PIN_PEG | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 2.0, 0.0),
+            2u32 => cat2_make_part(8u32, 6558u32, 0.6, 1.5, 3.0, 0.31, CAT2_ROLE_TECHNIC_BEAM, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_PA, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_PIN_PEG | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 2.0, 0.0),
+            3u32 => cat2_make_part(8u32, 3700u32, 1.0, 3.0, 2.0, 0.85, CAT2_ROLE_TECHNIC_BEAM, 2u32, 1u32, 0u32, 1u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            4u32 => cat2_make_part(8u32, 3701u32, 1.0, 3.0, 4.0, 1.62, CAT2_ROLE_TECHNIC_BEAM, 4u32, 3u32, 0u32, 3u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            5u32 => cat2_make_part(8u32, 3702u32, 1.0, 3.0, 8.0, 3.16, CAT2_ROLE_TECHNIC_BEAM, 8u32, 7u32, 0u32, 7u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            6u32 => cat2_make_part(8u32, 32524u32, 1.0, 2.5, 7.0, 2.48, CAT2_ROLE_TECHNIC_BEAM, 0u32, 0u32, 0u32, 7u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0),
+            7u32 => cat2_make_part(8u32, 32278u32, 1.0, 2.5, 15.0, 5.20, CAT2_ROLE_TECHNIC_BEAM, 0u32, 0u32, 0u32, 15u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0),
+            8u32 => cat2_make_part(8u32, 3705u32, 0.6, 1.5, 4.0, 0.60, CAT2_ROLE_TECHNIC_BEAM, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_POM, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_SHAFT | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 2.0, 0.0),
+            9u32 => cat2_make_part(8u32, 3706u32, 0.6, 1.5, 6.0, 0.90, CAT2_ROLE_TECHNIC_BEAM, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_POM, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_SHAFT | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 2.0, 0.0),
+            10u32 => cat2_make_part(8u32, 3707u32, 0.6, 1.5, 8.0, 1.20, CAT2_ROLE_TECHNIC_BEAM, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_POM, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_SHAFT | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 2.0, 0.0),
+            11u32 => cat2_make_part(8u32, 3708u32, 0.6, 1.5, 12.0, 1.82, CAT2_ROLE_TECHNIC_BEAM, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_POM, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_SHAFT | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 2.0, 0.0),
+            _ => cat2_make_part(8u32, 3713u32, 1.0, 2.5, 1.0, 0.28, CAT2_ROLE_TECHNIC_BEAM, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_POM, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 2.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 13u32
+    let subtype: u32 = k % 5u32
+    let sz_i: u32 = k / 5u32
+    if subtype == 0u32 {
+        // Straight & bent liftarms 2L..15L
+        let len_u: u32 = (sz_i % 14u32) + 2u32
+        let thin: bool = (sz_i / 14u32) % 2u32 == 1u32
+        let py_f: f64 = if thin { 1.25 } else { 2.5 }
+        let len_f: f64 = len_u.to_f64()
+        return cat2_make_part(
+            CAT2_FAM_TECHNIC_BEAM, ext_id, 1.0, py_f, len_f,
+            cat2_calc_mass(1.0, py_f, len_f, CAT2_MAT_ABS, 0.48),
+            CAT2_ROLE_TECHNIC_BEAM, 0u32, 0u32, 0u32, len_u,
+            CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0,
+        )
+    }
+    if subtype == 1u32 {
+        // Technic bricks with pin holes 1x2..1x16
+        let len_u: u32 = (sz_i % 15u32) + 2u32
+        let len_f: f64 = len_u.to_f64()
+        return cat2_make_part(
+            CAT2_FAM_TECHNIC_BEAM, ext_id, 1.0, 3.0, len_f,
+            cat2_calc_mass(1.0, 3.0, len_f, CAT2_MAT_ABS, 0.46),
+            CAT2_ROLE_TECHNIC_BEAM, len_u, len_u - 1u32, 0u32, len_u - 1u32,
+            CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC, CAT2_SDF_BOX, 0.0, 0.0,
+        )
+    }
+    if subtype == 2u32 {
+        // Friction (PA) & frictionless (POM) pins
+        let len_f: f64 = ((sz_i % 4u32) + 1u32).to_f64()
+        let mat: u32 = if (sz_i / 4u32) % 2u32 == 0u32 { CAT2_MAT_PA } else { CAT2_MAT_POM }
+        let extra: u32 = CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_PIN_PEG
+            | (if (sz_i / 8u32) % 2u32 == 1u32 { CAT2_FLAG_HAS_AXLE_SHAFT } else { 0u32 })
+        return cat2_make_part(
+            CAT2_FAM_TECHNIC_BEAM, ext_id, 0.6, 1.5, len_f,
+            cat2_calc_mass(0.6, 1.5, len_f, mat, 0.52),
+            CAT2_ROLE_TECHNIC_BEAM, 0u32, 0u32, 0u32, 0u32, mat, extra, CAT2_SDF_CYLINDER, 2.0, 0.0,
+        )
+    }
+    if subtype == 3u32 {
+        // Axle & pin joiners / angled connectors
+        let len_f: f64 = ((sz_i % 4u32) + 2u32).to_f64()
+        return cat2_make_part(
+            CAT2_FAM_TECHNIC_BEAM, ext_id, 1.0, 2.5, len_f,
+            cat2_calc_mass(1.0, 2.5, len_f, CAT2_MAT_POM, 0.45),
+            CAT2_ROLE_TECHNIC_BEAM, 0u32, 0u32, 2u32, 2u32, CAT2_MAT_POM,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0,
+        )
+    }
+    // Cross-axles 2L..32L & half-bushes
+    let len_f: f64 = ((sz_i % 15u32) + 2u32).to_f64()
+    cat2_make_part(
+        CAT2_FAM_TECHNIC_BEAM, ext_id, 0.6, 1.5, len_f,
+        cat2_calc_mass(0.6, 1.5, len_f, CAT2_MAT_POM, 0.56),
+        CAT2_ROLE_TECHNIC_BEAM, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_POM,
+        CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_SHAFT, CAT2_SDF_CYLINDER, 2.0, 0.0,
+    )
+}
+
+// Family 9: Technic Gears, Racks, Differentials, Pistons & Universal Joints (130 variants: 1930..2059)
+priv fn cat2_fam_09(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 10u32 {
+        return match loc {
+            0u32 => cat2_make_part(9u32, 3647u32, 1.0, 1.0, 1.0, 0.22, CAT2_ROLE_TECHNIC_GEAR, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_POM, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_HAS_GEAR_TEETH | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_GEAR, 8.0, 0.40),
+            1u32 => cat2_make_part(9u32, 32270u32, 1.5, 1.0, 1.5, 0.52, CAT2_ROLE_TECHNIC_GEAR, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_POM, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_HAS_GEAR_TEETH | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_GEAR, 12.0, 0.35),
+            2u32 => cat2_make_part(9u32, 94925u32, 2.0, 1.0, 2.0, 0.88, CAT2_ROLE_TECHNIC_GEAR, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_POM, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_HAS_GEAR_TEETH | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_GEAR, 16.0, 0.30),
+            3u32 => cat2_make_part(9u32, 32269u32, 2.5, 1.0, 2.5, 1.32, CAT2_ROLE_TECHNIC_GEAR, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_POM, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_HAS_GEAR_TEETH | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_GEAR, 20.0, 0.25),
+            4u32 => cat2_make_part(9u32, 3648u32, 3.0, 1.0, 3.0, 1.64, CAT2_ROLE_TECHNIC_GEAR, 0u32, 0u32, 0u32, 4u32, CAT2_MAT_POM, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_HAS_GEAR_TEETH | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_GEAR, 24.0, 0.20),
+            5u32 => cat2_make_part(9u32, 3649u32, 5.0, 1.0, 5.0, 4.45, CAT2_ROLE_TECHNIC_GEAR, 0u32, 0u32, 0u32, 8u32, CAT2_MAT_POM, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_HAS_GEAR_TEETH | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_GEAR, 40.0, 0.14),
+            6u32 => cat2_make_part(9u32, 4716u32, 1.0, 2.0, 2.0, 0.65, CAT2_ROLE_TECHNIC_GEAR, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_POM, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_HAS_GEAR_TEETH | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 2.0, 0.0),
+            7u32 => cat2_make_part(9u32, 3743u32, 1.0, 1.0, 4.0, 0.78, CAT2_ROLE_TECHNIC_GEAR, 0u32, 3u32, 0u32, 0u32, CAT2_MAT_POM, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_GEAR_TEETH | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            8u32 => cat2_make_part(9u32, 62821u32, 3.0, 3.0, 3.0, 3.10, CAT2_ROLE_TECHNIC_GEAR, 0u32, 0u32, 0u32, 2u32, CAT2_MAT_POM, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_HAS_GEAR_TEETH | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_GEAR, 28.0, 0.25),
+            _ => cat2_make_part(9u32, 61903u32, 1.0, 2.5, 3.0, 0.94, CAT2_ROLE_TECHNIC_GEAR, 0u32, 0u32, 0u32, 0u32, CAT2_MAT_POM, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_HAS_HINGE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 2.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 10u32
+    let subtype: u32 = k % 5u32
+    let sz_i: u32 = k / 5u32
+    if subtype <= 1u32 {
+        // Spur, bevel, double-bevel & clutch gears (8T, 12T, 16T, 20T, 24T, 36T, 40T)
+        let teeth: f64 = match sz_i % 7u32 {
+            0u32 => 8.0,
+            1u32 => 12.0,
+            2u32 => 16.0,
+            3u32 => 20.0,
+            4u32 => 24.0,
+            5u32 => 36.0,
+            _ => 40.0,
+        }
+        let d_f: f64 = teeth / 8.0
+        let py_f: f64 = if subtype == 1u32 { 1.5 } else { 1.0 }
+        let holes: u32 = if teeth >= 24.0 { 4u32 } else { 0u32 }
+        return cat2_make_part(
+            CAT2_FAM_TECHNIC_GEAR, ext_id, d_f, py_f, d_f,
+            cat2_calc_mass(d_f, py_f, d_f, CAT2_MAT_POM, 0.44),
+            CAT2_ROLE_TECHNIC_GEAR, 0u32, 0u32, 0u32, holes, CAT2_MAT_POM,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_HAS_GEAR_TEETH,
+            CAT2_SDF_GEAR, teeth, 0.22,
+        )
+    }
+    if subtype == 2u32 {
+        // Gear racks 4L..16L
+        let len_u: u32 = ((sz_i % 4u32) + 1u32) * 4u32
+        let len_f: f64 = len_u.to_f64()
+        return cat2_make_part(
+            CAT2_FAM_TECHNIC_GEAR, ext_id, 1.0, 1.5, len_f,
+            cat2_calc_mass(1.0, 1.5, len_f, CAT2_MAT_POM, 0.50),
+            CAT2_ROLE_TECHNIC_GEAR, 0u32, len_u - 1u32, 0u32, len_u / 2u32, CAT2_MAT_POM,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_GEAR_TEETH, CAT2_SDF_BOX, 0.0, 0.0,
+        )
+    }
+    if subtype == 3u32 {
+        // Engine cylinders, pistons & crankshafts
+        let cyls: u32 = (sz_i % 4u32) + 1u32
+        let len_f: f64 = (cyls * 2u32).to_f64()
+        return cat2_make_part(
+            CAT2_FAM_TECHNIC_GEAR, ext_id, 2.0, 4.0, len_f,
+            cat2_calc_mass(2.0, 4.0, len_f, CAT2_MAT_ABS, 0.36),
+            CAT2_ROLE_ENGINE, 0u32, 0u32, 2u32, cyls * 2u32, CAT2_MAT_ABS,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE, CAT2_SDF_BOX, 0.0, 0.0,
+        )
+    }
+    // Shock absorbers & linear actuators
+    let len_f: f64 = ((sz_i % 6u32) + 5u32).to_f64()
+    cat2_make_part(
+        CAT2_FAM_TECHNIC_GEAR, ext_id, 1.5, 2.5, len_f,
+        cat2_calc_mass(1.5, 2.5, len_f, CAT2_MAT_PA, 0.42),
+        CAT2_ROLE_JOINT, 0u32, 0u32, 0u32, 2u32, CAT2_MAT_PA,
+        CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE, CAT2_SDF_CYLINDER, 2.0, 0.0,
+    )
+}
+
+// Family 10: Cockpit Seats, Steering Wheels, Handlebars & Consoles (70 variants: 2060..2129)
+priv fn cat2_fam_10(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 4u32 {
+        return match loc {
+            0u32 => cat2_make_part(10u32, 3829u32, 1.0, 2.0, 2.0, 0.56, CAT2_ROLE_STEERING_CTL, 0u32, 2u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            1u32 => cat2_make_part(10u32, 4079u32, 2.0, 4.0, 2.0, 1.44, CAT2_ROLE_SEAT, 0u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            2u32 => cat2_make_part(10u32, 30031u32, 2.0, 2.0, 1.0, 0.42, CAT2_ROLE_STEERING_CTL, 0u32, 0u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_HAS_CLIP | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0),
+            _ => cat2_make_part(10u32, 4599u32, 1.0, 2.0, 1.5, 0.34, CAT2_ROLE_FLIGHT_STICK, 0u32, 1u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 0.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 4u32
+    let subtype: u32 = k % 4u32
+    let sz_i: u32 = k / 4u32
+    if subtype == 0u32 {
+        // Pilot, racing & captain seats
+        let w_f: f64 = ((sz_i % 3u32) + 2u32).to_f64()
+        let h_f: f64 = ((sz_i / 3u32) % 3u32 + 4u32).to_f64()
+        return cat2_make_part(
+            CAT2_FAM_COCKPIT_CTL, ext_id, w_f, h_f, 2.0,
+            cat2_calc_mass(w_f, h_f, 2.0, CAT2_MAT_ABS, 0.32),
+            CAT2_ROLE_SEAT, 0u32, 2u32, 0u32, 0u32, CAT2_MAT_ABS,
+            CAT2_FLAG_SYMMETRIC, CAT2_SDF_BOX, 0.0, 0.0,
+        )
+    }
+    if subtype == 1u32 {
+        // Steering wheels & helms
+        let d_f: f64 = 1.5 + (sz_i % 4u32).to_f64() * 0.5
+        return cat2_make_part(
+            CAT2_FAM_COCKPIT_CTL, ext_id, d_f, 2.0, d_f,
+            cat2_calc_mass(d_f, 2.0, d_f, CAT2_MAT_ABS, 0.30),
+            CAT2_ROLE_STEERING_CTL, 0u32, 1u32, 2u32, 1u32, CAT2_MAT_ABS,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_HAS_AXLE_HOLE, CAT2_SDF_CYLINDER, 0.0, 0.0,
+        )
+    }
+    if subtype == 2u32 {
+        // Flight yokes & joysticks
+        let w_f: f64 = ((sz_i % 3u32) + 1u32).to_f64()
+        return cat2_make_part(
+            CAT2_FAM_COCKPIT_CTL, ext_id, w_f, 3.0, 2.0,
+            cat2_calc_mass(w_f, 3.0, 2.0, CAT2_MAT_ABS, 0.28),
+            CAT2_ROLE_FLIGHT_STICK, 0u32, 1u32, 2u32, 0u32, CAT2_MAT_ABS,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_HAS_BALL, CAT2_SDF_BOX, 0.0, 0.0,
+        )
+    }
+    // Control consoles & holographic displays
+    let w_u: u32 = (sz_i % 4u32) + 1u32
+    let w_f: f64 = w_u.to_f64()
+    let mat: u32 = if sz_i % 2u32 == 0u32 { CAT2_MAT_PC } else { CAT2_MAT_ABS }
+    cat2_make_part(
+        CAT2_FAM_COCKPIT_CTL, ext_id, w_f, 3.0, 2.0,
+        cat2_calc_mass(w_f, 3.0, 2.0, mat, 0.36),
+        CAT2_ROLE_STEERING_CTL, w_u, cat2_std_tubes(w_u, 2u32), 0u32, 0u32, mat,
+        CAT2_FLAG_SYMMETRIC, CAT2_SDF_SLOPE, 45.0, 0.0,
+    )
+}
+
+// Family 11: Propulsion — Engines, Jet Turbines, Propellers, Rotors & Rockets (110 variants: 2130..2239)
+priv fn cat2_fam_11(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 5u32 {
+        return match loc {
+            0u32 => cat2_make_part(11u32, 3480u32, 2.0, 1.0, 6.0, 1.12, CAT2_ROLE_PROPELLER, 0u32, 0u32, 0u32, 1u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0),
+            1u32 => cat2_make_part(11u32, 4868u32, 2.0, 5.0, 3.0, 2.65, CAT2_ROLE_JET, 2u32, 2u32, 0u32, 1u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 2.0, 0.0),
+            2u32 => cat2_make_part(11u32, 6228u32, 3.0, 7.5, 4.0, 5.40, CAT2_ROLE_JET, 2u32, 2u32, 0u32, 1u32, CAT2_MAT_MABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 2.0, 0.0),
+            3u32 => cat2_make_part(11u32, 30332u32, 8.0, 1.0, 8.0, 2.95, CAT2_ROLE_ROTOR, 0u32, 0u32, 0u32, 1u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 0.0, 0.0),
+            _ => cat2_make_part(11u32, 43121u32, 3.0, 6.0, 3.0, 3.20, CAT2_ROLE_ROCKET, 4u32, 4u32, 0u32, 1u32, CAT2_MAT_MABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CONE, 0.60, 0.0),
+        }
+    }
+    let k: u32 = loc - 5u32
+    let subtype: u32 = k % 5u32
+    let sz_i: u32 = k / 5u32
+    if subtype == 0u32 {
+        // Piston & electric drive engines
+        let sx_f: f64 = ((sz_i % 3u32) + 2u32).to_f64()
+        let sz_f: f64 = ((sz_i / 3u32) % 4u32 + 2u32).to_f64()
+        return cat2_make_part(
+            CAT2_FAM_PROPULSION, ext_id, sx_f, 4.0, sz_f,
+            cat2_calc_mass(sx_f, 4.0, sz_f, CAT2_MAT_ABS, 0.50),
+            CAT2_ROLE_ENGINE, 4u32, 4u32, 0u32, 2u32, CAT2_MAT_ABS,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE, CAT2_SDF_BOX, 0.0, 0.0,
+        )
+    }
+    if subtype == 1u32 {
+        // Jet turbines & afterburners
+        let d_f: f64 = ((sz_i % 4u32) + 2u32).to_f64()
+        let len_f: f64 = ((sz_i / 4u32) % 4u32 + 3u32).to_f64()
+        return cat2_make_part(
+            CAT2_FAM_PROPULSION, ext_id, d_f, d_f * 2.5, len_f,
+            cat2_calc_mass(d_f, d_f * 2.5, len_f, CAT2_MAT_MABS, 0.36),
+            CAT2_ROLE_JET, 2u32, 2u32, 0u32, 1u32, CAT2_MAT_MABS,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE, CAT2_SDF_CYLINDER, 2.0, 0.0,
+        )
+    }
+    if subtype == 2u32 {
+        // 2-, 3-, 4- & 6-blade propellers
+        let span_f: f64 = ((sz_i % 5u32) * 2u32 + 4u32).to_f64()
+        return cat2_make_part(
+            CAT2_FAM_PROPULSION, ext_id, 2.0, 1.0, span_f,
+            cat2_calc_mass(2.0, 1.0, span_f, CAT2_MAT_ABS, 0.25),
+            CAT2_ROLE_PROPELLER, 0u32, 0u32, 0u32, 1u32, CAT2_MAT_ABS,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0,
+        )
+    }
+    if subtype == 3u32 {
+        // Helicopter rotors & tilt-rotor blades
+        let span_f: f64 = ((sz_i % 6u32) * 2u32 + 6u32).to_f64()
+        return cat2_make_part(
+            CAT2_FAM_PROPULSION, ext_id, span_f, 1.0, span_f,
+            cat2_calc_mass(span_f, 1.0, span_f, CAT2_MAT_ABS, 0.14),
+            CAT2_ROLE_ROTOR, 0u32, 0u32, 0u32, 1u32, CAT2_MAT_ABS,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE, CAT2_SDF_CYLINDER, 0.0, 0.0,
+        )
+    }
+    // Rocket boosters & ion thrusters
+    let d_f: f64 = ((sz_i % 5u32) + 2u32).to_f64()
+    let py_f: f64 = ((sz_i / 5u32) % 4u32 + 2u32).to_f64() * 3.0
+    cat2_make_part(
+        CAT2_FAM_PROPULSION, ext_id, d_f, py_f, d_f,
+        cat2_calc_mass(d_f, py_f, d_f, CAT2_MAT_MABS, 0.34),
+        CAT2_ROLE_ROCKET, 4u32, 4u32, 0u32, 1u32, CAT2_MAT_MABS,
+        CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE, CAT2_SDF_CONE, 0.55, 0.0,
+    )
+}
+
+// Family 12: Marine — Boat Hulls, Sails, Masts, Anchors, Lifeboats & Subs (100 variants: 2240..2339)
+priv fn cat2_fam_12(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 7u32 {
+        return match loc {
+            0u32 => cat2_make_part(12u32, 2551u32, 6.0, 6.0, 14.0, 28.5, CAT2_ROLE_HULL_FLOAT, 18u32, 0u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0),
+            1u32 => cat2_make_part(12u32, 6051u32, 12.0, 12.0, 16.0, 92.0, CAT2_ROLE_HULL_FLOAT, 48u32, 0u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_WEDGE, 1.0, 0.0),
+            2u32 => cat2_make_part(12u32, 6052u32, 12.0, 12.0, 12.0, 84.0, CAT2_ROLE_HULL_FLOAT, 64u32, 0u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            3u32 => cat2_make_part(12u32, 6053u32, 12.0, 12.0, 12.0, 78.0, CAT2_ROLE_HULL_FLOAT, 48u32, 0u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0),
+            4u32 => cat2_make_part(12u32, 2537u32, 2.0, 24.0, 2.0, 6.40, CAT2_ROLE_SAIL, 4u32, 1u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 0.0, 0.0),
+            5u32 => cat2_make_part(12u32, 2564u32, 14.0, 18.0, 0.25, 3.20, CAT2_ROLE_SAIL, 0u32, 0u32, 4u32, 0u32, CAT2_MAT_PE, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_CLIP | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            _ => cat2_make_part(12u32, 2569u32, 2.0, 4.0, 1.0, 1.15, CAT2_ROLE_PROP_FOOD, 0u32, 0u32, 1u32, 0u32, CAT2_MAT_MABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 7u32
+    let subtype: u32 = k % 4u32
+    let sz_i: u32 = k / 4u32
+    if subtype == 0u32 {
+        // Modular boat hulls (bow/mid/stern) & lifeboats
+        let w_u: u32 = ((sz_i % 4u32) + 2u32) * 3u32
+        let l_u: u32 = ((sz_i / 4u32) % 4u32 + 2u32) * 4u32
+        let w_f: f64 = w_u.to_f64()
+        let l_f: f64 = l_u.to_f64()
+        return cat2_make_part(
+            CAT2_FAM_MARINE, ext_id, w_f, 9.0, l_f,
+            cat2_calc_mass(w_f, 9.0, l_f, CAT2_MAT_ABS, 0.16),
+            CAT2_ROLE_HULL_FLOAT, w_u * 2u32, 0u32, 2u32, 0u32, CAT2_MAT_ABS,
+            CAT2_FLAG_SYMMETRIC, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0,
+        )
+    }
+    if subtype == 1u32 {
+        // Sails & rigging
+        let w_f: f64 = ((sz_i % 5u32) * 2u32 + 6u32).to_f64()
+        let h_f: f64 = ((sz_i / 5u32) % 4u32 * 4u32 + 12u32).to_f64()
+        return cat2_make_part(
+            CAT2_FAM_MARINE, ext_id, w_f, h_f, 0.25,
+            cat2_calc_mass(w_f, h_f, 0.25, CAT2_MAT_PE, 0.45),
+            CAT2_ROLE_SAIL, 0u32, 0u32, 2u32, 0u32, CAT2_MAT_PE,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_CLIP, CAT2_SDF_BOX, 0.0, 0.0,
+        )
+    }
+    if subtype == 2u32 {
+        // Masts & spars
+        let h_f: f64 = ((sz_i % 6u32) * 6u32 + 12u32).to_f64()
+        return cat2_make_part(
+            CAT2_FAM_MARINE, ext_id, 1.5, h_f, 1.5,
+            cat2_calc_mass(1.5, h_f, 1.5, CAT2_MAT_ABS, 0.34),
+            CAT2_ROLE_SAIL, 1u32, 1u32, 2u32, 0u32, CAT2_MAT_ABS,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR, CAT2_SDF_CYLINDER, 0.0, 0.0,
+        )
+    }
+    // Submarine conning towers, dive planes & buoyancy pontoons
+    let w_f: f64 = ((sz_i % 4u32) + 2u32).to_f64()
+    let l_f: f64 = ((sz_i / 4u32) % 4u32 + 4u32).to_f64()
+    cat2_make_part(
+        CAT2_FAM_MARINE, ext_id, w_f, 6.0, l_f,
+        cat2_calc_mass(w_f, 6.0, l_f, CAT2_MAT_ABS, 0.24),
+        CAT2_ROLE_HULL_FLOAT, 4u32, 4u32, 2u32, 1u32, CAT2_MAT_ABS,
+        CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_HINGE, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0,
+    )
+}
+
+// Family 13: Hinges, Turntables, Ball-Joints, Towballs & Clips (140 variants: 2340..2479)
+priv fn cat2_fam_13(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 8u32 {
+        return match loc {
+            0u32 => cat2_make_part(13u32, 3937u32, 1.0, 3.0, 2.0, 0.78, CAT2_ROLE_JOINT, 0u32, 1u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_HINGE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            1u32 => cat2_make_part(13u32, 3938u32, 1.0, 2.0, 2.0, 0.56, CAT2_ROLE_JOINT, 2u32, 0u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_HINGE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            2u32 => cat2_make_part(13u32, 3680u32, 2.0, 1.0, 2.0, 0.44, CAT2_ROLE_JOINT, 0u32, 1u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_HINGE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            3u32 => cat2_make_part(13u32, 3679u32, 2.0, 1.0, 2.0, 0.46, CAT2_ROLE_JOINT, 4u32, 0u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_HINGE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 0.0, 0.0),
+            4u32 => cat2_make_part(13u32, 14417u32, 1.0, 1.0, 2.0, 0.52, CAT2_ROLE_JOINT, 2u32, 1u32, 1u32, 0u32, CAT2_MAT_PA, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BALL | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            5u32 => cat2_make_part(13u32, 14418u32, 1.0, 1.0, 2.0, 0.56, CAT2_ROLE_JOINT, 2u32, 1u32, 1u32, 0u32, CAT2_MAT_PA, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_SOCKET | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            6u32 => cat2_make_part(13u32, 61252u32, 1.0, 1.0, 1.5, 0.28, CAT2_ROLE_JOINT, 1u32, 1u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_CLIP | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            _ => cat2_make_part(13u32, 48336u32, 1.0, 1.0, 2.0, 0.34, CAT2_ROLE_JOINT, 2u32, 1u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 8u32
+    let subtype: u32 = k % 5u32
+    let sz_i: u32 = k / 5u32
+    if subtype == 0u32 {
+        // Click hinges & finger plates
+        let sz_u: u32 = (sz_i % 4u32) + 2u32
+        let sz_f: f64 = sz_u.to_f64()
+        return cat2_make_part(
+            CAT2_FAM_HINGE_JOINT, ext_id, 1.0, 1.0, sz_f,
+            cat2_calc_mass(1.0, 1.0, sz_f, CAT2_MAT_ABS, 0.50),
+            CAT2_ROLE_JOINT, sz_u, sz_u - 1u32, 1u32, 0u32, CAT2_MAT_ABS,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_HINGE, CAT2_SDF_BOX, 0.0, 0.0,
+        )
+    }
+    if subtype == 1u32 {
+        // Turntables 2x2, 4x4, 6x6
+        let d_u: u32 = ((sz_i % 3u32) + 1u32) * 2u32
+        let d_f: f64 = d_u.to_f64()
+        return cat2_make_part(
+            CAT2_FAM_HINGE_JOINT, ext_id, d_f, 2.0, d_f,
+            cat2_calc_mass(d_f, 2.0, d_f, CAT2_MAT_ABS, 0.44),
+            CAT2_ROLE_JOINT, d_u * d_u, cat2_std_tubes(d_u, d_u), 1u32, 4u32, CAT2_MAT_ABS,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_HINGE | CAT2_FLAG_HAS_GEAR_TEETH, CAT2_SDF_CYLINDER, 0.0, 0.0,
+        )
+    }
+    if subtype == 2u32 {
+        // Mixel ball joints & towballs
+        let sz_f: f64 = ((sz_i % 3u32) + 1u32).to_f64()
+        return cat2_make_part(
+            CAT2_FAM_HINGE_JOINT, ext_id, 1.0, 1.0, sz_f,
+            cat2_calc_mass(1.0, 1.0, sz_f, CAT2_MAT_PA, 0.52),
+            CAT2_ROLE_JOINT, (sz_i % 3u32) + 1u32, 1u32, 1u32, 0u32, CAT2_MAT_PA,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BALL, CAT2_SDF_BOX, 0.0, 0.0,
+        )
+    }
+    if subtype == 3u32 {
+        // Ball sockets & cups
+        let sz_f: f64 = ((sz_i % 3u32) + 1u32).to_f64()
+        return cat2_make_part(
+            CAT2_FAM_HINGE_JOINT, ext_id, 1.0, 1.0, sz_f,
+            cat2_calc_mass(1.0, 1.0, sz_f, CAT2_MAT_PA, 0.54),
+            CAT2_ROLE_JOINT, (sz_i % 3u32) + 1u32, 1u32, 1u32, 0u32, CAT2_MAT_PA,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_SOCKET, CAT2_SDF_BOX, 0.0, 0.0,
+        )
+    }
+    // Clips & bar handles
+    let is_clip: bool = sz_i % 2u32 == 0u32
+    let sz_u: u32 = (sz_i / 2u32) % 4u32 + 1u32
+    let sz_f: f64 = sz_u.to_f64()
+    cat2_make_part(
+        CAT2_FAM_HINGE_JOINT, ext_id, 1.0, 1.0, sz_f,
+        cat2_calc_mass(1.0, 1.0, sz_f, CAT2_MAT_ABS, 0.48),
+        CAT2_ROLE_JOINT, sz_u, cat2_std_tubes(1u32, sz_u), 1u32, 0u32, CAT2_MAT_ABS,
+        CAT2_FLAG_SYMMETRIC | (if is_clip { CAT2_FLAG_HAS_CLIP } else { CAT2_FLAG_HAS_BAR }),
+        CAT2_SDF_BOX, 0.0, 0.0,
+    )
+}
+
+// Family 14: Minifigure Anatomy & Wardrobe (190 variants: 2480..2669)
+// 1:1 head 3626, torso 973, C-claw hand 3820, legs 3815, arms 3818/3819, helmets, hair, visors, jetpacks, capes.
+priv fn cat2_fam_14(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 11u32 {
+        return match loc {
+            0u32 => cat2_make_part(14u32, 3626u32, 1.25, 3.5, 1.25, 0.56, CAT2_ROLE_MINIFIG_PART, 1u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_MINIFIG_JOINT | CAT2_FLAG_HOLLOW_STUD | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 0.0, 0.0),
+            1u32 => cat2_make_part(14u32, 973u32, 2.0, 4.0, 1.0, 0.88, CAT2_ROLE_MINIFIG_PART, 0u32, 0u32, 4u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_MINIFIG_JOINT | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            2u32 => cat2_make_part(14u32, 3820u32, 0.5, 1.5, 0.75, 0.09, CAT2_ROLE_MINIFIG_PART, 0u32, 0u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_CLIP | CAT2_FLAG_MINIFIG_JOINT | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 2.0, 0.0),
+            3u32 => cat2_make_part(14u32, 3815u32, 2.0, 4.5, 1.0, 1.18, CAT2_ROLE_MINIFIG_PART, 0u32, 2u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_MINIFIG_JOINT | CAT2_FLAG_HAS_HINGE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            4u32 => cat2_make_part(14u32, 3818u32, 0.5, 3.5, 1.0, 0.22, CAT2_ROLE_MINIFIG_PART, 0u32, 0u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_MINIFIG_JOINT | CAT2_FLAG_HAS_HINGE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0),
+            5u32 => cat2_make_part(14u32, 3819u32, 0.5, 3.5, 1.0, 0.22, CAT2_ROLE_MINIFIG_PART, 0u32, 0u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_MINIFIG_JOINT | CAT2_FLAG_HAS_HINGE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0),
+            6u32 => cat2_make_part(14u32, 2446u32, 1.5, 4.0, 1.5, 0.64, CAT2_ROLE_MINIFIG_PART, 0u32, 1u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_MINIFIG_JOINT | CAT2_FLAG_HAS_HINGE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_DOME, 0.0, 0.0),
+            7u32 => cat2_make_part(14u32, 3901u32, 1.5, 3.0, 1.5, 0.52, CAT2_ROLE_MINIFIG_PART, 0u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_MINIFIG_JOINT | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_DOME, 0.0, 0.0),
+            8u32 => cat2_make_part(14u32, 2447u32, 1.5, 2.5, 1.25, 0.24, CAT2_ROLE_MINIFIG_PART, 0u32, 0u32, 2u32, 0u32, CAT2_MAT_PC, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_MINIFIG_JOINT | CAT2_FLAG_HAS_HINGE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_DOME, 0.0, 0.0),
+            9u32 => cat2_make_part(14u32, 4736u32, 2.0, 4.0, 1.5, 0.96, CAT2_ROLE_ROCKET, 2u32, 0u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_MINIFIG_JOINT | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            _ => cat2_make_part(14u32, 522u32, 2.5, 5.0, 0.25, 0.18, CAT2_ROLE_MINIFIG_PART, 0u32, 0u32, 1u32, 0u32, CAT2_MAT_PE, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_MINIFIG_JOINT | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 11u32
+    let subtype: u32 = k % 6u32
+    let sz_i: u32 = k / 6u32
+    match subtype {
+        0u32 => cat2_make_part(CAT2_FAM_MINIFIG, ext_id, 1.25, 3.5, 1.25, 0.56, CAT2_ROLE_MINIFIG_PART, 1u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_MINIFIG_JOINT, CAT2_SDF_CYLINDER, 0.0, 0.0),
+        1u32 => cat2_make_part(CAT2_FAM_MINIFIG, ext_id, 2.0, 4.0, 1.0, 0.90, CAT2_ROLE_MINIFIG_PART, 0u32, 0u32, 4u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_MINIFIG_JOINT, CAT2_SDF_BOX, 0.0, 0.0),
+        2u32 => cat2_make_part(CAT2_FAM_MINIFIG, ext_id, 1.5, 3.5 + (sz_i % 3u32).to_f64() * 0.5, 1.5, 0.60, CAT2_ROLE_MINIFIG_PART, 0u32, 1u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_MINIFIG_JOINT, CAT2_SDF_DOME, 0.0, 0.0),
+        3u32 => cat2_make_part(CAT2_FAM_MINIFIG, ext_id, 1.5, 2.5, 1.25, 0.25, CAT2_ROLE_MINIFIG_PART, 0u32, 0u32, 2u32, 0u32, CAT2_MAT_PC, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_MINIFIG_JOINT, CAT2_SDF_DOME, 0.0, 0.0),
+        4u32 => cat2_make_part(CAT2_FAM_MINIFIG, ext_id, 2.0, 4.5, 1.0, 1.15, CAT2_ROLE_MINIFIG_PART, 0u32, 2u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_MINIFIG_JOINT | CAT2_FLAG_HAS_HINGE, CAT2_SDF_BOX, 0.0, 0.0),
+        _ => cat2_make_part(CAT2_FAM_MINIFIG, ext_id, 2.0, 4.0, 1.25, 0.72, CAT2_ROLE_MINIFIG_PART, 1u32, 0u32, 2u32, 0u32, if sz_i % 2u32 == 0u32 { CAT2_MAT_PE } else { CAT2_MAT_ABS }, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_MINIFIG_JOINT | CAT2_FLAG_HAS_CLIP, CAT2_SDF_BOX, 0.0, 0.0),
+    }
+}
+
+// Family 15: Flora, Terrain & Nature (150 variants: 2670..2819)
+priv fn cat2_fam_15(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 6u32 {
+        return match loc {
+            0u32 => cat2_make_part(15u32, 2435u32, 4.0, 14.0, 4.0, 6.20, CAT2_ROLE_FLORA_NATURE, 1u32, 4u32, 0u32, 0u32, CAT2_MAT_PE, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CONE, 0.15, 0.0),
+            1u32 => cat2_make_part(15u32, 2566u32, 2.0, 3.0, 2.0, 0.85, CAT2_ROLE_FLORA_NATURE, 1u32, 1u32, 4u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 0.0, 0.0),
+            2u32 => cat2_make_part(15u32, 2423u32, 4.0, 1.0, 3.0, 0.92, CAT2_ROLE_FLORA_NATURE, 4u32, 4u32, 0u32, 0u32, CAT2_MAT_PE, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            3u32 => cat2_make_part(15u32, 3741u32, 1.0, 3.0, 1.0, 0.24, CAT2_ROLE_FLORA_NATURE, 3u32, 1u32, 0u32, 0u32, CAT2_MAT_PE, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 0.0, 0.0),
+            4u32 => cat2_make_part(15u32, 30293u32, 4.0, 9.0, 4.0, 8.40, CAT2_ROLE_FLORA_NATURE, 4u32, 4u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_DOME, 0.0, 0.0),
+            _ => cat2_make_part(15u32, 52u32, 1.0, 4.0, 1.0, 0.48, CAT2_ROLE_FLORA_NATURE, 0u32, 0u32, 1u32, 0u32, CAT2_MAT_PC, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CONE, 0.12, 0.0),
+        }
+    }
+    let k: u32 = loc - 6u32
+    let subtype: u32 = k % 5u32
+    let sz_i: u32 = k / 5u32
+    let d_u: u32 = (sz_i % 5u32) + 1u32
+    let d_f: f64 = d_u.to_f64()
+    match subtype {
+        0u32 => cat2_make_part(CAT2_FAM_FLORA_NATURE, ext_id, d_f + 1.0, (d_u * 3u32 + 6u32).to_f64(), d_f + 1.0, cat2_calc_mass(d_f + 1.0, (d_u * 3u32 + 6u32).to_f64(), d_f + 1.0, CAT2_MAT_PE, 0.20), CAT2_ROLE_FLORA_NATURE, 1u32, 4u32, 0u32, 0u32, CAT2_MAT_PE, CAT2_FLAG_SYMMETRIC, CAT2_SDF_CONE, 0.15, 0.0),
+        1u32 => cat2_make_part(CAT2_FAM_FLORA_NATURE, ext_id, d_f + 1.0, 1.0, d_f, cat2_calc_mass(d_f + 1.0, 1.0, d_f, CAT2_MAT_PE, 0.35), CAT2_ROLE_FLORA_NATURE, d_u, d_u, 0u32, 0u32, CAT2_MAT_PE, CAT2_FLAG_SYMMETRIC, CAT2_SDF_BOX, 0.0, 0.0),
+        2u32 => cat2_make_part(CAT2_FAM_FLORA_NATURE, ext_id, d_f, (d_u * 2u32 + 3u32).to_f64(), d_f, cat2_calc_mass(d_f, (d_u * 2u32 + 3u32).to_f64(), d_f, CAT2_MAT_ABS, 0.32), CAT2_ROLE_FLORA_NATURE, d_u, d_u, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC, CAT2_SDF_DOME, 0.0, 0.0),
+        3u32 => cat2_make_part(CAT2_FAM_FLORA_NATURE, ext_id, d_f, 2.0, d_f, cat2_calc_mass(d_f, 2.0, d_f, CAT2_MAT_PC, 0.38), CAT2_ROLE_FLORA_NATURE, d_u, d_u, 0u32, 0u32, CAT2_MAT_PC, CAT2_FLAG_SYMMETRIC, CAT2_SDF_SLOPE, 33.0, 0.0),
+        _ => cat2_make_part(CAT2_FAM_FLORA_NATURE, ext_id, d_f, (d_u + 2u32).to_f64(), d_f, cat2_calc_mass(d_f, (d_u + 2u32).to_f64(), d_f, CAT2_MAT_PC, 0.42), CAT2_ROLE_FLORA_NATURE, 0u32, 1u32, 1u32, 0u32, CAT2_MAT_PC, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR, CAT2_SDF_CONE, 0.10, 0.0),
+    }
+}
+
+// Family 16: Food, Props & Furniture (170 variants: 2820..2989)
+priv fn cat2_fam_16(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 9u32 {
+        return match loc {
+            0u32 => cat2_make_part(16u32, 33051u32, 1.0, 2.5, 1.0, 0.32, CAT2_ROLE_PROP_FOOD, 0u32, 1u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_DOME, 0.0, 0.0),
+            1u32 => cat2_make_part(16u32, 33085u32, 0.5, 1.5, 2.0, 0.24, CAT2_ROLE_PROP_FOOD, 0u32, 0u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0),
+            2u32 => cat2_make_part(16u32, 33125u32, 1.0, 1.5, 2.0, 0.36, CAT2_ROLE_PROP_FOOD, 0u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0),
+            3u32 => cat2_make_part(16u32, 3899u32, 1.0, 3.0, 1.25, 0.42, CAT2_ROLE_PROP_FOOD, 0u32, 1u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 0.0, 0.0),
+            4u32 => cat2_make_part(16u32, 30150u32, 3.0, 4.0, 4.0, 3.12, CAT2_ROLE_PROP_FOOD, 8u32, 6u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            5u32 => cat2_make_part(16u32, 2489u32, 2.0, 5.0, 2.0, 1.85, CAT2_ROLE_PROP_FOOD, 4u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 0.0, 0.0),
+            6u32 => cat2_make_part(16u32, 6020u32, 2.5, 14.0, 0.5, 1.65, CAT2_ROLE_PROP_FOOD, 0u32, 0u32, 7u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_HAS_CLIP | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_FRAME, 0.20, 0.0),
+            7u32 => cat2_make_part(16u32, 3633u32, 1.0, 6.0, 4.0, 1.54, CAT2_ROLE_PROP_FOOD, 4u32, 3u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_FRAME, 0.20, 0.0),
+            _ => cat2_make_part(16u32, 11062u32, 2.0, 18.0, 2.0, 2.90, CAT2_ROLE_PROP_FOOD, 1u32, 1u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 0.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 9u32
+    let subtype: u32 = k % 5u32
+    let sz_i: u32 = k / 5u32
+    match subtype {
+        0u32 => cat2_make_part(CAT2_FAM_FOOD_PROP, ext_id, 1.0, 2.0, 1.0, 0.30, CAT2_ROLE_PROP_FOOD, 0u32, 1u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR, CAT2_SDF_DOME, 0.0, 0.0),
+        1u32 => cat2_make_part(CAT2_FAM_FOOD_PROP, ext_id, ((sz_i % 3u32) + 2u32).to_f64(), 4.0, ((sz_i / 3u32) % 3u32 + 2u32).to_f64(), 2.40, CAT2_ROLE_PROP_FOOD, 4u32, 4u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC, CAT2_SDF_BOX, 0.0, 0.0),
+        2u32 => cat2_make_part(CAT2_FAM_FOOD_PROP, ext_id, 1.5, ((sz_i % 4u32) + 3u32).to_f64(), 1.5, 1.10, CAT2_ROLE_PROP_FOOD, 1u32, 1u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR, CAT2_SDF_CYLINDER, 0.0, 0.0),
+        3u32 => cat2_make_part(CAT2_FAM_FOOD_PROP, ext_id, 1.0, 6.0, ((sz_i % 4u32) * 2u32 + 2u32).to_f64(), 1.65, CAT2_ROLE_PROP_FOOD, 4u32, 2u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR, CAT2_SDF_FRAME, 0.20, 0.0),
+        _ => cat2_make_part(CAT2_FAM_FOOD_PROP, ext_id, 2.0, ((sz_i % 5u32) * 3u32 + 6u32).to_f64(), 2.0, 2.15, CAT2_ROLE_PROP_FOOD, 1u32, 1u32, 1u32, 0u32, if sz_i % 2u32 == 0u32 { CAT2_MAT_PC } else { CAT2_MAT_ABS }, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR, CAT2_SDF_CYLINDER, 0.0, 0.0),
+    }
+}
+
+// Family 17: Spacecraft, Sci-Fi & Station Modules (130 variants: 2990..3119)
+priv fn cat2_fam_17(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 4u32 {
+        return match loc {
+            0u32 => cat2_make_part(17u32, 3960u32, 4.0, 2.0, 4.0, 1.65, CAT2_ROLE_SPACE_MODULE, 0u32, 1u32, 0u32, 0u32, CAT2_MAT_MABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_DOME, 0.0, 0.0),
+            1u32 => cat2_make_part(17u32, 44375u32, 6.0, 3.0, 6.0, 4.20, CAT2_ROLE_SPACE_MODULE, 0u32, 4u32, 0u32, 1u32, CAT2_MAT_MABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_DOME, 0.0, 0.0),
+            2u32 => cat2_make_part(17u32, 60474u32, 4.0, 1.0, 4.0, 1.48, CAT2_ROLE_SPACE_MODULE, 12u32, 4u32, 0u32, 1u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 0.0, 0.0),
+            _ => cat2_make_part(17u32, 2468u32, 3.0, 1.0, 8.0, 2.10, CAT2_ROLE_SPACE_MODULE, 0u32, 0u32, 2u32, 0u32, CAT2_MAT_PC, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_CLIP | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 4u32
+    let subtype: u32 = k % 5u32
+    let sz_i: u32 = k / 5u32
+    let d_u: u32 = ((sz_i % 4u32) + 2u32) * 2u32
+    let d_f: f64 = d_u.to_f64()
+    match subtype {
+        0u32 => cat2_make_part(CAT2_FAM_SPACECRAFT, ext_id, d_f, 6.0, 2.0, cat2_calc_mass(d_f, 6.0, 2.0, CAT2_MAT_ABS, 0.34), CAT2_ROLE_SPACE_MODULE, d_u, d_u, 2u32, 2u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_HINGE, CAT2_SDF_FRAME, 0.22, 0.0),
+        1u32 => cat2_make_part(CAT2_FAM_SPACECRAFT, ext_id, 4.0, 1.0, d_f * 2.0, cat2_calc_mass(4.0, 1.0, d_f * 2.0, CAT2_MAT_PC, 0.45), CAT2_ROLE_SPACE_MODULE, 0u32, 0u32, 2u32, 1u32, CAT2_MAT_PC, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_CLIP, CAT2_SDF_BOX, 0.0, 0.0),
+        2u32 => cat2_make_part(CAT2_FAM_SPACECRAFT, ext_id, d_f, d_f * 0.75, d_f, cat2_calc_mass(d_f, d_f * 0.75, d_f, CAT2_MAT_PC, 0.24), CAT2_ROLE_SPACE_MODULE, 0u32, 4u32, 0u32, 1u32, CAT2_MAT_PC, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE, CAT2_SDF_DOME, 0.0, 0.0),
+        3u32 => cat2_make_part(CAT2_FAM_SPACECRAFT, ext_id, d_f, 9.0, d_f, cat2_calc_mass(d_f, 9.0, d_f, CAT2_MAT_MABS, 0.30), CAT2_ROLE_ROCKET, 4u32, 4u32, 0u32, 2u32, CAT2_MAT_MABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_AXLE_HOLE, CAT2_SDF_CYLINDER, 0.0, 0.0),
+        _ => cat2_make_part(CAT2_FAM_SPACECRAFT, ext_id, 2.0, 9.0, 3.0, cat2_calc_mass(2.0, 9.0, 3.0, CAT2_MAT_ABS, 0.32), CAT2_ROLE_SPACE_MODULE, 2u32, 2u32, 2u32, 1u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_HINGE | CAT2_FLAG_HAS_BALL, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0),
+    }
+}
+
+// Family 18: Action Gear, Tools & Play Blasters (110 variants: 3120..3229)
+priv fn cat2_fam_18(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 8u32 {
+        return match loc {
+            0u32 => cat2_make_part(18u32, 4006u32, 0.75, 1.0, 3.0, 0.32, CAT2_ROLE_TOOL, 0u32, 0u32, 1u32, 0u32, CAT2_MAT_MABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0),
+            1u32 => cat2_make_part(18u32, 4522u32, 1.25, 1.0, 3.0, 0.38, CAT2_ROLE_TOOL, 0u32, 0u32, 1u32, 0u32, CAT2_MAT_MABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0),
+            2u32 => cat2_make_part(18u32, 3841u32, 2.0, 1.0, 3.5, 0.44, CAT2_ROLE_TOOL, 0u32, 0u32, 1u32, 0u32, CAT2_MAT_MABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0),
+            3u32 => cat2_make_part(18u32, 30192u32, 1.5, 1.5, 2.5, 0.40, CAT2_ROLE_TOOL, 0u32, 0u32, 2u32, 0u32, CAT2_MAT_MABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_HAS_CLIP | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 2.0, 0.0),
+            4u32 => cat2_make_part(18u32, 64728u32, 1.0, 1.5, 2.0, 0.46, CAT2_ROLE_WEAPON, 0u32, 0u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 2.0, 0.0),
+            5u32 => cat2_make_part(18u32, 58247u32, 0.75, 2.0, 3.0, 0.54, CAT2_ROLE_WEAPON, 1u32, 0u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            6u32 => cat2_make_part(18u32, 3846u32, 2.5, 4.0, 0.5, 0.86, CAT2_ROLE_WEAPON, 0u32, 0u32, 1u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_WEDGE, 1.0, 0.0),
+            _ => cat2_make_part(18u32, 64567u32, 0.5, 1.25, 2.0, 0.24, CAT2_ROLE_WEAPON, 0u32, 0u32, 2u32, 0u32, CAT2_MAT_MABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 2.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 8u32
+    let subtype: u32 = k % 4u32
+    let sz_i: u32 = k / 4u32
+    let len_f: f64 = ((sz_i % 5u32) + 2u32).to_f64()
+    if subtype <= 1u32 {
+        return cat2_make_part(
+            CAT2_FAM_ACTION_TOOL, ext_id, 1.0, 1.25, len_f,
+            cat2_calc_mass(1.0, 1.25, len_f, CAT2_MAT_MABS, 0.34),
+            CAT2_ROLE_TOOL, 0u32, 0u32, 1u32, 0u32, CAT2_MAT_MABS,
+            CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0,
+        )
+    }
+    let mat: u32 = if subtype == 3u32 { CAT2_MAT_PC } else { CAT2_MAT_ABS }
+    cat2_make_part(
+        CAT2_FAM_ACTION_TOOL, ext_id, 1.0, 2.0, len_f,
+        cat2_calc_mass(1.0, 2.0, len_f, mat, 0.38),
+        CAT2_ROLE_WEAPON, 1u32, 0u32, 1u32, 0u32, mat,
+        CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_BAR, CAT2_SDF_CYLINDER, 2.0, 0.0,
+    )
+}
+
+// Family 19: Structural Architecture & Bridges (130 variants: 3230..3359)
+priv fn cat2_fam_19(idx: u32, loc: u32) -> Cat2PartSpec {
+    let ext_id: u32 = CAT2_EXT_LDRAW_BASE + idx
+    if loc < 5u32 {
+        return match loc {
+            0u32 => cat2_make_part(19u32, 2580u32, 2.0, 15.0, 2.0, 5.40, CAT2_ROLE_STRUCTURAL, 4u32, 4u32, 0u32, 4u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_FRAME, 0.22, 0.0),
+            1u32 => cat2_make_part(19u32, 2670u32, 4.0, 2.0, 32.0, 38.0, CAT2_ROLE_RAIL_TRACK, 8u32, 8u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_GEAR_TEETH | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_BOX, 0.0, 0.0),
+            2u32 => cat2_make_part(19u32, 2671u32, 12.0, 2.0, 24.0, 42.0, CAT2_ROLE_RAIL_TRACK, 8u32, 8u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_HAS_GEAR_TEETH | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0),
+            3u32 => cat2_make_part(19u32, 4088u32, 1.0, 6.0, 4.0, 1.80, CAT2_ROLE_STRUCTURAL, 4u32, 3u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_ARCH, 0.60, 0.0),
+            _ => cat2_make_part(19u32, 2513u32, 2.0, 18.0, 2.0, 6.10, CAT2_ROLE_STRUCTURAL, 4u32, 1u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_CANONICAL_LDRAW, CAT2_SDF_CYLINDER, 0.0, 0.0),
+        }
+    }
+    let k: u32 = loc - 5u32
+    let subtype: u32 = k % 5u32
+    let sz_i: u32 = k / 5u32
+    match subtype {
+        0u32 => {
+            // Classical columns & capitals
+            let d_u: u32 = (sz_i % 4u32) + 1u32
+            let d_f: f64 = d_u.to_f64()
+            let py_f: f64 = (((sz_i / 4u32) % 5u32) + 2u32).to_f64() * 3.0
+            cat2_make_part(CAT2_FAM_ARCH_BRIDGE, ext_id, d_f, py_f, d_f, cat2_calc_mass(d_f, py_f, d_f, CAT2_MAT_ABS, 0.38), CAT2_ROLE_STRUCTURAL, d_u * d_u, cat2_std_tubes(d_u, d_u), 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC, CAT2_SDF_CYLINDER, 0.0, 0.0)
+        },
+        1u32 => {
+            // Balustrades & bridge arches
+            let span: u32 = ((sz_i % 5u32) + 2u32) * 2u32
+            let py_f: f64 = (((sz_i / 5u32) % 3u32) + 2u32).to_f64() * 3.0
+            cat2_make_part(CAT2_FAM_ARCH_BRIDGE, ext_id, span.to_f64(), py_f, 2.0, cat2_calc_mass(span.to_f64(), py_f, 2.0, CAT2_MAT_ABS, 0.30), CAT2_ROLE_STRUCTURAL, span * 2u32, 4u32, 0u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC, CAT2_SDF_ARCH, 0.68, 0.0)
+        },
+        2u32 => {
+            // Roof trusses & girder towers
+            let w_f: f64 = ((sz_i % 3u32) + 2u32).to_f64()
+            let h_f: f64 = (((sz_i / 3u32) % 5u32) + 3u32).to_f64() * 3.0
+            cat2_make_part(CAT2_FAM_ARCH_BRIDGE, ext_id, w_f, h_f, w_f, cat2_calc_mass(w_f, h_f, w_f, CAT2_MAT_ABS, 0.24), CAT2_ROLE_STRUCTURAL, 4u32, 4u32, 0u32, 4u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC, CAT2_SDF_FRAME, 0.22, 0.0)
+        },
+        3u32 => {
+            // Monorail straight tracks & bridge decks
+            let len_f: f64 = (((sz_i % 5u32) + 1u32) * 8u32).to_f64()
+            cat2_make_part(CAT2_FAM_ARCH_BRIDGE, ext_id, 4.0, 2.0, len_f, cat2_calc_mass(4.0, 2.0, len_f, CAT2_MAT_ABS, 0.44), CAT2_ROLE_RAIL_TRACK, 8u32, 8u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_SYMMETRIC | CAT2_FLAG_HAS_GEAR_TEETH, CAT2_SDF_BOX, 0.0, 0.0)
+        },
+        _ => {
+            // Monorail curved tracks, switches & ramps
+            let len_f: f64 = (((sz_i % 4u32) + 2u32) * 6u32).to_f64()
+            cat2_make_part(CAT2_FAM_ARCH_BRIDGE, ext_id, 8.0, 2.0, len_f, cat2_calc_mass(8.0, 2.0, len_f, CAT2_MAT_ABS, 0.36), CAT2_ROLE_RAIL_TRACK, 8u32, 8u32, 2u32, 0u32, CAT2_MAT_ABS, CAT2_FLAG_HAS_GEAR_TEETH, CAT2_SDF_CAPSULE_BEAM, 0.0, 0.0)
+        },
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. O(1) Master Part Dispatcher & Bijective LDraw Lookup
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn cat2_eval_part(part_idx: u32) -> Cat2PartSpec {
+    if part_idx < CAT2_OFF_01 { return cat2_fam_00(part_idx, part_idx - CAT2_OFF_00) }
+    if part_idx < CAT2_OFF_02 { return cat2_fam_01(part_idx, part_idx - CAT2_OFF_01) }
+    if part_idx < CAT2_OFF_03 { return cat2_fam_02(part_idx, part_idx - CAT2_OFF_02) }
+    if part_idx < CAT2_OFF_04 { return cat2_fam_03(part_idx, part_idx - CAT2_OFF_03) }
+    if part_idx < CAT2_OFF_05 { return cat2_fam_04(part_idx, part_idx - CAT2_OFF_04) }
+    if part_idx < CAT2_OFF_06 { return cat2_fam_05(part_idx, part_idx - CAT2_OFF_05) }
+    if part_idx < CAT2_OFF_07 { return cat2_fam_06(part_idx, part_idx - CAT2_OFF_06) }
+    if part_idx < CAT2_OFF_08 { return cat2_fam_07(part_idx, part_idx - CAT2_OFF_07) }
+    if part_idx < CAT2_OFF_09 { return cat2_fam_08(part_idx, part_idx - CAT2_OFF_08) }
+    if part_idx < CAT2_OFF_10 { return cat2_fam_09(part_idx, part_idx - CAT2_OFF_09) }
+    if part_idx < CAT2_OFF_11 { return cat2_fam_10(part_idx, part_idx - CAT2_OFF_10) }
+    if part_idx < CAT2_OFF_12 { return cat2_fam_11(part_idx, part_idx - CAT2_OFF_11) }
+    if part_idx < CAT2_OFF_13 { return cat2_fam_12(part_idx, part_idx - CAT2_OFF_12) }
+    if part_idx < CAT2_OFF_14 { return cat2_fam_13(part_idx, part_idx - CAT2_OFF_13) }
+    if part_idx < CAT2_OFF_15 { return cat2_fam_14(part_idx, part_idx - CAT2_OFF_14) }
+    if part_idx < CAT2_OFF_16 { return cat2_fam_15(part_idx, part_idx - CAT2_OFF_15) }
+    if part_idx < CAT2_OFF_17 { return cat2_fam_16(part_idx, part_idx - CAT2_OFF_16) }
+    if part_idx < CAT2_OFF_18 { return cat2_fam_17(part_idx, part_idx - CAT2_OFF_17) }
+    if part_idx < CAT2_OFF_19 { return cat2_fam_18(part_idx, part_idx - CAT2_OFF_18) }
+    cat2_fam_19(part_idx, part_idx - CAT2_OFF_19)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cat2_count_impl() -> u32 {
+    CAT2_TOTAL_PARTS
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cat2_family_count_impl() -> u32 {
+    CAT2_FAMILY_COUNT
+}
+
+// O(1) lookup from real canonical LDraw part numbers (plus extended IDs
+// CAT2_EXT_LDRAW_BASE + idx) to canonical catalogue index 0..3359 (-1 if unknown).
+@budget(max_heap_allocs: 0)
+pub fn cat2_lookup_ldraw_impl(ldraw_id: u32) -> i32 {
+    let canonical: i32 = match ldraw_id {
+        // Family 0: Standard Bricks
+        3001u32 => (CAT2_OFF_00 + 0u32).to_i32(),
+        3005u32 => (CAT2_OFF_00 + 1u32).to_i32(),
+        3004u32 => (CAT2_OFF_00 + 2u32).to_i32(),
+        3003u32 => (CAT2_OFF_00 + 3u32).to_i32(),
+        3002u32 => (CAT2_OFF_00 + 4u32).to_i32(),
+        3010u32 => (CAT2_OFF_00 + 5u32).to_i32(),
+        3009u32 => (CAT2_OFF_00 + 6u32).to_i32(),
+        3008u32 => (CAT2_OFF_00 + 7u32).to_i32(),
+        2456u32 => (CAT2_OFF_00 + 8u32).to_i32(),
+        3007u32 => (CAT2_OFF_00 + 9u32).to_i32(),
+        3006u32 => (CAT2_OFF_00 + 10u32).to_i32(),
+        2357u32 => (CAT2_OFF_00 + 11u32).to_i32(),
+        3062u32 => (CAT2_OFF_00 + 12u32).to_i32(),
+        3941u32 => (CAT2_OFF_00 + 13u32).to_i32(),
+        98283u32 => (CAT2_OFF_00 + 14u32).to_i32(),
+        4733u32 => (CAT2_OFF_00 + 15u32).to_i32(),
+
+        // Family 1: Plates & Baseplates
+        3020u32 => (CAT2_OFF_01 + 0u32).to_i32(),
+        3024u32 => (CAT2_OFF_01 + 1u32).to_i32(),
+        3023u32 => (CAT2_OFF_01 + 2u32).to_i32(),
+        3022u32 => (CAT2_OFF_01 + 3u32).to_i32(),
+        3021u32 => (CAT2_OFF_01 + 4u32).to_i32(),
+        3710u32 => (CAT2_OFF_01 + 5u32).to_i32(),
+        3795u32 => (CAT2_OFF_01 + 6u32).to_i32(),
+        3034u32 => (CAT2_OFF_01 + 7u32).to_i32(),
+        3031u32 => (CAT2_OFF_01 + 8u32).to_i32(),
+        3032u32 => (CAT2_OFF_01 + 9u32).to_i32(),
+        3035u32 => (CAT2_OFF_01 + 10u32).to_i32(),
+        3036u32 => (CAT2_OFF_01 + 11u32).to_i32(),
+        3811u32 => (CAT2_OFF_01 + 12u32).to_i32(),
+        4186u32 => (CAT2_OFF_01 + 13u32).to_i32(),
+        15573u32 => (CAT2_OFF_01 + 14u32).to_i32(),
+        4073u32 => (CAT2_OFF_01 + 15u32).to_i32(),
+
+        // Family 2: Smooth Tiles & Road/Water Tiles
+        3069u32 => (CAT2_OFF_02 + 0u32).to_i32(),
+        3070u32 => (CAT2_OFF_02 + 1u32).to_i32(),
+        3068u32 => (CAT2_OFF_02 + 2u32).to_i32(),
+        2431u32 => (CAT2_OFF_02 + 3u32).to_i32(),
+        6636u32 => (CAT2_OFF_02 + 4u32).to_i32(),
+        87079u32 => (CAT2_OFF_02 + 5u32).to_i32(),
+        2412u32 => (CAT2_OFF_02 + 6u32).to_i32(),
+        98138u32 => (CAT2_OFF_02 + 7u32).to_i32(),
+        4162u32 => (CAT2_OFF_02 + 8u32).to_i32(),
+        69729u32 => (CAT2_OFF_02 + 9u32).to_i32(),
+
+        // Family 3: Slopes & Inverted Slopes
+        3040u32 => (CAT2_OFF_03 + 0u32).to_i32(),
+        3039u32 => (CAT2_OFF_03 + 1u32).to_i32(),
+        3038u32 => (CAT2_OFF_03 + 2u32).to_i32(),
+        3037u32 => (CAT2_OFF_03 + 3u32).to_i32(),
+        54200u32 => (CAT2_OFF_03 + 4u32).to_i32(),
+        3665u32 => (CAT2_OFF_03 + 5u32).to_i32(),
+        3660u32 => (CAT2_OFF_03 + 6u32).to_i32(),
+        11477u32 => (CAT2_OFF_03 + 7u32).to_i32(),
+        50950u32 => (CAT2_OFF_03 + 8u32).to_i32(),
+        4286u32 => (CAT2_OFF_03 + 9u32).to_i32(),
+
+        // Family 4: Wedges, Wings & Aero Surfaces
+        41770u32 => (CAT2_OFF_04 + 0u32).to_i32(),
+        41769u32 => (CAT2_OFF_04 + 1u32).to_i32(),
+        43723u32 => (CAT2_OFF_04 + 2u32).to_i32(),
+        43722u32 => (CAT2_OFF_04 + 3u32).to_i32(),
+        54384u32 => (CAT2_OFF_04 + 4u32).to_i32(),
+        54383u32 => (CAT2_OFF_04 + 5u32).to_i32(),
+        2340u32 => (CAT2_OFF_04 + 6u32).to_i32(),
+        47406u32 => (CAT2_OFF_04 + 7u32).to_i32(),
+
+        // Family 5: Arches, Domes, Cylinders & Cones
+        4490u32 => (CAT2_OFF_05 + 0u32).to_i32(),
+        3659u32 => (CAT2_OFF_05 + 1u32).to_i32(),
+        6182u32 => (CAT2_OFF_05 + 2u32).to_i32(),
+        6183u32 => (CAT2_OFF_05 + 3u32).to_i32(),
+        4589u32 => (CAT2_OFF_05 + 4u32).to_i32(),
+        3942u32 => (CAT2_OFF_05 + 5u32).to_i32(),
+        3943u32 => (CAT2_OFF_05 + 6u32).to_i32(),
+        30151u32 => (CAT2_OFF_05 + 7u32).to_i32(),
+
+        // Family 6: Windows, Doors, Frames & Glass Canopies
+        60592u32 => (CAT2_OFF_06 + 0u32).to_i32(),
+        60594u32 => (CAT2_OFF_06 + 1u32).to_i32(),
+        60601u32 => (CAT2_OFF_06 + 2u32).to_i32(),
+        60616u32 => (CAT2_OFF_06 + 3u32).to_i32(),
+        41883u32 => (CAT2_OFF_06 + 4u32).to_i32(),
+
+        // Family 7: Wheels, Tires, Axles, Treads & Bogies
+        6014u32 => (CAT2_OFF_07 + 0u32).to_i32(),
+        6015u32 => (CAT2_OFF_07 + 1u32).to_i32(),
+        55981u32 => (CAT2_OFF_07 + 2u32).to_i32(),
+        56145u32 => (CAT2_OFF_07 + 3u32).to_i32(),
+        44771u32 => (CAT2_OFF_07 + 4u32).to_i32(),
+        2878u32 => (CAT2_OFF_07 + 5u32).to_i32(),
+        3873u32 => (CAT2_OFF_07 + 6u32).to_i32(),
+
+        // Family 8: Technic Beams, Liftarms, Pins & Connectors
+        2780u32 => (CAT2_OFF_08 + 0u32).to_i32(),
+        3673u32 => (CAT2_OFF_08 + 1u32).to_i32(),
+        6558u32 => (CAT2_OFF_08 + 2u32).to_i32(),
+        3700u32 => (CAT2_OFF_08 + 3u32).to_i32(),
+        3701u32 => (CAT2_OFF_08 + 4u32).to_i32(),
+        3702u32 => (CAT2_OFF_08 + 5u32).to_i32(),
+        32524u32 => (CAT2_OFF_08 + 6u32).to_i32(),
+        32278u32 => (CAT2_OFF_08 + 7u32).to_i32(),
+        3705u32 => (CAT2_OFF_08 + 8u32).to_i32(),
+        3706u32 => (CAT2_OFF_08 + 9u32).to_i32(),
+        3707u32 => (CAT2_OFF_08 + 10u32).to_i32(),
+        3708u32 => (CAT2_OFF_08 + 11u32).to_i32(),
+        3713u32 => (CAT2_OFF_08 + 12u32).to_i32(),
+
+        // Family 9: Technic Gears, Racks, Differentials & Universal Joints
+        3647u32 => (CAT2_OFF_09 + 0u32).to_i32(),
+        32270u32 => (CAT2_OFF_09 + 1u32).to_i32(),
+        94925u32 => (CAT2_OFF_09 + 2u32).to_i32(),
+        32269u32 => (CAT2_OFF_09 + 3u32).to_i32(),
+        3648u32 => (CAT2_OFF_09 + 4u32).to_i32(),
+        3649u32 => (CAT2_OFF_09 + 5u32).to_i32(),
+        4716u32 => (CAT2_OFF_09 + 6u32).to_i32(),
+        3743u32 => (CAT2_OFF_09 + 7u32).to_i32(),
+        62821u32 => (CAT2_OFF_09 + 8u32).to_i32(),
+        61903u32 => (CAT2_OFF_09 + 9u32).to_i32(),
+
+        // Family 10: Cockpit Seats, Steering Wheels & Consoles
+        3829u32 => (CAT2_OFF_10 + 0u32).to_i32(),
+        4079u32 => (CAT2_OFF_10 + 1u32).to_i32(),
+        30031u32 => (CAT2_OFF_10 + 2u32).to_i32(),
+        4599u32 => (CAT2_OFF_10 + 3u32).to_i32(),
+
+        // Family 11: Propulsion
+        3480u32 => (CAT2_OFF_11 + 0u32).to_i32(),
+        4868u32 => (CAT2_OFF_11 + 1u32).to_i32(),
+        6228u32 => (CAT2_OFF_11 + 2u32).to_i32(),
+        30332u32 => (CAT2_OFF_11 + 3u32).to_i32(),
+        43121u32 => (CAT2_OFF_11 + 4u32).to_i32(),
+
+        // Family 12: Marine
+        2551u32 => (CAT2_OFF_12 + 0u32).to_i32(),
+        6051u32 => (CAT2_OFF_12 + 1u32).to_i32(),
+        6052u32 => (CAT2_OFF_12 + 2u32).to_i32(),
+        6053u32 => (CAT2_OFF_12 + 3u32).to_i32(),
+        2537u32 => (CAT2_OFF_12 + 4u32).to_i32(),
+        2564u32 => (CAT2_OFF_12 + 5u32).to_i32(),
+        2569u32 => (CAT2_OFF_12 + 6u32).to_i32(),
+
+        // Family 13: Hinges, Turntables, Ball-Joints & Clips
+        3937u32 => (CAT2_OFF_13 + 0u32).to_i32(),
+        3938u32 => (CAT2_OFF_13 + 1u32).to_i32(),
+        3680u32 => (CAT2_OFF_13 + 2u32).to_i32(),
+        3679u32 => (CAT2_OFF_13 + 3u32).to_i32(),
+        14417u32 => (CAT2_OFF_13 + 4u32).to_i32(),
+        14418u32 => (CAT2_OFF_13 + 5u32).to_i32(),
+        61252u32 => (CAT2_OFF_13 + 6u32).to_i32(),
+        48336u32 => (CAT2_OFF_13 + 7u32).to_i32(),
+
+        // Family 14: Minifigure Anatomy & Wardrobe
+        3626u32 => (CAT2_OFF_14 + 0u32).to_i32(),
+        973u32 => (CAT2_OFF_14 + 1u32).to_i32(),
+        3820u32 => (CAT2_OFF_14 + 2u32).to_i32(),
+        3815u32 => (CAT2_OFF_14 + 3u32).to_i32(),
+        3818u32 => (CAT2_OFF_14 + 4u32).to_i32(),
+        3819u32 => (CAT2_OFF_14 + 5u32).to_i32(),
+        2446u32 => (CAT2_OFF_14 + 6u32).to_i32(),
+        3901u32 => (CAT2_OFF_14 + 7u32).to_i32(),
+        2447u32 => (CAT2_OFF_14 + 8u32).to_i32(),
+        4736u32 => (CAT2_OFF_14 + 9u32).to_i32(),
+        522u32 => (CAT2_OFF_14 + 10u32).to_i32(),
+
+        // Family 15: Flora, Terrain & Nature
+        2435u32 => (CAT2_OFF_15 + 0u32).to_i32(),
+        2566u32 => (CAT2_OFF_15 + 1u32).to_i32(),
+        2423u32 => (CAT2_OFF_15 + 2u32).to_i32(),
+        3741u32 => (CAT2_OFF_15 + 3u32).to_i32(),
+        30293u32 => (CAT2_OFF_15 + 4u32).to_i32(),
+        52u32 => (CAT2_OFF_15 + 5u32).to_i32(),
+
+        // Family 16: Food, Props & Furniture
+        33051u32 => (CAT2_OFF_16 + 0u32).to_i32(),
+        33085u32 => (CAT2_OFF_16 + 1u32).to_i32(),
+        33125u32 => (CAT2_OFF_16 + 2u32).to_i32(),
+        3899u32 => (CAT2_OFF_16 + 3u32).to_i32(),
+        30150u32 => (CAT2_OFF_16 + 4u32).to_i32(),
+        2489u32 => (CAT2_OFF_16 + 5u32).to_i32(),
+        6020u32 => (CAT2_OFF_16 + 6u32).to_i32(),
+        3633u32 => (CAT2_OFF_16 + 7u32).to_i32(),
+        11062u32 => (CAT2_OFF_16 + 8u32).to_i32(),
+
+        // Family 17: Spacecraft, Sci-Fi & Station Modules
+        3960u32 => (CAT2_OFF_17 + 0u32).to_i32(),
+        44375u32 => (CAT2_OFF_17 + 1u32).to_i32(),
+        60474u32 => (CAT2_OFF_17 + 2u32).to_i32(),
+        2468u32 => (CAT2_OFF_17 + 3u32).to_i32(),
+
+        // Family 18: Action Gear, Tools & Play Blasters
+        4006u32 => (CAT2_OFF_18 + 0u32).to_i32(),
+        4522u32 => (CAT2_OFF_18 + 1u32).to_i32(),
+        3841u32 => (CAT2_OFF_18 + 2u32).to_i32(),
+        30192u32 => (CAT2_OFF_18 + 3u32).to_i32(),
+        64728u32 => (CAT2_OFF_18 + 4u32).to_i32(),
+        58247u32 => (CAT2_OFF_18 + 5u32).to_i32(),
+        3846u32 => (CAT2_OFF_18 + 6u32).to_i32(),
+        64567u32 => (CAT2_OFF_18 + 7u32).to_i32(),
+
+        // Family 19: Structural Architecture & Bridges
+        2580u32 => (CAT2_OFF_19 + 0u32).to_i32(),
+        2670u32 => (CAT2_OFF_19 + 1u32).to_i32(),
+        2671u32 => (CAT2_OFF_19 + 2u32).to_i32(),
+        4088u32 => (CAT2_OFF_19 + 3u32).to_i32(),
+        2513u32 => (CAT2_OFF_19 + 4u32).to_i32(),
+
+        _ => -1i32,
+    }
+    if canonical >= 0i32 {
+        return canonical
+    }
+    if ldraw_id >= CAT2_EXT_LDRAW_BASE && ldraw_id < CAT2_EXT_LDRAW_BASE + CAT2_TOTAL_PARTS {
+        let idx: u32 = ldraw_id - CAT2_EXT_LDRAW_BASE
+        let p: Cat2PartSpec = cat2_eval_part(idx)
+        if p.ldraw_id == ldraw_id {
+            return idx.to_i32()
+        }
+    }
+    -1i32
+}
+
+// Writes 16 fields:
+// [family_id, ldraw_id, studs_x, plates_y, studs_z, mm_x, mm_y, mm_z,
+//  mass_grams, role_id, top_studs, bottom_tubes, side_ports, technic_holes,
+//  material_id, flags]
+@budget(max_heap_allocs: 0)
+pub fn cat2_part_info_impl(part_idx: u32, mut out: [f64]) -> u32 {
+    if part_idx >= CAT2_TOTAL_PARTS || out.len() < 16u64 {
+        return 0u32
+    }
+    let p: Cat2PartSpec = cat2_eval_part(part_idx)
+    out[0u64] = p.family_id.to_f64()
+    out[1u64] = p.ldraw_id.to_f64()
+    out[2u64] = p.studs_x
+    out[3u64] = p.plates_y
+    out[4u64] = p.studs_z
+    out[5u64] = p.studs_x * CAT2_STUD_MM
+    out[6u64] = p.plates_y * CAT2_PLATE_MM
+    out[7u64] = p.studs_z * CAT2_STUD_MM
+    out[8u64] = p.mass_grams
+    out[9u64] = p.role_id.to_f64()
+    out[10u64] = p.top_studs.to_f64()
+    out[11u64] = p.bottom_tubes.to_f64()
+    out[12u64] = p.side_ports.to_f64()
+    out[13u64] = p.technic_holes.to_f64()
+    out[14u64] = p.material_id.to_f64()
+    out[15u64] = p.flags.to_f64()
+    1u32
+}
+
+// ----------------------------------------------------------------------------
+// 6. Fail-Closed Connection-Port Topology & Clutch Force Engine
+// ----------------------------------------------------------------------------
+
+@inline(always)
+priv fn cat2_part_has_port(p: Cat2PartSpec, port_kind: u32) -> bool {
+    match port_kind {
+        0u32 => p.top_studs > 0u32 || (p.flags & CAT2_FLAG_HAS_STUD) != 0u32,
+        1u32 => p.bottom_tubes > 0u32 || (p.flags & CAT2_FLAG_HAS_TUBE) != 0u32,
+        2u32 => (p.flags & CAT2_FLAG_HAS_SNOT) != 0u32,
+        3u32 => (p.flags & CAT2_FLAG_HAS_PIN_PEG) != 0u32,
+        4u32 => p.technic_holes > 0u32 || (p.flags & CAT2_FLAG_HAS_PIN_HOLE) != 0u32,
+        5u32 => (p.flags & CAT2_FLAG_HAS_AXLE_SHAFT) != 0u32,
+        6u32 => (p.flags & CAT2_FLAG_HAS_AXLE_HOLE) != 0u32,
+        7u32 => (p.flags & CAT2_FLAG_HAS_BALL) != 0u32,
+        8u32 => (p.flags & CAT2_FLAG_HAS_SOCKET) != 0u32,
+        9u32 => (p.flags & CAT2_FLAG_HAS_BAR) != 0u32,
+        10u32 => (p.flags & CAT2_FLAG_HAS_CLIP) != 0u32,
+        11u32 => (p.flags & CAT2_FLAG_HAS_HINGE) != 0u32,
+        12u32 => (p.flags & CAT2_FLAG_HAS_GEAR_TEETH) != 0u32,
+        13u32 => (p.flags & CAT2_FLAG_HAS_TIRE_GROOVE) != 0u32,
+        14u32 => (p.flags & CAT2_FLAG_MINIFIG_JOINT) != 0u32,
+        _ => false,
+    }
+}
+
+// Evaluates directional pair (lo_port <= hi_port) and returns clutch force in Newtons * 100.
+priv fn cat2_pair_clutch(pa: Cat2PartSpec, ka: u32, pb: Cat2PartSpec, kb: u32) -> u32 {
+    // 1) Standard stud <-> anti-stud tube clutch (~2.50 N ABS, 2.85 N PC)
+    if ka == CAT2_PORT_STUD && kb == CAT2_PORT_ANTISTUD {
+        if pa.material_id == CAT2_MAT_PC || pb.material_id == CAT2_MAT_PC {
+            return 285u32
+        }
+        return 250u32
+    }
+    // 2) SNOT side stud <-> anti-stud cavity (~2.40 N)
+    if ka == CAT2_PORT_ANTISTUD && kb == CAT2_PORT_SNOT_STUD {
+        return 240u32
+    }
+    // 3) Standard 4.8 mm stud <-> Technic 4.8 mm pinhole (~1.80 N)
+    if ka == CAT2_PORT_STUD && kb == CAT2_PORT_TECHNIC_HOLE {
+        return 180u32
+    }
+    // 4) Hollow stud <-> 3.18 mm bar (~1.60 N)
+    if ka == CAT2_PORT_STUD && kb == CAT2_PORT_BAR {
+        if (pa.flags & CAT2_FLAG_HOLLOW_STUD) != 0u32 {
+            return 160u32
+        }
+        return 0u32
+    }
+    // 5) Technic pin peg <-> Technic pinhole (3.20 N friction PA pin vs 1.40 N low-friction POM pin)
+    if ka == CAT2_PORT_PIN_PEG && kb == CAT2_PORT_TECHNIC_HOLE {
+        if pa.material_id == CAT2_MAT_PA {
+            return 320u32
+        }
+        return 140u32
+    }
+    // 6) Technic cross-axle shaft <-> cross-axle bore (~2.80 N)
+    if ka == CAT2_PORT_AXLE_SHAFT && kb == CAT2_PORT_AXLE_BORE {
+        return 280u32
+    }
+    // 7) Technic cross-axle shaft <-> round Technic pinhole (free-spinning bearing ~0.90 N)
+    if ka == CAT2_PORT_TECHNIC_HOLE && kb == CAT2_PORT_AXLE_SHAFT {
+        return 90u32
+    }
+    // 8) Mixel / Technic 5.9 mm ball <-> socket cup (~4.50 N)
+    if ka == CAT2_PORT_BALL && kb == CAT2_PORT_SOCKET {
+        return 450u32
+    }
+    // 9) 3.18 mm bar <-> C-clip / minifig C-claw hand (~3.00 N)
+    if ka == CAT2_PORT_BAR && kb == CAT2_PORT_CLIP {
+        return 300u32
+    }
+    // 10) Click hinge / turntable <-> hinge (~3.80 N)
+    if ka == CAT2_PORT_HINGE && kb == CAT2_PORT_HINGE {
+        return 380u32
+    }
+    // 11) Involute gear teeth <-> gear teeth / rack (~5.00 N torque coupling)
+    if ka == CAT2_PORT_GEAR_MESH && kb == CAT2_PORT_GEAR_MESH {
+        return 500u32
+    }
+    // 12) Wheel hub rim <-> rubber tire bead (~6.20 N; strictly one rigid hub + one rubber tire)
+    if ka == CAT2_PORT_WHEEL_RIM && kb == CAT2_PORT_WHEEL_RIM {
+        let a_tire: bool = (pa.flags & CAT2_FLAG_TIRE_RUBBER) != 0u32
+        let b_tire: bool = (pb.flags & CAT2_FLAG_TIRE_RUBBER) != 0u32
+        if a_tire != b_tire {
+            return 620u32
+        }
+        return 0u32
+    }
+    // 13) Minifigure neck/torso/wrist/hip snap joint (~3.60 N)
+    if ka == CAT2_PORT_MINIFIG_JOINT && kb == CAT2_PORT_MINIFIG_JOINT {
+        return 360u32
+    }
+    0u32
+}
+
+// Symmetric fail-closed port compatibility check returning clutch strength in Newtons * 100.
+@budget(max_heap_allocs: 0)
+pub fn cat2_port_compat_impl(part_a: u32, port_kind_a: u32, part_b: u32, port_kind_b: u32) -> u32 {
+    if part_a >= CAT2_TOTAL_PARTS || part_b >= CAT2_TOTAL_PARTS {
+        return 0u32
+    }
+    if port_kind_a > CAT2_PORT_MINIFIG_JOINT || port_kind_b > CAT2_PORT_MINIFIG_JOINT {
+        return 0u32
+    }
+    let pa: Cat2PartSpec = cat2_eval_part(part_a)
+    let pb: Cat2PartSpec = cat2_eval_part(part_b)
+    if !cat2_part_has_port(pa, port_kind_a) || !cat2_part_has_port(pb, port_kind_b) {
+        return 0u32
+    }
+    if port_kind_a <= port_kind_b {
+        cat2_pair_clutch(pa, port_kind_a, pb, port_kind_b)
+    } else {
+        cat2_pair_clutch(pb, port_kind_b, pa, port_kind_a)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 7. Exact Analytic SDF Geometry Core (10 Primitives, Stud Local Coordinates)
+// ----------------------------------------------------------------------------
+
+@inline(always)
+priv fn cat2_sdf_box(lx: f64, ly: f64, lz: f64, hx: f64, hy: f64, hz: f64) -> f64 {
+    let qx: f64 = std.f64.abs(lx) - hx
+    let qy: f64 = std.f64.abs(ly) - hy
+    let qz: f64 = std.f64.abs(lz) - hz
+    let ox: f64 = cat2_max(qx, 0.0)
+    let oy: f64 = cat2_max(qy, 0.0)
+    let oz: f64 = cat2_max(qz, 0.0)
+    let out_d: f64 = std.f64.sqrt(ox * ox + oy * oy + oz * oz)
+    let in_d: f64 = cat2_min(cat2_max(qx, cat2_max(qy, qz)), 0.0)
+    out_d + in_d
+}
+
+@inline(always)
+priv fn cat2_sdf_slope(
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    hx: f64,
+    hy: f64,
+    hz: f64,
+    angle_deg: f64,
+    inverted: bool,
+) -> f64 {
+    let ey: f64 = if inverted { -ly } else { ly }
+    let d_box: f64 = cat2_sdf_box(lx, ey, lz, hx, hy, hz)
+    let rad: f64 = cat2_clamp(angle_deg, 15.0, 80.0) * std.f64.PI / 180.0
+    let tan_a: f64 = std.f64.sin(rad) / std.f64.cos(rad)
+    let y_toe: f64 = -hy + cat2_min(0.15, 0.25 * hy)
+    let dy: f64 = hy - y_toe
+    let ideal_run: f64 = dy / tan_a
+    let run: f64 = cat2_clamp(ideal_run, 0.35 * (2.0 * hz), 0.90 * (2.0 * hz))
+    let z_top: f64 = hz - run
+    let dz: f64 = hz - z_top
+    let inv_len: f64 = 1.0 / std.f64.sqrt(dz * dz + dy * dy)
+    let ny: f64 = dz * inv_len
+    let nz: f64 = dy * inv_len
+    let d_plane: f64 = (ey - hy) * ny + (lz - z_top) * nz
+    cat2_max(d_box, d_plane)
+}
+
+@inline(always)
+priv fn cat2_sdf_wedge(
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    hx: f64,
+    hy: f64,
+    hz: f64,
+    side_sign: f64,
+) -> f64 {
+    let d_box: f64 = cat2_sdf_box(lx, ly, lz, hx, hy, hz)
+    let px: f64 = if side_sign < 0.0 { -lx } else { lx }
+    let dx: f64 = 0.80 * hx
+    let dz: f64 = 2.0 * hz
+    let inv_len: f64 = 1.0 / std.f64.sqrt(dx * dx + dz * dz)
+    let nx: f64 = dz * inv_len
+    let nz: f64 = dx * inv_len
+    let d_plane: f64 = (px - hx) * nx + (lz + hz) * nz
+    cat2_max(d_box, d_plane)
+}
+
+@inline(always)
+priv fn cat2_sdf_cylinder(
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    hx: f64,
+    hy: f64,
+    hz: f64,
+    axis_mode: f64,
+) -> f64 {
+    let dr: f64 = 0.0
+    let da: f64 = 0.0
+    if axis_mode > 0.5 && axis_mode < 1.5 {
+        // X-axis horizontal cylinder (wheels & tires)
+        let r: f64 = cat2_min(hy, hz)
+        dr = std.f64.sqrt(ly * ly + lz * lz) - r
+        da = std.f64.abs(lx) - hx
+    } else if axis_mode >= 1.5 {
+        // Z-axis horizontal cylinder (Technic pins, axles, jet nacelles, tools)
+        let r: f64 = cat2_min(hx, hy)
+        dr = std.f64.sqrt(lx * lx + ly * ly) - r
+        da = std.f64.abs(lz) - hz
+    } else {
+        // Y-axis vertical cylinder (round bricks, round tiles, barrels, masts, minifig heads)
+        let r: f64 = cat2_min(hx, hz)
+        dr = std.f64.sqrt(lx * lx + lz * lz) - r
+        da = std.f64.abs(ly) - hy
+    }
+    let ox: f64 = cat2_max(dr, 0.0)
+    let oy: f64 = cat2_max(da, 0.0)
+    std.f64.sqrt(ox * ox + oy * oy) + cat2_min(cat2_max(dr, da), 0.0)
+}
+
+@inline(always)
+priv fn cat2_sdf_cone(
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    hx: f64,
+    hy: f64,
+    hz: f64,
+    top_ratio: f64,
+) -> f64 {
+    let rb: f64 = cat2_min(hx, hz)
+    let rt: f64 = rb * cat2_clamp(top_ratio, 0.05, 0.95)
+    let qx: f64 = std.f64.sqrt(lx * lx + lz * lz)
+    let qy: f64 = ly
+    let k1x: f64 = rt
+    let k1y: f64 = hy
+    let k2x: f64 = rt - rb
+    let k2y: f64 = 2.0 * hy
+    let cax: f64 = qx - cat2_min(qx, if qy < 0.0 { rb } else { rt })
+    let cay: f64 = std.f64.abs(qy) - hy
+    let k2_dot: f64 = k2x * k2x + k2y * k2y
+    let t: f64 = cat2_clamp(((k1x - qx) * k2x + (k1y - qy) * k2y) / k2_dot, 0.0, 1.0)
+    let cbx: f64 = qx - k1x + k2x * t
+    let cby: f64 = qy - k1y + k2y * t
+    let s: f64 = if cbx < 0.0 && cay < 0.0 { -1.0 } else { 1.0 }
+    let ca2: f64 = cax * cax + cay * cay
+    let cb2: f64 = cbx * cbx + cby * cby
+    s * std.f64.sqrt(cat2_min(ca2, cb2))
+}
+
+@inline(always)
+priv fn cat2_sdf_arch(
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    hx: f64,
+    hy: f64,
+    hz: f64,
+    span_ratio: f64,
+) -> f64 {
+    let d_box: f64 = cat2_sdf_box(lx, ly, lz, hx, hy, hz)
+    let arch_r: f64 = hx * cat2_clamp(span_ratio, 0.45, 0.78)
+    let arch_top: f64 = hy * 0.55
+    let cy: f64 = arch_top - arch_r
+    let d_cut: f64 = if ly >= cy {
+        let dy: f64 = ly - cy
+        std.f64.sqrt(lx * lx + dy * dy) - arch_r
+    } else {
+        std.f64.abs(lx) - arch_r
+    }
+    cat2_max(d_box, -d_cut)
+}
+
+@inline(always)
+priv fn cat2_sdf_dome(lx: f64, ly: f64, lz: f64, hx: f64, hy: f64, hz: f64) -> f64 {
+    let rx: f64 = cat2_min(hx, hz)
+    let ry: f64 = 2.0 * hy
+    let py: f64 = ly + hy
+    let ex: f64 = lx / rx
+    let ey: f64 = py / ry
+    let ez: f64 = lz / rx
+    let k0: f64 = std.f64.sqrt(ex * ex + ey * ey + ez * ez)
+    let gx: f64 = ex / rx
+    let gy: f64 = ey / ry
+    let gz: f64 = ez / rx
+    let k1: f64 = std.f64.sqrt(gx * gx + gy * gy + gz * gz)
+    let d_ellip: f64 = if k1 > 1.0e-12 {
+        k0 * (k0 - 1.0) / k1
+    } else {
+        -cat2_min(rx, ry)
+    }
+    cat2_max(d_ellip, -py)
+}
+
+@inline(always)
+priv fn cat2_sdf_gear(
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    hx: f64,
+    hy: f64,
+    hz: f64,
+    teeth: f64,
+    bore_ratio: f64,
+) -> f64 {
+    let r_outer: f64 = cat2_min(hx, hz)
+    let amp: f64 = cat2_clamp(r_outer * 0.11, 0.05, 0.18)
+    let r_pitch: f64 = r_outer - amp
+    let r: f64 = std.f64.sqrt(lx * lx + lz * lz)
+    let theta: f64 = std.f64.atan2(lz, lx)
+    let r_tooth: f64 = r_pitch + amp * std.f64.cos(teeth * theta)
+    let dr: f64 = r - r_tooth
+    let da: f64 = std.f64.abs(ly) - hy
+    let ox: f64 = cat2_max(dr, 0.0)
+    let oy: f64 = cat2_max(da, 0.0)
+    let d_disk: f64 = std.f64.sqrt(ox * ox + oy * oy) + cat2_min(cat2_max(dr, da), 0.0)
+    let r_bore: f64 = cat2_min(0.24, r_pitch * cat2_clamp(bore_ratio, 0.12, 0.45))
+    let d_bore: f64 = r - r_bore
+    cat2_max(d_disk, -d_bore)
+}
+
+@inline(always)
+priv fn cat2_sdf_frame(
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    hx: f64,
+    hy: f64,
+    hz: f64,
+    wall_ratio: f64,
+) -> f64 {
+    let d_outer: f64 = cat2_sdf_box(lx, ly, lz, hx, hy, hz)
+    let wx: f64 = cat2_clamp(hx * wall_ratio, 0.08, 0.35)
+    let wy: f64 = cat2_clamp(hy * wall_ratio, 0.08, 0.35)
+    let d_hole: f64 = cat2_max(std.f64.abs(lx) - (hx - wx), std.f64.abs(ly) - (hy - wy))
+    cat2_max(d_outer, -d_hole)
+}
+
+@inline(always)
+priv fn cat2_sdf_capsule_beam(lx: f64, ly: f64, lz: f64, hx: f64, hy: f64, hz: f64) -> f64 {
+    let dr: f64 = 0.0
+    if hz >= hx {
+        let r: f64 = hx
+        let seg: f64 = cat2_max(hz - r, 0.0)
+        let cz: f64 = cat2_clamp(lz, -seg, seg)
+        let dz: f64 = lz - cz
+        dr = std.f64.sqrt(lx * lx + dz * dz) - r
+    } else {
+        let r: f64 = hz
+        let seg: f64 = cat2_max(hx - r, 0.0)
+        let cx: f64 = cat2_clamp(lx, -seg, seg)
+        let dx: f64 = lx - cx
+        dr = std.f64.sqrt(dx * dx + lz * lz) - r
+    }
+    let da: f64 = std.f64.abs(ly) - hy
+    let ox: f64 = cat2_max(dr, 0.0)
+    let oy: f64 = cat2_max(da, 0.0)
+    std.f64.sqrt(ox * ox + oy * oy) + cat2_min(cat2_max(dr, da), 0.0)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn cat2_sdf_impl(part_idx: u32, lx: f64, ly: f64, lz: f64) -> f64 {
+    if part_idx >= CAT2_TOTAL_PARTS
+        || !std.f64.is_finite(lx)
+        || !std.f64.is_finite(ly)
+        || !std.f64.is_finite(lz)
+    {
+        return 1.0e9
+    }
+    let p: Cat2PartSpec = cat2_eval_part(part_idx)
+    let hx: f64 = p.studs_x * 0.5
+    let hy: f64 = p.plates_y * (CAT2_PLATE_STUDS * 0.5)
+    let hz: f64 = p.studs_z * 0.5
+    match p.sdf_kind {
+        0u32 => cat2_sdf_box(lx, ly, lz, hx, hy, hz),
+        1u32 => cat2_sdf_slope(lx, ly, lz, hx, hy, hz, p.sdf_p0, false),
+        2u32 => cat2_sdf_slope(lx, ly, lz, hx, hy, hz, p.sdf_p0, true),
+        3u32 => cat2_sdf_wedge(lx, ly, lz, hx, hy, hz, p.sdf_p0),
+        4u32 => cat2_sdf_cylinder(lx, ly, lz, hx, hy, hz, p.sdf_p0),
+        5u32 => cat2_sdf_cone(lx, ly, lz, hx, hy, hz, p.sdf_p0),
+        6u32 => cat2_sdf_arch(lx, ly, lz, hx, hy, hz, p.sdf_p0),
+        7u32 => cat2_sdf_dome(lx, ly, lz, hx, hy, hz),
+        8u32 => cat2_sdf_gear(lx, ly, lz, hx, hy, hz, p.sdf_p0, p.sdf_p1),
+        9u32 => cat2_sdf_frame(lx, ly, lz, hx, hy, hz, p.sdf_p0),
+        _ => cat2_sdf_capsule_beam(lx, ly, lz, hx, hy, hz),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 8. Thin C-ABI `@export("eb_cat2_*")` Wrappers (Zero Heap Alloc)
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@export("eb_cat2_count")
+pub fn eb_cat2_count() -> u32 {
+    cat2_count_impl()
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_cat2_family_count")
+pub fn eb_cat2_family_count() -> u32 {
+    cat2_family_count_impl()
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_cat2_lookup_ldraw")
+pub fn eb_cat2_lookup_ldraw(ldraw_id: u32) -> i32 {
+    cat2_lookup_ldraw_impl(ldraw_id)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_cat2_part_info")
+pub fn eb_cat2_part_info(part_idx: u32, mut out: [f64]) -> u32 {
+    cat2_part_info_impl(part_idx, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_cat2_port_compat")
+pub fn eb_cat2_port_compat(part_a: u32, port_kind_a: u32, part_b: u32, port_kind_b: u32) -> u32 {
+    cat2_port_compat_impl(part_a, port_kind_a, part_b, port_kind_b)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_cat2_sdf")
+pub fn eb_cat2_sdf(part_idx: u32, lx: f64, ly: f64, lz: f64) -> f64 {
+    cat2_sdf_impl(part_idx, lx, ly, lz)
+}
+
+// ----------------------------------------------------------------------------
+// 9. Pure-Blood Verification Test Suite (VM & Native Release)
+// ----------------------------------------------------------------------------
+
+test "cat2 exact 3360 part count and 20 contiguous families" {
+    assert cat2_count_impl() == 3360u32
+    assert cat2_family_count_impl() == 20u32
+
+    let sum: u32 = 0u32
+    for fam in 0u32..20u32 {
+        let off: u32 = cat2_family_offset(fam)
+        let sz: u32 = cat2_family_size(fam)
+        assert off == sum
+        assert sz >= 70u32
+        sum += sz
+    }
+    assert sum == 3360u32
+}
+
+test "cat2 all 3360 parts have finite exact LDraw mm dimensions, positive mass, and bijective LDraw IDs" {
+    let out: [f64; 16] = [0.0; 16]
+    let fam_counts: [u32; 20] = [0u32; 20]
+
+    for idx in 0u32..3360u32 {
+        assert cat2_part_info_impl(idx, mut out) == 1u32
+        for w in 0u64..16u64 {
+            assert std.f64.is_finite(out[w])
+        }
+        let fam: u32 = out[0u64].to_u32()
+        assert fam < 20u32
+        fam_counts[fam.to_u64()] += 1u32
+
+        let sx: f64 = out[2u64]
+        let py: f64 = out[3u64]
+        let sz: f64 = out[4u64]
+        assert sx > 0.0 && py > 0.0 && sz > 0.0
+        assert std.f64.abs(out[5u64] - sx * 8.0) < 1.0e-12
+        assert std.f64.abs(out[6u64] - py * 3.2) < 1.0e-12
+        assert std.f64.abs(out[7u64] - sz * 8.0) < 1.0e-12
+        assert out[8u64] > 0.0 && out[8u64] < 1000.0
+        assert out[14u64] >= 0.0 && out[14u64] <= 6.0
+
+        // Bijective LDraw ID round-trip across ALL 3,360 parts
+        let ldraw_id: u32 = out[1u64].to_u32()
+        assert cat2_lookup_ldraw_impl(ldraw_id) == idx.to_i32()
+    }
+
+    for fam in 0u32..20u32 {
+        assert fam_counts[fam.to_u64()] == cat2_family_size(fam)
+    }
+}
+
+test "cat2 canonical bricks, plates, tiles, slopes and baseplates match exact LDraw specs" {
+    let out: [f64; 16] = [0.0; 16]
+
+    // 3001: 2x4 Standard Brick -> 16 x 9.6 x 32 mm, 8 studs, 3 tubes, 2.32 g
+    let idx_3001: i32 = cat2_lookup_ldraw_impl(3001u32)
+    assert idx_3001 == 0i32
+    assert cat2_part_info_impl(idx_3001.to_u32(), mut out) == 1u32
+    assert out[0u64] == 0.0 && out[1u64] == 3001.0
+    assert out[2u64] == 2.0 && out[3u64] == 3.0 && out[4u64] == 4.0
+    assert std.f64.abs(out[5u64] - 16.0) < 1.0e-12
+    assert std.f64.abs(out[6u64] - 9.6) < 1.0e-12
+    assert std.f64.abs(out[7u64] - 32.0) < 1.0e-12
+    assert out[10u64] == 8.0 && out[11u64] == 3.0
+
+    // 3005: 1x1 Standard Brick -> 8 x 9.6 x 8 mm
+    let idx_3005: i32 = cat2_lookup_ldraw_impl(3005u32)
+    assert idx_3005 >= 0i32
+    assert cat2_part_info_impl(idx_3005.to_u32(), mut out) == 1u32
+    assert out[2u64] == 1.0 && out[3u64] == 3.0 && out[4u64] == 1.0
+    assert std.f64.abs(out[5u64] - 8.0) < 1.0e-12 && std.f64.abs(out[6u64] - 9.6) < 1.0e-12
+
+    // 3020: 2x4 Plate -> 16 x 3.2 x 32 mm
+    let idx_3020: i32 = cat2_lookup_ldraw_impl(3020u32)
+    assert idx_3020 >= 0i32
+    assert cat2_part_info_impl(idx_3020.to_u32(), mut out) == 1u32
+    assert out[0u64] == 1.0 && out[2u64] == 2.0 && out[3u64] == 1.0 && out[4u64] == 4.0
+    assert std.f64.abs(out[6u64] - 3.2) < 1.0e-12
+
+    // 3069: 1x2 Smooth Tile -> 0 top studs, smooth slide role
+    let idx_3069: i32 = cat2_lookup_ldraw_impl(3069u32)
+    assert idx_3069 >= 0i32
+    assert cat2_part_info_impl(idx_3069.to_u32(), mut out) == 1u32
+    assert out[0u64] == 2.0 && out[10u64] == 0.0 && out[11u64] == 1.0
+    assert out[9u64].to_u32() == CAT2_ROLE_SMOOTH_SLIDE
+
+    // 3040: 45-deg Slope 1x2 -> 8 x 9.6 x 16 mm
+    let idx_3040: i32 = cat2_lookup_ldraw_impl(3040u32)
+    assert idx_3040 >= 0i32
+    assert cat2_part_info_impl(idx_3040.to_u32(), mut out) == 1u32
+    assert out[0u64] == 3.0 && out[2u64] == 1.0 && out[3u64] == 3.0 && out[4u64] == 2.0
+
+    // 4186: 48x48 Baseplate -> 384 x 1.6 x 384 mm, 2304 studs
+    let idx_4186: i32 = cat2_lookup_ldraw_impl(4186u32)
+    assert idx_4186 >= 0i32
+    assert cat2_part_info_impl(idx_4186.to_u32(), mut out) == 1u32
+    assert out[2u64] == 48.0 && out[4u64] == 48.0 && out[10u64] == 2304.0
+    assert out[9u64].to_u32() == CAT2_ROLE_BASEPLATE
+}
+
+test "cat2 canonical vehicle, cockpit, propulsion, marine and minifig LDraw parts resolve roles" {
+    let out: [f64; 16] = [0.0; 16]
+
+    // 3829 Steering Wheel -> CAT2_ROLE_STEERING_CTL
+    let i_steer: i32 = cat2_lookup_ldraw_impl(3829u32)
+    assert i_steer >= 0i32 && cat2_part_info_impl(i_steer.to_u32(), mut out) == 1u32
+    assert out[0u64].to_u32() == CAT2_FAM_COCKPIT_CTL && out[9u64].to_u32() == CAT2_ROLE_STEERING_CTL
+
+    // 4079 Seat -> CAT2_ROLE_SEAT
+    let i_seat: i32 = cat2_lookup_ldraw_impl(4079u32)
+    assert i_seat >= 0i32 && cat2_part_info_impl(i_seat.to_u32(), mut out) == 1u32
+    assert out[0u64].to_u32() == CAT2_FAM_COCKPIT_CTL && out[9u64].to_u32() == CAT2_ROLE_SEAT
+
+    // 3480 Propeller -> CAT2_ROLE_PROPELLER
+    let i_prop: i32 = cat2_lookup_ldraw_impl(3480u32)
+    assert i_prop >= 0i32 && cat2_part_info_impl(i_prop.to_u32(), mut out) == 1u32
+    assert out[0u64].to_u32() == CAT2_FAM_PROPULSION && out[9u64].to_u32() == CAT2_ROLE_PROPELLER
+
+    // 6014 Wheel & 6015 Tire -> CAT2_ROLE_WHEEL
+    let i_wheel: i32 = cat2_lookup_ldraw_impl(6014u32)
+    let i_tire: i32 = cat2_lookup_ldraw_impl(6015u32)
+    assert i_wheel >= 0i32 && i_tire >= 0i32
+    assert cat2_part_info_impl(i_wheel.to_u32(), mut out) == 1u32
+    assert out[0u64].to_u32() == CAT2_FAM_WHEEL_TIRE && out[9u64].to_u32() == CAT2_ROLE_WHEEL
+    assert cat2_part_info_impl(i_tire.to_u32(), mut out) == 1u32
+    assert out[14u64].to_u32() == CAT2_MAT_TPE
+
+    // 3626 Minifig Head, 973 Torso, 3820 C-Claw Hand -> CAT2_ROLE_MINIFIG_PART
+    let i_head: i32 = cat2_lookup_ldraw_impl(3626u32)
+    let i_torso: i32 = cat2_lookup_ldraw_impl(973u32)
+    let i_hand: i32 = cat2_lookup_ldraw_impl(3820u32)
+    assert i_head >= 0i32 && i_torso >= 0i32 && i_hand >= 0i32
+    assert cat2_part_info_impl(i_head.to_u32(), mut out) == 1u32 && out[9u64].to_u32() == CAT2_ROLE_MINIFIG_PART
+    assert cat2_part_info_impl(i_torso.to_u32(), mut out) == 1u32 && out[9u64].to_u32() == CAT2_ROLE_MINIFIG_PART
+    assert cat2_part_info_impl(i_hand.to_u32(), mut out) == 1u32 && out[9u64].to_u32() == CAT2_ROLE_MINIFIG_PART
+
+    // 3648 24T Gear & 3649 40T Gear -> CAT2_ROLE_TECHNIC_GEAR, POM material
+    let i_g24: i32 = cat2_lookup_ldraw_impl(3648u32)
+    let i_g40: i32 = cat2_lookup_ldraw_impl(3649u32)
+    assert i_g24 >= 0i32 && i_g40 >= 0i32
+    assert cat2_part_info_impl(i_g24.to_u32(), mut out) == 1u32
+    assert out[2u64] == 3.0 && out[9u64].to_u32() == CAT2_ROLE_TECHNIC_GEAR && out[14u64].to_u32() == CAT2_MAT_POM
+    assert cat2_part_info_impl(i_g40.to_u32(), mut out) == 1u32
+    assert out[2u64] == 5.0 && out[9u64].to_u32() == CAT2_ROLE_TECHNIC_GEAR && out[14u64].to_u32() == CAT2_MAT_POM
+}
+
+test "cat2 connection port compatibility returns exact symmetric clutch forces across all mechanical joints" {
+    let brick_2x4: u32 = cat2_lookup_ldraw_impl(3001u32).to_u32()
+    let plate_2x4: u32 = cat2_lookup_ldraw_impl(3020u32).to_u32()
+    let pin_fric: u32 = cat2_lookup_ldraw_impl(2780u32).to_u32()
+    let pin_free: u32 = cat2_lookup_ldraw_impl(3673u32).to_u32()
+    let beam_7l: u32 = cat2_lookup_ldraw_impl(32524u32).to_u32()
+    let axle_4l: u32 = cat2_lookup_ldraw_impl(3705u32).to_u32()
+    let gear_24: u32 = cat2_lookup_ldraw_impl(3648u32).to_u32()
+    let gear_40: u32 = cat2_lookup_ldraw_impl(3649u32).to_u32()
+    let ball_p: u32 = cat2_lookup_ldraw_impl(14417u32).to_u32()
+    let sock_p: u32 = cat2_lookup_ldraw_impl(14418u32).to_u32()
+    let hand_c: u32 = cat2_lookup_ldraw_impl(3820u32).to_u32()
+    let wrench: u32 = cat2_lookup_ldraw_impl(4006u32).to_u32()
+    let wheel: u32 = cat2_lookup_ldraw_impl(6014u32).to_u32()
+    let tire: u32 = cat2_lookup_ldraw_impl(6015u32).to_u32()
+    let head: u32 = cat2_lookup_ldraw_impl(3626u32).to_u32()
+    let torso: u32 = cat2_lookup_ldraw_impl(973u32).to_u32()
+
+    // Stud <-> anti-stud symmetric clutch == 250 (2.50 N)
+    let c_stud: u32 = cat2_port_compat_impl(brick_2x4, CAT2_PORT_STUD, plate_2x4, CAT2_PORT_ANTISTUD)
+    assert c_stud == 250u32
+    assert cat2_port_compat_impl(plate_2x4, CAT2_PORT_ANTISTUD, brick_2x4, CAT2_PORT_STUD) == c_stud
+
+    // Friction pin > frictionless pin in Technic beam pinhole
+    let c_fpin: u32 = cat2_port_compat_impl(pin_fric, CAT2_PORT_PIN_PEG, beam_7l, CAT2_PORT_TECHNIC_HOLE)
+    let c_lpin: u32 = cat2_port_compat_impl(pin_free, CAT2_PORT_PIN_PEG, beam_7l, CAT2_PORT_TECHNIC_HOLE)
+    assert c_fpin == 320u32 && c_lpin == 140u32 && c_fpin > c_lpin
+    assert cat2_port_compat_impl(beam_7l, CAT2_PORT_TECHNIC_HOLE, pin_fric, CAT2_PORT_PIN_PEG) == c_fpin
+
+    // Cross-axle -> gear bore, gear <-> gear mesh, ball <-> socket
+    assert cat2_port_compat_impl(axle_4l, CAT2_PORT_AXLE_SHAFT, gear_24, CAT2_PORT_AXLE_BORE) == 280u32
+    assert cat2_port_compat_impl(gear_24, CAT2_PORT_GEAR_MESH, gear_40, CAT2_PORT_GEAR_MESH) == 500u32
+    assert cat2_port_compat_impl(ball_p, CAT2_PORT_BALL, sock_p, CAT2_PORT_SOCKET) == 450u32
+    assert cat2_port_compat_impl(sock_p, CAT2_PORT_SOCKET, ball_p, CAT2_PORT_BALL) == 450u32
+
+    // Minifig C-claw hand gripping 3.18 mm wrench bar, wheel <-> rubber tire, head <-> torso
+    assert cat2_port_compat_impl(hand_c, CAT2_PORT_CLIP, wrench, CAT2_PORT_BAR) == 300u32
+    assert cat2_port_compat_impl(wheel, CAT2_PORT_WHEEL_RIM, tire, CAT2_PORT_WHEEL_RIM) == 620u32
+    assert cat2_port_compat_impl(head, CAT2_PORT_MINIFIG_JOINT, torso, CAT2_PORT_MINIFIG_JOINT) == 360u32
+}
+
+test "cat2 incompatible and absent connection ports strictly return zero" {
+    let brick_2x4: u32 = cat2_lookup_ldraw_impl(3001u32).to_u32()
+    let tile_1x2: u32 = cat2_lookup_ldraw_impl(3069u32).to_u32()
+    let ball_p: u32 = cat2_lookup_ldraw_impl(14417u32).to_u32()
+    let wheel: u32 = cat2_lookup_ldraw_impl(6014u32).to_u32()
+    let tire: u32 = cat2_lookup_ldraw_impl(6015u32).to_u32()
+
+    // Same-gender stud-stud, tube-tube, ball-ball, rim-rim, tire-tire -> 0
+    assert cat2_port_compat_impl(brick_2x4, CAT2_PORT_STUD, brick_2x4, CAT2_PORT_STUD) == 0u32
+    assert cat2_port_compat_impl(brick_2x4, CAT2_PORT_ANTISTUD, brick_2x4, CAT2_PORT_ANTISTUD) == 0u32
+    assert cat2_port_compat_impl(ball_p, CAT2_PORT_BALL, ball_p, CAT2_PORT_BALL) == 0u32
+    assert cat2_port_compat_impl(wheel, CAT2_PORT_WHEEL_RIM, wheel, CAT2_PORT_WHEEL_RIM) == 0u32
+    assert cat2_port_compat_impl(tire, CAT2_PORT_WHEEL_RIM, tire, CAT2_PORT_WHEEL_RIM) == 0u32
+
+    // Smooth tile has NO top studs -> cannot engage as STUD port!
+    assert cat2_port_compat_impl(tile_1x2, CAT2_PORT_STUD, brick_2x4, CAT2_PORT_ANTISTUD) == 0u32
+    // Standard brick has NO pin peg or ball -> 0
+    assert cat2_port_compat_impl(brick_2x4, CAT2_PORT_PIN_PEG, brick_2x4, CAT2_PORT_TECHNIC_HOLE) == 0u32
+    // Out-of-range part or port -> 0
+    assert cat2_port_compat_impl(9999u32, CAT2_PORT_STUD, brick_2x4, CAT2_PORT_ANTISTUD) == 0u32
+    assert cat2_port_compat_impl(brick_2x4, 99u32, brick_2x4, CAT2_PORT_ANTISTUD) == 0u32
+}
+
+test "cat2 analytic SDF for box brick, 45-deg slope, inverted slope and swept wing wedge" {
+    // 3001 Brick 2x4: hx=1.0, hy=0.6, hz=2.0
+    let b: u32 = cat2_lookup_ldraw_impl(3001u32).to_u32()
+    assert cat2_sdf_impl(b, 0.0, 0.0, 0.0) < -0.5
+    assert std.f64.abs(cat2_sdf_impl(b, 1.0, 0.0, 0.0)) < 1.0e-12
+    assert std.f64.abs(cat2_sdf_impl(b, 0.0, 0.6, 0.0)) < 1.0e-12
+    assert std.f64.abs(cat2_sdf_impl(b, 2.5, 0.0, 0.0) - 1.5) < 1.0e-12
+
+    // 3040 45-deg Slope 1x2: hx=0.5, hy=0.6, hz=1.0
+    let sl: u32 = cat2_lookup_ldraw_impl(3040u32).to_u32()
+    assert cat2_sdf_impl(sl, 0.0, -0.25, -0.35) < -0.1
+    assert std.f64.abs(cat2_sdf_impl(sl, 0.0, -0.6, 0.0)) < 1.0e-12
+    // Cut-away upper-front corner is strictly outside (> 0)!
+    assert cat2_sdf_impl(sl, 0.0, 0.55, 0.90) > 0.1
+    assert cat2_sdf_impl(sl, 0.0, 2.0, 0.0) > 1.0
+
+    // 3665 Inverted 45-deg Slope 1x2: lower-front is cut away, upper-back is solid!
+    let isl: u32 = cat2_lookup_ldraw_impl(3665u32).to_u32()
+    assert cat2_sdf_impl(isl, 0.0, 0.25, -0.35) < -0.1
+    assert cat2_sdf_impl(isl, 0.0, -0.55, 0.90) > 0.1
+
+    // 41769 Right Wedge Plate 2x4: hx=1.0, hy=0.2, hz=2.0
+    let wg: u32 = cat2_lookup_ldraw_impl(41769u32).to_u32()
+    assert cat2_sdf_impl(wg, 0.0, 0.0, 0.0) < -0.1
+    assert std.f64.abs(cat2_sdf_impl(wg, 0.0, 0.2, 0.0)) < 1.0e-12
+    // Front-right cut-away corner is strictly outside (> 0)!
+    assert cat2_sdf_impl(wg, 0.95, 0.0, 1.95) > 0.1
+}
+
+test "cat2 analytic SDF for cylinder, wheel, cone, dome and rounded capsule liftarm" {
+    // 3062 Round 1x1 Brick (Y-axis cylinder: r=0.5, hy=0.6)
+    let cyl: u32 = cat2_lookup_ldraw_impl(3062u32).to_u32()
+    assert cat2_sdf_impl(cyl, 0.0, 0.0, 0.0) < -0.45
+    assert std.f64.abs(cat2_sdf_impl(cyl, 0.5, 0.0, 0.0)) < 1.0e-12
+    assert std.f64.abs(cat2_sdf_impl(cyl, 0.0, 0.6, 0.0)) < 1.0e-12
+    assert cat2_sdf_impl(cyl, 0.45, 0.0, 0.45) > 0.1
+
+    // 6014 Wheel (X-axis cylinder: hx=0.75, hy=0.7, hz=0.75 -> r=0.7)
+    let whl: u32 = cat2_lookup_ldraw_impl(6014u32).to_u32()
+    assert cat2_sdf_impl(whl, 0.0, 0.0, 0.0) < -0.5
+    assert std.f64.abs(cat2_sdf_impl(whl, 0.0, 0.7, 0.0)) < 1.0e-12
+    assert cat2_sdf_impl(whl, 0.0, 1.5, 0.0) > 0.5
+
+    // 3942 Cone 2x2x2 (rb=1.0, rt=0.5, hy=1.2)
+    let cn: u32 = cat2_lookup_ldraw_impl(3942u32).to_u32()
+    assert cat2_sdf_impl(cn, 0.0, 0.0, 0.0) < -0.5
+    assert std.f64.abs(cat2_sdf_impl(cn, 0.0, -1.2, 0.0)) < 1.0e-12
+    assert std.f64.abs(cat2_sdf_impl(cn, 0.0, 1.2, 0.0)) < 1.0e-12
+    assert cat2_sdf_impl(cn, 0.9, 1.0, 0.0) > 0.1
+
+    // 30151 Dome 2x2x1.67 (rx=1.0, hy=1.0)
+    let dm: u32 = cat2_lookup_ldraw_impl(30151u32).to_u32()
+    assert cat2_sdf_impl(dm, 0.0, 0.0, 0.0) < -0.3
+    assert std.f64.abs(cat2_sdf_impl(dm, 0.0, 1.0, 0.0)) < 1.0e-12
+    assert std.f64.abs(cat2_sdf_impl(dm, 0.0, -1.0, 0.0)) < 1.0e-12
+    assert cat2_sdf_impl(dm, 1.5, 0.0, 0.0) > 0.4
+
+    // 32524 7L Technic Liftarm (capsule beam: hx=0.5, hy=0.5, hz=3.5)
+    let arm: u32 = cat2_lookup_ldraw_impl(32524u32).to_u32()
+    assert cat2_sdf_impl(arm, 0.0, 0.0, 0.0) < -0.4
+    assert std.f64.abs(cat2_sdf_impl(arm, 0.0, 0.0, 3.5)) < 1.0e-12
+    assert cat2_sdf_impl(arm, 0.45, 0.0, 3.45) > 0.05
+}
+
+test "cat2 analytic SDF for Vitruvian arch, window frame and toothed Technic gear" {
+    // 6183 Arch 6x6x1: hx=3.0, hy=1.2, hz=0.5 -> solid crown & pillars, open arch doorway!
+    let ar: u32 = cat2_lookup_ldraw_impl(6183u32).to_u32()
+    assert cat2_sdf_impl(ar, 0.0, 0.95, 0.0) < -0.1
+    assert cat2_sdf_impl(ar, -2.6, 0.0, 0.0) < -0.1
+    assert cat2_sdf_impl(ar, 2.6, 0.0, 0.0) < -0.1
+    assert std.f64.abs(cat2_sdf_impl(ar, 0.0, 1.2 * 0.55, 0.0)) < 1.0e-12
+    assert cat2_sdf_impl(ar, 0.0, -0.5, 0.0) > 0.5
+    assert cat2_sdf_impl(ar, 5.0, 0.0, 0.0) > 1.5
+
+    // 60594 Window Frame 4x9x1: solid frame rail < 0, open center window > 0
+    let wf: u32 = cat2_lookup_ldraw_impl(60594u32).to_u32()
+    assert cat2_sdf_impl(wf, 1.85, 0.0, 0.0) < -0.05
+    assert cat2_sdf_impl(wf, 0.0, 0.0, 0.0) > 0.5
+
+    // 3648 24-Tooth Gear: hx=1.5, hy=0.2, hz=1.5 -> solid gear web < 0, tooth tip == 0, center axle bore > 0!
+    let g24: u32 = cat2_lookup_ldraw_impl(3648u32).to_u32()
+    assert cat2_sdf_impl(g24, 0.75, 0.0, 0.0) < -0.1
+    assert std.f64.abs(cat2_sdf_impl(g24, 1.5, 0.0, 0.0)) < 1.0e-12
+    assert cat2_sdf_impl(g24, 0.0, 0.0, 0.0) > 0.1
+    assert cat2_sdf_impl(g24, 2.5, 0.0, 0.0) > 0.9
+}
+
+test "cat2 SDF is finite and positive far outside across all 20 families" {
+    for fam in 0u32..20u32 {
+        let off: u32 = cat2_family_offset(fam)
+        let sz: u32 = cat2_family_size(fam)
+        let p_first: u32 = off
+        let p_mid: u32 = off + sz / 2u32
+        let p_last: u32 = off + sz - 1u32
+
+        let d0: f64 = cat2_sdf_impl(p_first, 100.0, 0.0, 0.0)
+        let d1: f64 = cat2_sdf_impl(p_mid, 0.0, 100.0, 0.0)
+        let d2: f64 = cat2_sdf_impl(p_last, 0.0, 0.0, 100.0)
+        assert std.f64.is_finite(d0) && d0 > 10.0
+        assert std.f64.is_finite(d1) && d1 > 10.0
+        assert std.f64.is_finite(d2) && d2 > 10.0
+    }
+}
+
+test "cat2 fail-closed C-ABI exports reject invalid indices, short buffers, unknown LDraw IDs and NaNs" {
+    assert eb_cat2_count() == 3360u32
+    assert eb_cat2_family_count() == 20u32
+    assert eb_cat2_lookup_ldraw(3001u32) == 0i32
+    assert eb_cat2_lookup_ldraw(0u32) == -1i32
+    assert eb_cat2_lookup_ldraw(999999u32) == -1i32
+    assert eb_cat2_lookup_ldraw(CAT2_EXT_LDRAW_BASE + 0u32) == -1i32
+
+    let short8: [f64; 8] = [7.0; 8]
+    let out16: [f64; 16] = [0.0; 16]
+    assert eb_cat2_part_info(0u32, mut short8) == 0u32 && short8[0u64] == 7.0
+    assert eb_cat2_part_info(3360u32, mut out16) == 0u32
+    assert eb_cat2_part_info(0u32, mut out16) == 1u32 && out16[1u64] == 3001.0
+
+    let nan: f64 = 0.0 / 0.0
+    let inf: f64 = 1.0 / 0.0
+    assert eb_cat2_sdf(3360u32, 0.0, 0.0, 0.0) == 1.0e9
+    assert eb_cat2_sdf(0u32, nan, 0.0, 0.0) == 1.0e9
+    assert eb_cat2_sdf(0u32, 0.0, inf, 0.0) == 1.0e9
+    assert eb_cat2_port_compat(0u32, CAT2_PORT_STUD, 3360u32, CAT2_PORT_ANTISTUD) == 0u32
+}

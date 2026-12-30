@@ -1,0 +1,9 @@
+Package {
+    name: "everbrick_showcase"
+    version: "0.3.0"
+    entry: "everbrick_showcase.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "everbrick", source: .Path { path: ".." }, caps: [] }
+    ]
+}

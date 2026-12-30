@@ -1,2 +1,15 @@
 node_modules/
 .DS_Store
+engine/.blood/
+*.bak*
+*.mp4
+*.log
+gpu_blood/.b2-link-*
+gpu_blood/.v5/
+gpu_blood/everbrick_gpu
+gpu_blood/src/*.before-*
+brand/media/refs/
+brand/media/v53/
+brand/media/v60/
+brand/media/*.png
+brand/media/*.mp4

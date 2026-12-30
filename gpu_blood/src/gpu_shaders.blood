@@ -1,0 +1,3443 @@
+namespace everbrick_gpu
+
+// V6. The 90 Hz rigid solver and 240 Hz SWE advance independently of the
+// 15 Hz exposure. Quantize draw poses while retaining velocity and mass.
+// 11 compute kernels, 7 graphics stages and 3 post passes. No volume pass.
+
+pub struct CompiledShaders {
+    pub sync_clear: Vec<u8>
+    pub hash_insert: Vec<u8>
+    pub material_stress: Vec<u8>
+    pub phys_solve: Vec<u8>
+    pub chunk_integrate: Vec<u8>
+    pub loose_integrate: Vec<u8>
+    pub water_swe_a: Vec<u8>
+    pub water_swe_b: Vec<u8>
+    pub splash_step: Vec<u8>
+    pub draw_reset: Vec<u8>
+    pub draw_pack: Vec<u8>
+    pub post_bloom_extract: Vec<u8>
+    pub post_bloom_blur: Vec<u8>
+    pub post_ssao_tonemap: Vec<u8>
+    pub shadow_vert: Vec<u8>
+    pub sky_vert: Vec<u8>
+    pub sky_frag: Vec<u8>
+    pub opaque_vert: Vec<u8>
+    pub opaque_frag: Vec<u8>
+    pub trans_vert: Vec<u8>
+    pub trans_frag: Vec<u8>
+}
+
+priv fn join2(a: str, b: str) -> str {
+    let out: str = a.clone()
+    out.push(b)
+    out
+}
+
+priv fn glsl_common_header() -> str {
+    r#"#version 450
+#define MAX_BRICKS 250000u
+#define MAX_CHUNKS 4096u
+#define HASH_SIZE 524288u
+#define HASH_MASK 524287u
+#define CELL_SIZE 2.2
+#define WATER_N 240
+#define WATER_CELLS 57600u
+#define OUTER_OCEAN_CNT 12000u
+#define FX_CELLS 440000u
+#define MAX_SPLASH 49152u
+
+#define CHUNK_STATIC     0u
+#define CHUNK_DYNAMIC    1u
+#define CHUNK_SLEEPING   2u
+#define CHUNK_PROJECTILE 3u
+#define CHUNK_WELDED     4u
+
+#define CID_STATIC_WORLD 0u
+#define CID_PROJECTILE   1u
+#define CID_TOWER1_SUPER 2u
+
+// Real Physical Materials (packed in BrickBody.col_flags_chunk.y bits 8..11 & ChunkBody.meta.w bits 16..19)
+#define MAT_TOMATO      0u
+#define MAT_GLASS       1u
+#define MAT_WOOD        2u
+#define MAT_LEGO_ABS    3u
+#define MAT_CONCRETE    4u
+#define MAT_STEEL       5u
+#define MAT_CHONDRITE   6u
+#define MAT_CNT_ORBITAL 7u
+
+// Unified 3D PBR LEGO Physical Particle Types (SplashStud.col_shape.z)
+#define PTYPE_WATER_SPLASH 0u
+#define PTYPE_FIRE_SMOKE   1u
+#define PTYPE_SHOCKWAVE    2u
+#define PTYPE_TOMATO_PULP  3u
+#define PTYPE_GLASS_SHARD  4u
+
+struct BrickBody {
+    vec4 pos_invmass;
+    vec4 vel_rest;
+    vec4 quat;
+    vec4 angvel_fric;
+    vec4 half_shape;
+    vec4 local_pos_break;
+    uvec4 col_flags_chunk; // x=rgba8, y=flags|(mat<<8)|(dmg<<12), z=chunk_id, w=bld_id
+};
+
+struct ChunkBody {
+    vec4 pos_invmass;
+    vec4 vel_rest;
+    vec4 quat;
+    vec4 angvel_fric;
+    vec4 inv_inertia_rad;
+    vec4 half_mass;
+    vec4 local_in_parent;
+    uvec4 meta; // x=state, y=parent, z=sleep, w=bld_id|(mat<<16)
+};
+
+struct ChunkAccum {
+    int dpos_x;
+    int dpos_y;
+    int dpos_z;
+    int contact_cnt;
+    int imp_x;
+    int imp_y;
+    int imp_z;
+    int max_impact_mag;
+    int torq_x;
+    int torq_y;
+    int torq_z;
+    int support_hit;
+    int buoy_y;
+    int drag_cnt;
+    int sub_bricks;
+    int break_trigger;
+};
+
+struct SplashStud {
+    vec4 pos_life;
+    vec4 vel_scale;
+    vec4 rot_ang;    // xyz=euler, w=spin OR temp_K (for PTYPE_FIRE_SMOKE)
+    uvec4 col_shape; // rgba8, shape, type, initial life bits for fire
+};
+
+struct RenderInst {
+    vec4 pos_scale;
+    vec4 quat;
+    vec4 half_mat;
+    uvec4 col_flags; // x=rgba8, y=flags|(mat<<8)|(dmg<<12)|(shape<<16), z=inst_seed, w=temp_bits
+};
+
+struct DrawCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 0) uniform FrameUBO {
+    mat4 view_proj;
+    mat4 inv_view_proj;
+    mat4 light_vp;
+    vec4 cam_pos_time;
+    vec4 sun_dir_int;
+    vec4 sim_params;          // dt, frame, bench_mode, static_count
+    vec4 water_params;        // WATER_MIN_X, WATER_MIN_Z, WATER_PITCH, has_waterfall
+    uvec4 counts;             // n_bricks, n_chunks, scene_mode, shadow_res
+    vec4 asteroid_vel_launch; // vx, vy, vz, launch_frame
+    vec4 impact_cfg;          // shock_energy, shock_speed, tsunami_strength, crater_radius
+    vec4 post_params;         // render_w, render_h, ssao_strength, bloom_strength
+} ubo;
+
+layout(std430, set = 0, binding = 1) buffer BricksInBuf { BrickBody bricks_in[]; };
+layout(std430, set = 0, binding = 2) buffer BricksOutBuf { BrickBody bricks_out[]; };
+layout(std430, set = 0, binding = 3) buffer HashHeadBuf { uint hash_head[]; };
+layout(std430, set = 0, binding = 4) buffer HashNextBuf { uint hash_next[]; };
+layout(std430, set = 0, binding = 5) buffer WaterStateBuf { vec4 water_state[]; }; // (h, hu, hv, foam)
+layout(std430, set = 0, binding = 6) buffer WaterImpBuf { int water_imp[]; };      // exact mass delta * 100
+layout(std430, set = 0, binding = 7) buffer WaterAuxBuf { vec4 water_aux[]; }; // held (depth, top plate, downhill, foam start)
+layout(std430, set = 0, binding = 8) buffer SplashBuf { SplashStud splashes[]; };
+layout(std430, set = 0, binding = 9) buffer StaticBuf { RenderInst statics[]; };
+layout(std430, set = 0, binding = 10) buffer RenderInstBuf { RenderInst render_inst[]; };
+layout(std430, set = 0, binding = 11) buffer DrawCmdBuf { DrawCmd draw_cmds[]; };
+layout(std430, set = 0, binding = 12) buffer StatsBuf { uint stats[]; };
+layout(std430, set = 0, binding = 13) buffer ChunksBuf { ChunkBody chunks[]; };
+layout(std430, set = 0, binding = 14) buffer ChunkAccumBuf { ChunkAccum caccum[]; };
+layout(std430, set = 0, binding = 15) buffer WaterNextBuf { vec4 water_next[]; };
+layout(std430, set = 0, binding = 16) buffer WaterObsBuf { uint water_obs[]; };
+
+uint hash_cell(ivec3 c) {
+    uint h = uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u;
+    h ^= h >> 16u;
+    return h & HASH_MASK;
+}
+
+vec3 qrot(vec4 q, vec3 v) {
+    vec3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+vec3 qrot_inv(vec4 q, vec3 v) {
+    vec3 t = 2.0 * cross(-q.xyz, v);
+    return v + q.w * t + cross(-q.xyz, t);
+}
+
+vec4 qmul(vec4 a, vec4 b) {
+    return vec4(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    );
+}
+
+vec4 quat_from_yaw(float yaw) {
+    float h = yaw * 0.5;
+    return vec4(0.0, sin(h), 0.0, cos(h));
+}
+
+vec4 quat_from_euler(vec3 e) {
+    vec3 h = e * 0.5;
+    vec3 c = cos(h);
+    vec3 s = sin(h);
+    return normalize(vec4(
+        s.x * c.y * c.z - c.x * s.y * s.z,
+        c.x * s.y * c.z + s.x * c.y * s.z,
+        c.x * c.y * s.z - s.x * s.y * c.z,
+        c.x * c.y * c.z + s.x * s.y * s.z
+    ));
+}
+
+uint resolve_root_chunk(uint cid) {
+    if (cid >= MAX_CHUNKS) return 0u;
+    uint st = chunks[cid].meta.x;
+    if (st == CHUNK_WELDED) {
+        uint par = chunks[cid].meta.y;
+        return (par < MAX_CHUNKS) ? par : cid;
+    }
+    return cid;
+}
+
+// Only the off-domain physical sampler uses this wave. It never moves a mesh.
+float gerstner_wave(float x, float z, float t) {
+    float w = 0.0;
+    w += sin(x * 0.11 + z * 0.09 - t * 2.1) * 0.62;
+    w += sin(x * -0.16 + z * 0.21 - t * 2.8 + 1.2) * 0.40;
+    w += sin(x * 0.29 - z * 0.24 - t * 3.8 + 2.6) * 0.24;
+    w += cos(x * 0.45 + z * 0.39 - t * 4.9) * 0.12;
+    float crest = max(0.0, sin(x * 0.11 + z * 0.09 - t * 2.1));
+    w += crest * crest * 0.32;
+    return w;
+}
+
+// Event records are published between dispatches. Distances are studs, time is film seconds.
+float blastAge() { return stats[24] == 0u ? -1.0 : ubo.cam_pos_time.w - uintBitsToFloat(stats[28]); }
+vec2 blastXZ() { return vec2(uintBitsToFloat(stats[25]), uintBitsToFloat(stats[27])); }
+float ironAge() { return stats[45] == 0u ? -1.0 : ubo.cam_pos_time.w - uintBitsToFloat(stats[46]); }
+vec2 ironXZ() { return vec2(uintBitsToFloat(stats[47]), uintBitsToFloat(stats[48])); }
+float ironSpeed() { return uintBitsToFloat(stats[49]); }
+
+// Modified Friedlander pulse. Model-scale peak load in kPa, including a short
+// negative phase. The shock ring uses the same physical speed.
+float friedlander(float r) {
+    float lag = blastAge() - r / ubo.impact_cfg.y;
+    if (lag < 0.0) return 0.0;
+    float u = lag / (0.32 + r * 0.0016);
+    return ubo.impact_cfg.x / (r*r + 625.0) * (1.0-u) * exp(-2.1*u);
+}
+float seismic(float r) {
+    float lag = blastAge() - r / 102.0;
+    return lag < 0.0 ? 0.0 : 2.4 * sin(18.0*lag) * exp(-3.2*lag-r/180.0);
+}
+float groundDelta(vec2 p) {
+    if (stats[24] == 0u) return 0.0;
+    float r = length(p - blastXZ());
+    float x = r / ubo.impact_cfg.w;
+    float release = smoothstep(0.0,0.24,blastAge()-r/158.0);
+    float cut = floor(14.0*max(1.0-x*x,0.0)*release)*1.2;
+    float rim = floor(5.0*max(0.0,1.0-abs(x-1.0)*7.0)*release)*1.2;
+    return rim - cut + seismic(r);
+}
+// Excavation starts when the bolide strikes. The submerged iron initially
+// occupies the pit, so its new volume opens to the fluid only on rebound.
+float pitDepth(vec2 p) {
+    if (ironAge()<0.0) return 0.0;
+    float penetration=ironSpeed()*(ironAge()+ubo.sim_params.x);
+    return min(72.0,penetration*1.14)*(1.0-smoothstep(36.0,52.0,distance(p,ironXZ())));
+}
+float terrain_height(float x, float z) {
+    uint smode = ubo.counts.z;
+    if (smode == 1u) {
+        float h = -10.0;
+        if (z > 8.0 && abs(x) < 220.0) {
+            float t = clamp((z - 8.0) / 10.0, 0.0, 1.0);
+            h = -10.0 + 10.6 * t * t;
+        }
+        if (abs(x) < 210.0) {
+            if (z >= 18.0 && z < 21.0) h = max(h, 2.4);
+            else if (z >= 21.0 && z < 24.0) h = max(h, 4.4);
+            else if (z >= 24.0 && z < 185.0) h = max(h, 6.0);
+            else if (z >= 185.0 && z < 280.0) h = max(h, 10.8);
+        }
+        if (x >= -118.0 && x <= -86.0 && z >= -16.0 && z <= 24.0) {
+            h = max(h, 4.4);
+        }
+        if (x >= 50.0 && x <= 82.0 && z >= -8.0 && z <= 24.0) {
+            h = max(h, 4.8);
+        }
+        float hdx = x - 144.0;
+        float hdz = z + 8.0;
+        float hd = sqrt(hdx * hdx + hdz * hdz);
+        if (hd < 28.0) {
+            float plateau = (hd < 13.0) ? 14.0 : (floor(((28.0 - hd) / 15.0) * 7.0) * 2.0);
+            h = max(h, plateau);
+        }
+        if (z >= 18.0) h += groundDelta(vec2(x,z));
+        else h-=pitDepth(vec2(x,z));
+        return h;
+    }
+    float h = -8.4;
+    if (z > 10.0 && x > -52.0 && x < 112.0) {
+        float t = clamp((z - 10.0) / 10.0, 0.0, 1.0);
+        h = mix(-8.4, 0.4, t * t);
+    }
+    if (x > -44.0 && x < 102.0) {
+        if (z >= 20.0 && z < 23.0) h = max(h, 2.4);
+        else if (z >= 23.0 && z < 26.0) h = max(h, 4.4);
+        else if (z >= 26.0 && z < 56.0) h = max(h, 6.0);
+        else if (z >= 56.0 && z < 110.0) h = max(h, 10.8);
+    }
+    return h;
+}
+
+float hydraulicBed(vec2 p) {
+    float h=terrain_height(p.x,p.y);
+    if (p.y<18.0 && ironAge()>=0.0) h+=pitDepth(p)*(1.0-smoothstep(2.45,3.8,ironAge()));
+    return h;
+}
+
+vec2 swe_vel(float h, float hu, float hv) {
+    float eps = 0.05;
+    float h2 = h * h;
+    float denom = h2 + max(h2, eps * eps);
+    vec2 v = vec2(hu, hv) * (2.0 * h / denom);
+    float s = length(v);
+    return (s > 78.0) ? (v * (78.0 / s)) : v;
+}
+
+// Returns vec4(water_surface_eta, water_depth_h, u_water, v_water) directly from mass-conserving Wet/Dry SWE!
+vec4 sample_swe(float x, float z) {
+    float wmin_x = ubo.water_params.x;
+    float wmin_z = ubo.water_params.y;
+    float wpitch = ubo.water_params.z;
+    int gx = int(floor((x - wmin_x) / wpitch));
+    int gz = int(floor((z - wmin_z) / wpitch));
+    float zb = hydraulicBed(vec2(x,z));
+    if (gx < 0 || gz < 0 || gx >= WATER_N || gz >= WATER_N) {
+        float g = (zb < 0.0) ? gerstner_wave(x, z, ubo.cam_pos_time.w) : zb;
+        return vec4(g, max(g - zb, 0.0), 0.0, 0.0);
+    }
+    vec4 ws = water_state[gz * WATER_N + gx];
+    float h = max(ws.x, 0.0);
+    vec2 v = swe_vel(h, ws.y, ws.z);
+    float eta = zb + h;
+    return vec4(eta, h, v.x, v.y);
+}
+
+float sample_water_h(float x, float z) {
+    return sample_swe(x, z).x;
+}
+
+uint pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand01(uint seed) {
+    return float(pcg_hash(seed) & 0x00FFFFFFu) / 16777215.0;
+}
+
+// Mold grain, roof texture and the exposed crater surface.
+float hash31(vec3 p) {
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float vnoise3(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+    float nx00 = mix(n000, n100, u.x);
+    float nx10 = mix(n010, n110, u.x);
+    float nx01 = mix(n001, n101, u.x);
+    float nx11 = mix(n011, n111, u.x);
+    float nxy0 = mix(nx00, nx10, u.y);
+    float nxy1 = mix(nx01, nx11, u.y);
+    return mix(nxy0, nxy1, u.z);
+}
+
+float fbm3(vec3 p) {
+    float v = 0.0;
+    float a = 0.54;
+    for (int k = 0; k < 3; k++) {
+        v += a * vnoise3(p);
+        p = p * 2.03 + vec3(13.7, 7.1, 19.3);
+        a *= 0.5;
+    }
+    return v;
+}
+
+// Film time comes from the integer frame, never a rounded float seconds clock.
+uint filmTick() { return uint(ubo.sim_params.y) / 2u; }
+float filmAge(uint flag, uint timeWord) {
+    if (stats[flag] == 0u) return -1.0;
+    int frames = int(2u * filmTick()) - int(round(30.0 * uintBitsToFloat(stats[timeWord])));
+    return frames < 0 ? -1.0 : float(frames / 2) / 15.0;
+}
+vec3 studGrid(vec3 p) {
+    return vec3(round(p.x), round(p.y / 0.4) * 0.4, round(p.z));
+}
+float stormX() { return float(filmTick()) - 129.0; }
+// Start beneath the east cloud shelf, outside the widest funnel turn.
+float boltX() { return stormX() + 26.0; }
+bool boltLive() {
+    uint t = filmTick();
+    return (t >= 93u && t <= 95u) || t == 99u || (t >= 126u && t <= 128u)
+        || t == 152u || t == 153u;
+}
+const uint YELLOW = 0xFFFAC80Au;
+const uint DBG = 0xFF646973u;
+const uint LBG = 0xFFA0A5A9u;
+const uint WHITE = 0xFFF4F4F4u;
+const uint CLEAR = 0x20ECF8FFu;
+const uint BLUE = 0xFF0055BFu;
+const uint ICE = 0xBBAEEFECu;
+"#
+}
+
+priv fn glsl_solver_header() -> str {
+    join2(glsl_common_header(), r#"
+layout(push_constant) uniform SolverStep { uint phase; } stepPc;
+// Reserve independent cursors for fragments, embers and water. A shower
+// of breaking windows must never recycle a cooling ember mid-exposure.
+void ignite(vec3 p, vec3 v, float life, float kelvin, uint seed) {
+    uint slot = 20480u + atomicAdd(stats[62], 1u) % 12288u;
+    if (splashes[slot].pos_life.w > 0.0) return;
+    splashes[slot].pos_life = vec4(p, life);
+    splashes[slot].vel_scale = vec4(v, 1.0);
+    splashes[slot].rot_ang = vec4(0.0, 0.0, 0.0, kelvin);
+    splashes[slot].col_shape = uvec4(YELLOW, (seed & 3u) == 0u ? 10u : 9u,
+                                     PTYPE_FIRE_SMOKE, floatBitsToUint(life));
+}
+
+const uint AUDIT = 7u;
+const uint POSE = MAX_CHUNKS;
+// Hierarchical hash. Each OBB belongs to just one level. Expand the first
+// iteration by the actual previous-to-predicted translation for swept SAT.
+mat3 boxBasis(vec4 q) {
+    return mat3(qrot(q,vec3(1,0,0)),qrot(q,vec3(0,1,0)),qrot(q,vec3(0,0,1)));
+}
+vec3 worldExtent(mat3 a,vec3 h) {
+    return abs(a[0])*h.x+abs(a[1])*h.y+abs(a[2])*h.z;
+}
+float largest(vec3 v) { return max(v.x,max(v.y,v.z)); }
+float reach(int level) { return level==0 ? 1.25 : (level==1 ? 3.75 : 16.0); }
+uint gridKey(ivec3 cell,int level) {
+    uvec3 k=uvec3(cell)&uvec3(1023u);
+    return k.x | (k.y<<10u) | (k.z<<20u) | (uint(level)<<30u);
+}
+uint gridHash(ivec3 cell,int level) { return hash_cell(cell) ^ (uint(level)*112813u); }
+vec3 travel(uint i,vec3 p) {
+    return stepPc.phase==1u ? p-bricks_out[MAX_BRICKS+i].pos_invmass.xyz : vec3(0.0);
+}
+"#)
+}
+
+// PASS 1: Clear spatial hash + chunk accumulators + water obstacle mask + sync rigid transforms + 0-drift audit!
+priv fn glsl_sync_clear() -> str {
+    join2(glsl_solver_header(), r#"
+layout(local_size_x = 256) in;
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint n_bricks = ubo.counts.x;
+    uint n_chunks = ubo.counts.y;
+    if (id < HASH_SIZE) {
+        hash_head[id] = 0xFFFFFFFFu;
+    }
+    if (id < WATER_CELLS) {
+        water_obs[id] = 0u;
+    }
+    if (id < n_chunks) {
+        // Check pitch separations, tangential speed and idler half-tooth phase.
+        if (id==19u && ubo.counts.y>20u && stepPc.phase==AUDIT && stats[55]==0u) {
+            ChunkBody a=chunks[18], b=chunks[19], c=chunks[20];
+            vec3 spin=vec3(a.angvel_fric.z,b.angvel_fric.z,c.angvel_fric.z);
+            vec3 theta=2.0*atan(vec3(a.quat.z,b.quat.z,c.quat.z),vec3(a.quat.w,b.quat.w,c.quat.w));
+            if ((a.meta.w&65535u)==810u && (b.meta.w&65535u)==811u && (c.meta.w&65535u)==812u &&
+                abs(distance(a.pos_invmass.xyz,b.pos_invmass.xyz)-2.0)<0.001 &&
+                abs(distance(b.pos_invmass.xyz,c.pos_invmass.xyz)-4.0)<0.001 &&
+                abs(spin.x)>0.1 && abs(spin.x+3.0*spin.y)<0.001 && abs(3.0*spin.y+5.0*spin.z)<0.001 &&
+                cos(8.0*theta.x+24.0*theta.y)<-0.999 && cos(24.0*theta.y+40.0*theta.z)<-0.999)
+                atomicMax(stats[44],3u);
+        }
+        chunks[POSE+id] = chunks[id];
+        caccum[id].dpos_x = 0;
+        caccum[id].dpos_y = 0;
+        caccum[id].dpos_z = 0;
+        caccum[id].contact_cnt = 0;
+        caccum[id].imp_x = 0;
+        caccum[id].imp_y = 0;
+        caccum[id].imp_z = 0;
+        caccum[id].max_impact_mag = 0;
+        caccum[id].torq_x = 0;
+        caccum[id].torq_y = 0;
+        caccum[id].torq_z = 0;
+        caccum[id].support_hit = 0;
+        caccum[id].buoy_y = 0;
+        caccum[id].drag_cnt = 0;
+        caccum[id].sub_bricks = 0;
+        caccum[id].break_trigger = 0;
+    }
+    if (id < n_bricks) {
+        BrickBody b = bricks_in[id];
+        uint flags = b.col_flags_chunk.y;
+        bool is_loose = (flags & 2u) != 0u;
+        if (!is_loose) {
+            uint cid = b.col_flags_chunk.z;
+            uint root = resolve_root_chunk(cid);
+            ChunkBody rc = chunks[root];
+            uint rst = rc.meta.x;
+            uint bid = b.col_flags_chunk.w;
+            bool drive = bid>=810u && bid<=815u;
+            bool bending = bid==96u && stats[24]!=0u;
+            vec3 offset = (chunks[cid].meta.x == CHUNK_WELDED) ? chunks[cid].local_in_parent.xyz : vec3(0);
+            vec3 loc = b.local_pos_break.xyz;
+            if (rst == CHUNK_STATIC && !drive && !bending && rc.meta.z==0u) {
+                if (stepPc.phase==0u) {
+                    vec3 expected = (rc.pos_invmass.xyz + offset) + loc;
+                    float drift = length(b.pos_invmass.xyz - expected);
+                    atomicMax(stats[22],uint(round(drift*1000000.0)));
+                    atomicAdd(stats[18],1u);
+                }
+            } else {
+                vec4 localQ=vec4(0,0,0,1);
+                int shape=int(b.half_shape.w+0.5);
+                if (bid==800u && rst!=CHUNK_STATIC && shape>=14 && shape<=16) {
+                    float swing=sign(loc.x)*min(0.68,0.14*length(rc.angvel_fric.xyz))*sin(8.0*ubo.cam_pos_time.w+float(root));
+                    vec3 pivot=vec3(loc.x,shape==16 ? -1.10 : 0.65,0);
+                    localQ=quat_from_euler(vec3(shape==16 ? -swing : swing,0,0));
+                    loc=pivot+qrot(localQ,loc-pivot);
+                }
+                vec3 r = qrot(rc.quat,offset+loc);
+                if (bending) {
+                    float tau=max(blastAge()-distance(rc.pos_invmass.xz,blastXZ())/ubo.impact_cfg.y,0.0);
+                    float u=clamp((rc.pos_invmass.y+loc.y-10.8)/420.0,0.0,1.0);
+                    float amp=34.0*exp(-0.19*tau)*sin(3.75*tau);
+                    r.x+=amp*u*u*(1.5-0.5*u);
+                    localQ=quat_from_euler(vec3(0,0,-amp*u*(3.0-1.5*u)/420.0));
+                }
+                b.pos_invmass.xyz=rc.pos_invmass.xyz+r;
+                b.quat=qmul(rc.quat,localQ);
+                b.vel_rest.xyz=rc.vel_rest.xyz+cross(rc.angvel_fric.xyz,r);
+                b.angvel_fric.xyz=rc.angvel_fric.xyz;
+                bricks_in[id]=b;
+                if (stepPc.phase==0u) {
+                    atomicAdd(stats[19],1u);
+                    if (rst==CHUNK_DYNAMIC || rst==CHUNK_PROJECTILE) atomicAdd(stats[1],1u);
+                }
+            }
+        } else if (stepPc.phase==0u) {
+            atomicAdd(stats[20],1u);
+            atomicAdd(stats[1],1u);
+        }
+        if (stepPc.phase==0u) bricks_out[MAX_BRICKS+id]=b;
+    }
+}
+"#)
+}
+
+// PASS 2: Insert ALL bricks into 524,288-bucket spatial hash AND stamp solid standing building footprints into water_obs[]!
+priv fn glsl_hash_insert() -> str {
+    join2(glsl_solver_header(), r#"
+layout(local_size_x = 256) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= ubo.counts.x) return;
+    BrickBody b = bricks_in[i];
+    vec3 p = b.pos_invmass.xyz;
+    // Publish the first qualifying ground/structure contact after the previous
+    // dispatch has finished selecting it. No reader can observe a torn event.
+    if (i==0u) {
+        if (stats[55]==0u && stats[58]!=0u) stats[55]=stats[58];
+        if (stats[56]!=0u && stats[24]==0u) {
+            vec3 hit=bricks_in[stats[56]-1u].pos_invmass.xyz;
+            stats[25]=floatBitsToUint(hit.x);
+            stats[26]=floatBitsToUint(6.0);
+            stats[27]=floatBitsToUint(hit.z);
+            stats[28]=floatBitsToUint(ubo.cam_pos_time.w);
+            stats[24]=1u;
+        }
+        ChunkBody iron=chunks[ubo.counts.y-1u];
+        if (stats[45]==0u && iron.meta.x==CHUNK_PROJECTILE && iron.pos_invmass.y<=33.75) {
+            stats[46]=floatBitsToUint(ubo.cam_pos_time.w);
+            stats[47]=floatBitsToUint(iron.pos_invmass.x);
+            stats[48]=floatBitsToUint(iron.pos_invmass.z);
+            stats[49]=floatBitsToUint(length(iron.vel_rest.xyz));
+            stats[45]=1u;
+        }
+    }
+    if (b.col_flags_chunk.w==850u && (b.col_flags_chunk.y&2u)==0u) return;
+    vec3 dp=travel(i,p);
+    float a=largest(worldExtent(boxBasis(b.quat),b.half_shape.xyz)+0.5*abs(dp));
+    int level=a<=reach(0) ? 0 : (a<=reach(1) ? 1 : 2);
+    ivec3 c=ivec3(floor((p-0.5*dp)/(2.0*reach(level))));
+    if (stepPc.phase==0u) {
+        level=0;
+        c=ivec3(floor(p/CELL_SIZE));
+    }
+    hash_next[MAX_BRICKS+i]=gridKey(c,level);
+    hash_next[i]=atomicExchange(hash_head[gridHash(c,level)],i);
+
+    // Publish the obstacle field on the final synchronized pose only.
+    if (stepPc.phase!=AUDIT) return;
+    // into SWE obstacle mask so tsunami physically channels down Grand Harbor Blvd (z=34..46) & Central Ave (x in [-9,+9])!
+    uint fl = b.col_flags_chunk.y;
+    uint bld = b.col_flags_chunk.w;
+    if ((fl & 3u) == 0u && ((bld>=1u && bld<50u) || (bld>=56u && bld<=59u) || (bld>=63u && bld<=69u))
+        && p.z>=46.5 && p.y>=6.3 && p.y<=11.5) {
+        uint root = resolve_root_chunk(b.col_flags_chunk.z);
+        if (chunks[root].meta.x == CHUNK_STATIC) {
+            int gx = int(floor((p.x - ubo.water_params.x) / ubo.water_params.z));
+            int gz = int(floor((p.z - ubo.water_params.y) / ubo.water_params.z));
+            if (gx >= 0 && gx < WATER_N && gz >= 0 && gz < WATER_N) {
+                atomicOr(water_obs[gz * WATER_N + gx],1u);
+            }
+        }
+    }
+}
+"#)
+}
+
+// PASS 2B: REAL PER-BRICK CUMULATIVE VERTICAL WEIGHT & COMPRESSIVE STRESS (MAT_TOMATO SQUISH & RUPTURE!)
+priv fn glsl_material_stress() -> str {
+    join2(glsl_common_header(), r#"
+layout(local_size_x = 256) in;
+
+void spawn_tomato_pulp(vec3 p, vec3 base_v, uint seed) {
+    uint slot = atomicAdd(stats[4], 1u) % 20480u;
+    float r0 = rand01(seed);
+    float r1 = rand01(seed + 19u);
+    float r2 = rand01(seed + 43u);
+    float r3 = rand01(seed + 89u);
+    float ang = r0 * 6.2831853;
+    float spd = 3.2 + r1 * 8.2;
+    uint col = (r3 > 0.45) ? 0xFFD21414u : 0xFFA60E10u;
+    splashes[slot].pos_life = vec4(p + vec3(cos(ang) * 0.45, 0.12 + r2 * 0.25, sin(ang) * 0.45), 28.0);
+    splashes[slot].vel_scale = vec4(cos(ang) * spd + base_v.x * 0.25, 1.8 + r2 * 5.2, sin(ang) * spd + base_v.z * 0.25, 0.24 + r3 * 0.14);
+    splashes[slot].rot_ang = vec4(r0 * 6.28, r1 * 6.28, r2 * 6.28, 4.0 + r3 * 8.0);
+    splashes[slot].col_shape = uvec4(col, 9u, PTYPE_TOMATO_PULP, 0u);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= ubo.counts.x) return;
+
+    BrickBody b = bricks_in[i];
+    uint fl = b.col_flags_chunk.y;
+    uint mat_id = (fl >> 8u) & 0xFu;
+    if (mat_id != MAT_TOMATO) return;
+
+    vec3 he = b.half_shape.xyz;
+    // Skip tiny green top leaf calyx studs
+    if (he.y < 0.17 && ((fl >> 12u) & 0xFu) == 0u) return;
+
+    float dt = ubo.sim_params.x;
+    uint frame = uint(ubo.sim_params.y);
+    vec3 pos = b.pos_invmass.xyz;
+    vec3 vel = b.vel_rest.xyz;
+    uint dmg = (fl >> 12u) & 0xFu;
+
+    // 1. Real cumulative vertical weight of all bricks stacked directly above this tomato!
+    float weight_above = 0.0;
+    ivec3 base_c = ivec3(floor(pos / CELL_SIZE));
+    for (int dy = 0; dy <= 11; dy++) {
+        for (int dz = -1; dz <= 1; dz++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                uint h = hash_cell(base_c + ivec3(dx, dy, dz));
+                uint j = hash_head[h];
+                int iter = 0;
+                while (j != 0xFFFFFFFFu) {
+                    iter++;
+                    if (j != i) {
+                        BrickBody bj = bricks_out[MAX_BRICKS+j];
+                        vec3 pj = bj.pos_invmass.xyz;
+                        if (pj.y > pos.y + 0.18) {
+                            vec2 d_xz = pj.xz - pos.xz;
+                            if (dot(d_xz, d_xz) < 1.35) {
+                                float mj = 1.0 / max(bj.pos_invmass.w, 0.05);
+                                weight_above += mj * 32.0;
+                            }
+                        }
+                    }
+                    j = hash_next[j];
+                }
+            }
+        }
+    }
+
+    // 2. Real Compressive Stress sigma = F / A (tomato compressive yield strength sigma_c = 18 kPa!)
+    float area = max(4.0 * he.x * he.z, 0.25);
+    float sigma_kpa = (weight_above / area) * 0.44;
+    float th = terrain_height(pos.x, pos.z);
+    if (pos.y - he.y < th + 0.65 && vel.y < -3.5) {
+        sigma_kpa += (-vel.y) * 5.8;
+    }
+
+    if (sigma_kpa > 18.0 && he.y > 0.15) {
+        float excess = clamp((sigma_kpa - 18.0) / 115.0, 0.10, 1.0);
+        // Smooth physical viscoplastic creep & Poisson lateral bulge (timed for crystal-clear mid-collapse view in Shot 1a!)
+        float squish_rate = (0.11 + 0.28 * excess) * dt;
+        float new_hy = max(he.y * (1.0 - squish_rate), 0.15);
+        float scale_xz = sqrt(he.y / new_hy);
+        float new_hx = min(he.x * scale_xz, 1.08);
+        float new_hz = min(he.z * scale_xz, 1.08);
+
+        pos.y -= (he.y - new_hy);
+        he = vec3(new_hx, new_hy, new_hz);
+        uint new_dmg = max(dmg, uint(clamp((0.52 - new_hy) / 0.34 * 14.0, 1.0, 14.0)));
+        fl = (fl & 0xFFFF0FFFu) | ((new_dmg & 0xFu) << 12u);
+
+        // Darken into rich glossy crushed tomato crimson as cell walls collapse
+        if (new_hy < 0.36) {
+            b.col_flags_chunk.x = 0xFFB81212u;
+        }
+        atomicAdd(stats[32], 1u);
+
+        // RUPTURE & BURST into persistent red tomato pulp studs + lateral buckling slip!
+        if (new_hy <= 0.24 && dmg < 15u) {
+            fl = (fl & 0xFFFF0FFFu) | (15u << 12u);
+            b.col_flags_chunk.x = 0xFF9C0E10u;
+            atomicAdd(stats[33], 1u);
+            vec2 out_xz = pos.xz - vec2(-4.2, 29.0);
+            float ol = length(out_xz);
+            vec2 slip_dir = (ol > 0.05) ? (out_xz / ol) : vec2(cos(float(i)), sin(float(i)));
+            vel.xz += slip_dir * (3.2 + 2.8 * rand01(i * 41u + frame));
+            vel.y += 0.8;
+            for (uint k = 0u; k < 4u; k++) {
+                spawn_tomato_pulp(pos, vel, i * 97u + frame * 31u + k * 19u);
+            }
+        }
+
+        b.pos_invmass.xyz = pos;
+        b.vel_rest.xyz = vel;
+        b.half_shape.xyz = he;
+        b.col_flags_chunk.y = fl;
+        bricks_in[i] = b;
+    } else if (dmg >= 1u) {
+        atomicAdd(stats[32], 1u);
+    }
+}
+"#)
+}
+
+// PASS 3: Brick-Level Hierarchical swept 15-axis SAT + Material-Specific Glass Shatter + Mass-Conserving SWE Flood & Splash!
+priv fn glsl_physics_solve() -> str {
+    join2(glsl_solver_header(), r#"
+layout(local_size_x = 256) in;
+
+void spawn_fire_smoke_brick(vec3 p, vec3 base_v, uint seed, float strength) {
+    float r0 = rand01(seed);
+    float r1 = rand01(seed + 19u);
+    float r2 = rand01(seed + 47u);
+    float ang = r0 * 6.2831853;
+    float spd = (8.0 + r1 * 26.0) * strength;
+    vec3 sv = vec3(
+        cos(ang) * spd + base_v.x * 0.18,
+        (10.0 + r2 * 28.0) * strength,
+        sin(ang) * spd + base_v.z * 0.18
+    );
+    ignite(p + vec3(cos(ang) * 1.4, 0.8 + r2 * 1.6, sin(ang) * 1.4),
+           sv, 6.5 + r0 * 5.0, 2700.0 + r1 * 1000.0, seed);
+}
+
+void spawn_shockwave_ring(vec3 center, uint seed) {
+    float r_spd = ubo.impact_cfg.y;
+    for (uint k = 0u; k < 220u; k++) {
+        uint slot = atomicAdd(stats[4], 1u) % 20480u;
+        float ang = (float(k) / 220.0) * 6.2831853 + rand01(seed + k * 7u) * 0.03;
+        float elev = 0.02 + rand01(seed + k * 19u) * 0.14;
+        vec3 dir = normalize(vec3(cos(ang), elev, sin(ang)));
+        uint col = ((k & 3u) == 0u) ? 0x98E8FAFFu : 0x8468C8FFu;
+        splashes[slot].pos_life = vec4(center + dir * 4.5 + vec3(0.0, 1.5, 0.0), 1.25);
+        splashes[slot].vel_scale = vec4(dir * r_spd, 1.0);
+        splashes[slot].rot_ang = vec4(0.0);
+        splashes[slot].col_shape = uvec4(col, 9u, PTYPE_SHOCKWAVE, 0u);
+    }
+}
+
+void spawn_glass_shard(vec3 p, vec3 v, uint seed) {
+    uint slot = atomicAdd(stats[4], 1u) % 20480u;
+    float r0 = rand01(seed);
+    float r1 = rand01(seed + 13u);
+    float r2 = rand01(seed + 37u);
+    uint col = (r2 > 0.5) ? 0xC8A6EAFFu : 0xD0DCF6FFu;
+    splashes[slot].pos_life = vec4(p, 26.0);
+    splashes[slot].vel_scale = vec4(v, 0.42 + r0 * 0.25);
+    splashes[slot].rot_ang = vec4(r0 * 6.28, r1 * 6.28, r2 * 6.28, 7.0 + r1 * 12.0);
+    splashes[slot].col_shape = uvec4(col, 8u, PTYPE_GLASS_SHARD, 0u);
+}
+
+// The minimum translation is measured on unit axes. With linear CCD, the
+// intersection of the fifteen time intervals gives the entering face even
+// when the predicted endpoint is already on the other side of a thin pane.
+bool sat(vec3 dp, vec3 delta, mat3 A, vec3 a, mat3 B, vec3 b,
+         out vec3 n, out float pen) {
+    float enter=0.0, leave=1.0;
+    vec3 impactN=vec3(0);
+    pen=1e20;
+    n=vec3(0);
+    for (int k=0;k<15;++k) {
+        vec3 axis;
+        if (k<3) axis=A[k];
+        else if (k<6) axis=B[k-3];
+        else {
+            axis=cross(A[(k-6)/3], B[(k-6)%3]);
+            float l2=dot(axis,axis);
+            if (l2<1e-12) continue;
+            axis*=inversesqrt(l2);
+        }
+        float r=dot(abs(axis*A),a)+dot(abs(axis*B),b);
+        float d=dot(dp,axis), v=dot(delta,axis);
+        float overlap=r-abs(d);
+        if (overlap<pen) { pen=overlap; n=(d<0.0 ? -axis : axis); }
+        if (abs(v)<1e-7) {
+            if (overlap<=0.0) return false;
+        } else {
+            float t0=1.0+(-r-d)/v, t1=1.0+(r-d)/v;
+            if (min(t0,t1)>=enter) {
+                enter=min(t0,t1);
+                impactN=(v>0.0 ? -axis : axis);
+            }
+            leave=min(leave,max(t0,t1));
+            if (enter>leave) return false;
+        }
+    }
+    if (dot(impactN,impactN)>0.5) {
+        n=impactN;
+        pen=max(0.0,-dot(delta,n)*(1.0-enter));
+    }
+    return pen>0.0;
+}
+
+struct ContactSum {
+    vec3 projection;
+    vec3 rotation;
+    vec3 dv;
+    vec3 dw;
+    float worst;
+    float speed;
+    int count;
+};
+mat3 worldInverse(mat3 axes,vec3 diag) {
+    return mat3(axes[0]*diag.x,axes[1]*diag.y,axes[2]*diag.z)*transpose(axes);
+}
+vec3 brickInertia(vec3 h,float im) {
+    vec3 s=h*h;
+    return (3.0*im)/max(s.yzx+s.zxy,vec3(0.0001));
+}
+float effective(float m, mat3 I, vec3 arm, vec3 n) {
+    vec3 a=cross(arm,n);
+    return m+dot(a,I*a);
+}
+void resolveContact(inout ContactSum sum, vec3 n, float pen, vec3 rel,
+                    vec3 ra, vec3 rb, float ma, float mb, mat3 Ia, mat3 Ib,
+                    float bounce, float mu) {
+    sum.worst=max(sum.worst,pen);
+    if (stepPc.phase==AUDIT) return;
+    float denom=max(effective(ma,Ia,ra,n)+effective(mb,Ib,rb,n),1e-9);
+    // Split pseudo impulse changes only pose. Never add Baumgarte bias to restitution.
+    float split=(pen+0.0001)/denom;
+    sum.projection+=n*(ma*split);
+    sum.rotation+=Ia*cross(ra,n*split);
+    sum.count++;
+    float vn=dot(rel,n);
+    sum.speed=max(sum.speed,-vn);
+    if (vn>=0.0) return;
+    float jn=-(1.0+(vn < -2.0 ? bounce : 0.0))*vn/denom;
+    vec3 j=jn*n;
+    vec3 vt=rel-vn*n;
+    float speed=length(vt);
+    if (speed>1e-5) {
+        vec3 tangent=vt/speed;
+        float kt=effective(ma,Ia,ra,tangent)+effective(mb,Ib,rb,tangent);
+        j-=tangent*min(speed/max(kt,1e-9),mu*jn);
+    }
+    sum.dv+=ma*j;
+    sum.dw+=Ia*cross(ra,j);
+}
+
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if (i>=ubo.counts.x) return;
+    BrickBody b=bricks_in[i];
+    uint fl=b.col_flags_chunk.y, bid=b.col_flags_chunk.w;
+    uint mat=(fl>>8u)&15u;
+    bool loose=(fl&2u)!=0u;
+    uint cid=b.col_flags_chunk.z;
+    uint root=resolve_root_chunk(cid);
+    ChunkBody body=chunks[root];
+    vec3 p=b.pos_invmass.xyz, v=b.vel_rest.xyz, he=b.half_shape.xyz;
+    vec3 spin=b.angvel_fric.xyz;
+    uint frame=uint(ubo.sim_params.y);
+    float dt=ubo.sim_params.x;
+    if (stepPc.phase==0u) {
+        float age=blastAge();
+        if (age>=0.0 && i==0u && stats[57]==0u) {
+            stats[57]=1u;
+            vec3 center=vec3(blastXZ().x,6.0,blastXZ().y);
+            spawn_shockwave_ring(center,frame);
+            for (uint k=0u;k<640u;++k) {
+                float a=6.283185*rand01(k+131u);
+                float r=22.0*sqrt(rand01(k*7u));
+                spawn_fire_smoke_brick(center+vec3(r*cos(a),1.0,r*sin(a)),vec3(0,12,0),frame*19u+k,1.35);
+            }
+        }
+        if (!loose && bid==850u) {
+            float cut=groundDelta(p.xz);
+            if (cut < -1.15 && distance(p.xz,blastXZ())<ubo.impact_cfg.w) {
+                vec2 outDir=normalize(p.xz-blastXZ()+vec2(0.001));
+                float eject=10.0+rand01(i+19u)*24.0;
+                b.col_flags_chunk.y|=2u;
+                b.vel_rest.xyz=vec3(outDir.x*eject,13.0+rand01(i)*23.0,outDir.y*eject);
+                b.angvel_fric.xyz=vec3(outDir.y,rand01(i),-outDir.x)*5.0;
+                atomicAdd(stats[43],1u);
+            }
+            bricks_out[i]=b;
+            return;
+        }
+        if (!loose && age>=0.0) {
+            vec3 radial=p-vec3(blastXZ().x,6.0,blastXZ().y);
+            float pressure=friedlander(length(radial));
+            // Approximate plate bending stress at the clamped edge: 0.30 P (span/t)^2.
+            float slender=clamp(182.0*max(he.x,he.z),198.0,225.0);
+            float sigmaMPa=max(pressure,0.0)*0.00030*slender*slender;
+            bool glass=mat==MAT_GLASS && sigmaMPa>=45.0;
+            bool stay=bid==50u && cid!=0u && p.y>24.5 && he.x<0.65 && pressure*5.0>42.0;
+            if (glass || stay) {
+                vec3 dir=normalize(radial+vec3(0.01,0.25,-0.35));
+                vec3 jitter=vec3(rand01(i),rand01(i+19u),rand01(i+41u))-0.5;
+                vec3 shot=dir*clamp(pressure*0.49,7.0,34.0)+jitter*9.0+vec3(0,5,0);
+                b.col_flags_chunk.y|=2u;
+                b.vel_rest.xyz+=shot;
+                b.angvel_fric.xyz=jitter*16.0;
+                if (glass) {
+                    b.col_flags_chunk.y|=8u;
+                    b.half_shape.xyz*=vec3(0.56,0.38,0.56);
+                    b.pos_invmass.w*=4.0;
+                    atomicAdd(stats[35],1u);
+                    if ((pcg_hash(i)&3u)==0u) spawn_glass_shard(p,shot*1.14,i+frame);
+                }
+            }
+        }
+        if (loose) {
+            vec4 water=sample_swe(p.x,p.z);
+            float sub=water.y>0.08 ? clamp((water.x-p.y+he.y)/(2.0*he.y),0.0,1.0) : 0.0;
+            v.y+=(28.0*sub-32.0)*dt;
+            v.xz+=(water.zw-v.xz)*min(4.8*sub*dt,0.65);
+            v.y*=1.0-min(2.2*sub*dt,0.45);
+            b.vel_rest.xyz=v;
+        }
+        bricks_out[i]=b;
+        return;
+    }
+    if (stepPc.phase!=AUDIT) bricks_out[i]=b;
+    if (!loose && body.meta.x!=CHUNK_DYNAMIC && body.meta.x!=CHUNK_PROJECTILE &&
+        !(body.meta.x==CHUNK_SLEEPING && stepPc.phase==AUDIT)) return;
+    mat3 A=boxBasis(b.quat);
+    float im=loose ? b.pos_invmass.w : body.pos_invmass.w;
+    mat3 Ia=loose ? worldInverse(A,brickInertia(he,im)) : worldInverse(boxBasis(body.quat),body.inv_inertia_rad.xyz);
+    vec3 center=loose ? p : body.pos_invmass.xyz;
+    vec3 moveA=travel(i,p), midpoint=p-0.5*moveA;
+    vec3 extent=worldExtent(A,he)+0.5*abs(moveA);
+    ContactSum sum=ContactSum(vec3(0),vec3(0),vec3(0),vec3(0),0.0,0.0,0);
+    for (int level=0;level<3;++level) {
+        float radius=reach(level);
+        vec3 range=extent+radius;
+        ivec3 low=ivec3(floor((midpoint-range)/(2.0*radius)));
+        ivec3 high=ivec3(floor((midpoint+range)/(2.0*radius)));
+        for (int z=low.z;z<=high.z;++z)
+        for (int y=low.y;y<=high.y;++y)
+        for (int x=low.x;x<=high.x;++x) {
+            ivec3 cell=ivec3(x,y,z);
+            uint key=gridKey(cell,level);
+            for (uint j=hash_head[gridHash(cell,level)];j!=0xFFFFFFFFu;j=hash_next[j]) {
+                if (j==i || hash_next[MAX_BRICKS+j]!=key) continue;
+                BrickBody other=bricks_in[j];
+                bool freeB=(other.col_flags_chunk.y&2u)!=0u;
+                uint otherCid=other.col_flags_chunk.z;
+                uint parent=resolve_root_chunk(otherCid);
+                if (!loose && !freeB && parent==root) continue;
+                vec3 dp=p-other.pos_invmass.xyz;
+                vec3 moveB=travel(j,other.pos_invmass.xyz);
+                vec3 delta=moveA-moveB;
+                vec3 hb=other.half_shape.xyz;
+                mat3 B=boxBasis(other.quat);
+                if (any(greaterThan(abs(dp-0.5*delta),extent+worldExtent(B,hb)+0.5*abs(moveB)))) continue;
+                vec3 n;
+                float pen;
+                if (!sat(dp,delta,A,he,B,hb,n,pen)) continue;
+                if (stepPc.phase==AUDIT) { sum.worst=max(sum.worst,pen); continue; }
+                ChunkBody cb=chunks[parent];
+                float jm=freeB ? other.pos_invmass.w : (cb.meta.x==CHUNK_DYNAMIC || cb.meta.x==CHUNK_PROJECTILE ? cb.pos_invmass.w : 0.0);
+                mat3 Ib=freeB ? worldInverse(B,brickInertia(hb,jm)) :
+                         (jm>0.0 ? worldInverse(boxBasis(cb.quat),cb.inv_inertia_rad.xyz) : mat3(0.0));
+                vec3 cp=p+0.5*(A*clamp((-dp)*A,-he,he)+B*clamp(dp*B,-hb,hb)-dp);
+                vec3 rel=v+cross(spin,cp-p)-other.vel_rest.xyz-cross(other.angvel_fric.xyz,cp-other.pos_invmass.xyz);
+                vec3 rb=cp-(freeB ? other.pos_invmass.xyz : cb.pos_invmass.xyz);
+                resolveContact(sum,n,pen,rel,cp-center,rb,im,jm,Ia,Ib,
+                               min(b.vel_rest.w,other.vel_rest.w),sqrt(max(0.0,b.angvel_fric.w*other.angvel_fric.w)));
+                float closing=max(-dot(rel,n),0.0);
+                if (bid==99u && other.col_flags_chunk.w!=99u && p.z>=18.0 && closing>15.0)
+                    atomicMax(stats[56],i+1u);
+                if (!freeB && otherCid!=0u && closing>1.0) {
+                    float hit=closing*(bid==99u ? 16.0 : (loose ? 0.25 : 6.8));
+                    atomicMax(caccum[otherCid].max_impact_mag,int(min(hit,2400.0)*100.0));
+                    if (jm==0.0) {
+                        vec3 push=clamp(-n*closing,vec3(-45),vec3(45));
+                        atomicAdd(caccum[otherCid].imp_x,int(push.x*100.0));
+                        atomicAdd(caccum[otherCid].imp_y,int(push.y*100.0));
+                        atomicAdd(caccum[otherCid].imp_z,int(push.z*100.0));
+                    }
+                }
+            }
+        }
+    }
+    // Per-constituent support vertices, including tilted long slabs crossing steps.
+    float deepest=0.0;
+    vec3 foot=p;
+    float points=0.0;
+    for (int k=0;k<8;++k) {
+        vec3 corner=p+A*(he*vec3((k&1)==0 ? -1 : 1,(k&2)==0 ? -1 : 1,(k&4)==0 ? -1 : 1));
+        float depth=terrain_height(corner.x,corner.z)-corner.y;
+        if (depth>deepest+0.0001) {
+            deepest=depth;
+            points=1.0;
+            foot=corner;
+        } else if (depth>0.0 && depth>=deepest-0.0001) {
+            deepest=max(deepest,depth);
+            points+=1.0;
+            foot+=(corner-foot)/points;
+        }
+    }
+    if (deepest>0.0) {
+        resolveContact(sum,vec3(0,1,0),deepest,v+cross(spin,foot-p),foot-center,vec3(0),
+                       im,0.0,Ia,mat3(0),b.vel_rest.w,b.angvel_fric.w);
+        if (bid==99u && p.z>=18.0 && v.y < -10.0 && stepPc.phase!=AUDIT) atomicMax(stats[56],i+1u);
+    }
+    if (stepPc.phase==AUDIT) {
+        if (sum.worst>0.0) atomicMax(stats[42],floatBitsToUint(sum.worst));
+        return;
+    }
+    if (sum.count>0) atomicAdd(stats[0],uint(sum.count));
+    if (loose) {
+        float w=1.0/float(max(sum.count,1));
+        b.pos_invmass.xyz+=sum.projection*w;
+        b.quat=normalize(b.quat+0.5*qmul(vec4(sum.rotation*w,0),b.quat));
+        b.vel_rest.xyz+=sum.dv*w;
+        b.angvel_fric.xyz+=sum.dw*w;
+        bricks_out[i]=b;
+    } else if (sum.count>0) {
+        atomicAdd(caccum[root].contact_cnt,sum.count);
+        ivec3 dp=ivec3(round(clamp(sum.projection,vec3(-20),vec3(20))*10000.0));
+        ivec3 dv=ivec3(round(clamp(sum.dv,vec3(-150),vec3(150))*1000.0));
+        ivec3 dw=ivec3(round(clamp(sum.dw,vec3(-60),vec3(60))*1000.0));
+        ivec3 rot=ivec3(round(clamp(sum.rotation,vec3(-2),vec3(2))*10000.0));
+        atomicAdd(caccum[root].dpos_x,dp.x); atomicAdd(caccum[root].dpos_y,dp.y); atomicAdd(caccum[root].dpos_z,dp.z);
+        atomicAdd(caccum[root].imp_x,dv.x); atomicAdd(caccum[root].imp_y,dv.y); atomicAdd(caccum[root].imp_z,dv.z);
+        atomicAdd(caccum[root].torq_x,dw.x); atomicAdd(caccum[root].torq_y,dw.y); atomicAdd(caccum[root].torq_z,dw.z);
+        atomicAdd(caccum[root].buoy_y,rot.x); atomicAdd(caccum[root].drag_cnt,rot.y); atomicAdd(caccum[root].sub_bricks,rot.z);
+        atomicMax(caccum[root].max_impact_mag,int(min(sum.speed*4.8,2400.0)*100.0));
+        if (cid!=root && sum.speed*4.8>chunks[cid].local_in_parent.w) atomicMax(caccum[cid].break_trigger,1);
+        if (b.local_pos_break.w>0.5 && sum.speed>20.0 && bid!=99u && bid!=98u && (pcg_hash(i+frame)&3u)==0u) {
+            b.col_flags_chunk.y|=2u;
+            bricks_out[i]=b;
+        }
+    }
+}
+"#)
+}
+
+// PASS 4: Rigid Chunk Integration + REAL MID-AIR RAM-PRESSURE ASTEROID BREAKUP (P_ram > sigma_t) + Steel Bending + Flood Drag + ZERO Height Limit!
+priv fn glsl_chunk_integrate() -> str {
+    join2(glsl_solver_header(), r#"
+layout(local_size_x = 64) in;
+
+void emit_fire_trail(vec3 p, vec3 v, uint seed, float spread) {
+    float r0 = rand01(seed);
+    float r1 = rand01(seed + 19u);
+    float r2 = rand01(seed + 47u);
+    vec3 jitter = (vec3(r0, r1, r2) - 0.5) * spread;
+    ignite(p + jitter, -v * 0.14 + (vec3(r1, r2, r0) - 0.5) * 10.0,
+           2.0 + r0 * 2.8, 2500.0 + r1 * 1100.0, seed);
+}
+
+void main() {
+    uint cid = gl_GlobalInvocationID.x;
+    uint n_chunks = ubo.counts.y;
+    if (cid >= n_chunks || cid == CID_STATIC_WORLD) return;
+
+    ChunkBody c = chunks[POSE+cid];
+    ChunkAccum a = caccum[cid];
+    float dt = ubo.sim_params.x;
+    uint frame = uint(ubo.sim_params.y);
+    float t_sec = ubo.cam_pos_time.w;
+    uint launch_f = uint(ubo.asteroid_vel_launch.w);
+
+    uint state = c.meta.x;
+    uint parent = c.meta.y;
+    uint bld_id = c.meta.w & 0xFFFFu;
+    uint mat_id = (c.meta.w >> 16u) & 0xFu;
+    float mass = c.half_mass.w;
+    float clutch = c.local_in_parent.w;
+
+    bool predict=stepPc.phase==0u;
+    vec3 pos=c.pos_invmass.xyz, vel=c.vel_rest.xyz, angv=c.angvel_fric.xyz;
+    vec4 quat=c.quat;
+    float hit=float(a.max_impact_mag)*0.01;
+    bool ship=bld_id>=60u && bld_id<=62u;
+    bool figure=bld_id==800u || bld_id==801u;
+    bool gear=bld_id>=810u && bld_id<=815u;
+    bool iron=bld_id==98u;
+    bool stone=bld_id==99u;
+    float radius=distance(pos.xz,blastXZ());
+    float load=friedlander(radius);
+    vec3 radial=normalize(vec3(pos.x-blastXZ().x+0.001,0.12,pos.z-blastXZ().y));
+    float quake=abs(seismic(radius))*12.0;
+    vec4 sw=sample_swe(pos.x,pos.z);
+    float current=length(sw.zw);
+    bool wet=sw.y>0.15 && pos.y-c.half_mass.y<sw.x+0.2;
+
+    // A solid iron body and the chondrite parent launch independently.
+    if (state==CHUNK_STATIC && (iron || cid==CID_PROJECTILE)) {
+        if (predict && frame>=launch_f+(iron ? 8u : 0u)) {
+            c.meta.x=CHUNK_PROJECTILE;
+            c.pos_invmass.w=1.0/max(mass,1.0);
+            c.vel_rest.xyz=iron ? vec3(-39,-34,29) : ubo.asteroid_vel_launch.xyz;
+            c.angvel_fric.xyz=iron ? vec3(-0.36,0.44,0.25) : vec3(1.5,0.7,3.8);
+            chunks[cid]=c;
+        }
+        return;
+    }
+    if (state==CHUNK_WELDED) {
+        ChunkBody par=chunks[POSE+parent];
+        vec3 arm=qrot(par.quat,c.local_in_parent.xyz);
+        vec3 world=par.pos_invmass.xyz+arm;
+        vec3 extra=vec3(0);
+        bool releaseJoint=false;
+        if (parent==CID_PROJECTILE) {
+            float rho=1.225*exp(-max(world.y,0.0)/85.0);
+            float ramMPa=0.5*rho*dot(par.vel_rest.xyz,par.vel_rest.xyz)*0.00115;
+            releaseJoint=par.meta.x==CHUNK_PROJECTILE && ramMPa>clutch;
+            if (releaseJoint) {
+                vec3 axis=normalize(par.vel_rest.xyz+vec3(0.001));
+                vec3 tangent=arm-axis*dot(arm,axis);
+                extra=length(tangent)>0.05 ? normalize(tangent)*(5.0+rand01(cid)*9.0) : vec3(0);
+                if (world.y>24.0) atomicAdd(stats[34],1u);
+            }
+        } else if (bld_id==801u) {
+            // 1 kPa on one 8 mm square stud gives 0.064 N. Include impact
+            // acceleration of the carrier and hydrodynamic drag on the brim.
+            float forceN=max(0.0,load)*0.064*1.35+0.01*float(caccum[parent].max_impact_mag)*0.026;
+            if (wet) forceN+=0.002*current*current;
+            releaseJoint=forceN>clutch;
+            extra=vec3(0,min(16.0,2.4*forceN),0)+radial*3.0;
+        } else {
+            float shear=max(0.0,load)*1.20+quake;
+            releaseJoint=a.break_trigger>0 || hit>clutch || shear>clutch ||
+                         (par.meta.x==CHUNK_DYNAMIC && float(caccum[parent].max_impact_mag)*0.01>clutch);
+            extra=radial*clamp(shear*0.095,2.0,29.0)+vec3(0,min(shear*0.04,13.0),0);
+        }
+        if (releaseJoint) {
+            c.meta.xyz=uvec3(CHUNK_DYNAMIC,0u,0u);
+            c.pos_invmass=vec4(world,1.0/max(mass,0.25));
+            c.quat=par.quat;
+            c.vel_rest.xyz=par.vel_rest.xyz+cross(par.angvel_fric.xyz,arm)*(stone ? 0.24 : 1.0)+extra;
+            c.angvel_fric.xyz=par.angvel_fric.xyz+(vec3(rand01(cid),rand01(cid+7u),rand01(cid+29u))-0.5)*3.2;
+            chunks[cid]=c;
+            atomicAdd(stats[21],1u);
+        }
+        return;
+    }
+
+    if (state==CHUNK_STATIC) {
+        if (mat_id==MAT_CNT_ORBITAL) return; // Elastic mode evaluated per constituent in sync.
+        if (gear && predict && stats[55]==0u) {
+            // Common phase and module 1 mm give pitch radii 0.5, 1.5, 2.5 studs.
+            // One half-tooth on the idler puts a gap opposite each driving tooth.
+            // Reflect the output inertias through the train onto the turbine
+            // shaft. Every joint advances from the same immutable input pose.
+            // local_in_parent.xy is unused by this ground-mounted drive.
+            ChunkBody shaft=chunks[POSE+18u];
+            float phase=shaft.local_in_parent.x;
+            float omega0=shaft.local_in_parent.y;
+            float ratioLeaf=0.088*sin(phase/5.0);
+            float ratioBoom=0.12*cos(phase/5.0);
+            float inertia=1.0/shaft.inv_inertia_rad.z+1.0/chunks[POSE+21u].inv_inertia_rad.z
+                         +1.0/(9.0*chunks[POSE+19u].inv_inertia_rad.z)
+                         +1.0/(25.0*chunks[POSE+20u].inv_inertia_rad.z)
+                         +ratioLeaf*ratioLeaf/chunks[POSE+22u].inv_inertia_rad.z
+                         +ratioBoom*ratioBoom/chunks[POSE+23u].inv_inertia_rad.y;
+            float bearing=0.11*omega0;
+            float gravity=32.0*chunks[POSE+22u].half_mass.w*5.0*ratioLeaf*
+                          cos(0.44*(1.0-cos(phase/5.0)));
+            float motor=clamp(inertia*8.0*(4.8-omega0)+gravity,-inertia*22.0,inertia*22.0);
+            float shaftSpeed=omega0+dt*(motor-gravity-bearing)/max(inertia,0.001);
+            float theta=phase+shaftSpeed*dt;
+            if (bld_id==810u) c.local_in_parent.xy=vec2(theta,shaftSpeed);
+            float angle=bld_id==811u ? 3.14159265/24.0-theta/3.0 : (bld_id==812u ? theta/5.0 : theta);
+            if (bld_id==814u) angle=0.44*(1.0-cos(theta/5.0));
+            if (bld_id==815u) angle=0.60*sin(theta/5.0);
+            c.quat=bld_id==815u ? quat_from_yaw(angle) : quat_from_euler(vec3(0,0,angle));
+            if (bld_id==814u) c.pos_invmass.xyz=vec3(14,13,31)+qrot(c.quat,vec3(5,0,0));
+            float omega=bld_id==811u ? -shaftSpeed/3.0 : (bld_id==812u ? shaftSpeed/5.0 : shaftSpeed);
+            c.angvel_fric.xyz=vec3(0,0,omega);
+            if (bld_id==814u) {
+                c.angvel_fric.z=0.088*shaftSpeed*sin(theta/5.0);
+                c.vel_rest.xyz=cross(c.angvel_fric.xyz,c.pos_invmass.xyz-vec3(14,13,31));
+            }
+            if (bld_id==815u) c.angvel_fric.xyz=vec3(0,0.12*shaftSpeed*cos(theta/5.0),0);
+            chunks[cid]=c;
+        }
+        if (gear && (hit>0.8 || load>12.0)) atomicMax(stats[58],frame+1u);
+        if (gear && stats[55]!=0u) {
+            c.angvel_fric.xyz=vec3(0);
+            c.vel_rest.xyz=vec3(0);
+            chunks[cid]=c;
+        }
+        float strength=clutch*(mat_id==MAT_WOOD ? 0.72 : (mat_id==MAT_STEEL ? 1.35 : 1.0));
+        float leverage=1.0;
+        if (bld_id==50u) leverage=5.5;
+        if (bld_id>=70u && bld_id<=92u) leverage=1.8;
+        if (bld_id==817u) leverage=2.2;
+        if ((bld_id<50u || (bld_id>=56u && bld_id<=69u && !ship)) &&
+            pos.y>40.0 && c.half_mass.y<=5.0) leverage=18.0;
+        float shear=(max(load,0.0)*leverage+quake);
+        if (gear && stats[55]==0u) return;
+        bool lostSupport=false;
+        if (clutch>50000.0 && bld_id<50u && blastAge()>=0.0) {
+            uint lost=0u;
+            for (uint j=cid+1u;j<min(cid+5u,n_chunks);++j) {
+                ChunkBody column=chunks[POSE+j];
+                if (column.meta.y==cid && column.meta.x!=CHUNK_STATIC) lost++;
+            }
+            lostSupport=lost>=2u;
+        }
+        bool flood=wet && current>3.5 && (ship || figure || (bld_id>=70u && bld_id<=92u));
+        bool releaseBody=lostSupport || hit>strength || flood || (!ship && shear>strength);
+        if (!releaseBody) {
+            if (mat_id==MAT_STEEL && !gear && !ship && shear>0.42*strength && c.meta.z==0u) {
+                c.quat=quat_from_euler(vec3(radial.z,0,-radial.x)*0.055);
+                c.meta.z=1u;
+                chunks[cid]=c;
+                atomicAdd(stats[41],1u);
+            }
+            return;
+        }
+        vec3 kick=vec3(a.imp_x,a.imp_y,a.imp_z)*0.01;
+        if (length(kick)>32.0) kick=normalize(kick)*32.0;
+        float surge=clamp(shear*0.16,0.0,34.0);
+        if (bld_id==50u) surge*=0.30;
+        if (flood) kick+=vec3(sw.z*0.86,7.0,sw.w*0.86);
+        else kick+=radial*surge+vec3(0,min(14.0,surge*0.42),0);
+        if (lostSupport) kick+=vec3(0,-2,-4);
+        c.meta.x=CHUNK_DYNAMIC;
+        c.meta.z=0u;
+        c.pos_invmass.w=1.0/max(mass,0.25);
+        c.vel_rest.xyz=kick;
+        c.angvel_fric.xyz=vec3(kick.z,0.23*kick.x,-kick.x)*(ship ? 0.007 : 0.085);
+        chunks[cid]=c;
+        atomicAdd(stats[21],1u);
+        return;
+    }
+    if (state==CHUNK_SLEEPING) {
+        if (cid==CID_PROJECTILE) return;
+        // Re-evaluate the contact island periodically, including after a
+        // moving support leaves a previously quiet stack.
+        if (hit>2.0 || (wet && current>2.0) || quake>2.0 || abs(load)>3.0 ||
+            (predict && ((frame+cid)%15u)==0u)) {
+            c.meta.x=CHUNK_DYNAMIC;
+            c.meta.z=0u;
+            chunks[cid]=c;
+        }
+        return;
+    }
+
+    if (predict) {
+        if (bld_id==60u && pos.z>0.0) atomicMax(stats[60],uint(100.0*pos.z));
+        if (bld_id==61u && pos.z>0.0) atomicMax(stats[61],uint(100.0*pos.z));
+        atomicAdd(stats[23],1u);
+        vel.y-=32.0*dt;
+        if (stone || iron) {
+            float rho=1.225*exp(-max(pos.y,0.0)/85.0);
+            float drag=iron ? 0.00009 : (cid==CID_PROJECTILE ? 0.00045 :
+                         0.0011*clamp(pow(c.pos_invmass.w*2800.0,0.333),0.16,2.4));
+            vel-=vel*(length(vel)*rho*drag*dt);
+            if (pos.y>10.0 && length(vel)>18.0 && (!iron || ironAge()<0.0)) {
+                uint count=iron ? 16u : (cid==CID_PROJECTILE ? 4u : 1u);
+                for (uint k=0u;k<count;++k)
+                    emit_fire_trail(pos,vel,cid*197u+frame*53u+k*31u,iron ? 18.72 : 4.14);
+            }
+            if (iron && ironAge()>=0.0) {
+                c.meta.x=CHUNK_DYNAMIC;
+                vel.xz*=exp(-7.0*dt);
+                angv*=exp(-2.0*dt);
+            }
+            if (cid==CID_PROJECTILE && (blastAge()>=0.0 || pos.y < -12.0)) {
+                c.meta.x=CHUNK_SLEEPING;
+                vel=vec3(0);
+                angv=vec3(0);
+            }
+        } else {
+            vel*=0.998;
+            angv*=0.992;
+            if (wet && (ship || figure)) {
+                float target=sw.x+(ship ? 2.2 : 0.65);
+                float rise=clamp(16.0*(target-pos.y)-5.8*vel.y,-75.0,215.0);
+                vel.y+=(32.0+rise)*dt;
+                vel.xz+=(sw.zw-vel.xz)*(1.0-exp(-(ship ? 6.0 : 4.8)*dt));
+                float sx=sample_water_h(pos.x+4.0,pos.z)-sample_water_h(pos.x-4.0,pos.z);
+                float sz=sample_water_h(pos.x,pos.z+4.0)-sample_water_h(pos.x,pos.z-4.0);
+                vec3 up=normalize(vec3(-sx,8.0,-sz));
+                angv+=(cross(qrot(quat,vec3(0,1,0)),up)*5.8-2.4*angv)*dt;
+            } else if (wet) {
+                float sub=clamp((sw.x-pos.y+c.half_mass.y)/max(2.0*c.half_mass.y,0.2),0.0,1.0);
+                vel.y+=(mat_id==MAT_STEEL ? 11.0 : 27.0)*sub*dt;
+                vel.xz+=(sw.zw-vel.xz)*(1.0-exp(-2.6*sub*dt));
+                vel.y*=exp(-2.0*sub*dt);
+                angv*=exp(-2.6*sub*dt);
+            }
+        }
+        float vmax=(iron || stone) ? 160.0 : 78.0;
+        vel*=min(1.0,vmax/max(length(vel),0.001));
+        // Limit the angular sweep of the outermost material point. Translation
+        // is swept by SAT, with a second clamp for step edges and thin pieces.
+        float omegaMax=min(8.5,0.64/(dt*max(c.inv_inertia_rad.w,0.25)));
+        angv*=min(1.0,omegaMax/max(length(angv),0.001));
+        float maxStep=(iron || stone) ? 1.8 : clamp(0.48*min(c.half_mass.x,min(c.half_mass.y,c.half_mass.z)),0.34,0.86);
+        pos+=vel*min(dt,maxStep/max(length(vel),0.001));
+        quat=normalize(quat+0.5*dt*qmul(vec4(angv,0),quat));
+    } else if (a.contact_cnt>0) {
+        float w=1.0/float(a.contact_cnt);
+        vec3 rot=vec3(a.buoy_y,a.drag_cnt,a.sub_bricks)*(w*0.0001);
+        pos+=vec3(a.dpos_x,a.dpos_y,a.dpos_z)*(w*0.0001);
+        quat=normalize(quat+0.5*qmul(vec4(rot,0),quat));
+        vel+=vec3(a.imp_x,a.imp_y,a.imp_z)*(w*0.001);
+        angv+=vec3(a.torq_x,a.torq_y,a.torq_z)*(w*0.001);
+        if (stepPc.phase==6u && !iron && !stone) {
+            if (length(vel)<0.40 && length(angv)<0.16 && current<1.2 && !wet) {
+                c.meta.z++;
+                vel*=0.68; angv*=0.64;
+                if (c.meta.z>36u) {
+                    c.meta.x=CHUNK_SLEEPING;
+                    vel=vec3(0); angv=vec3(0);
+                }
+            } else c.meta.z=0u;
+        }
+    }
+    if (any(isnan(pos)) || any(isinf(pos)) || any(isnan(vel)) || any(isinf(vel)) ||
+        any(isnan(angv)) || any(isinf(angv)) || any(isnan(quat)) || any(isinf(quat))) {
+        atomicAdd(stats[3],1u);
+        pos=c.pos_invmass.xyz; quat=c.quat; vel=vec3(0); angv=vec3(0);
+    }
+    c.pos_invmass.xyz=pos;
+    c.vel_rest.xyz=vel;
+    c.quat=quat;
+    c.angvel_fric.xyz=angv;
+    chunks[cid]=c;
+}
+"#)
+}
+
+// PASS 5: Integrate loose bricks (snapped seam bricks, shattered MAT_GLASS windows, deformable MAT_TOMATO stack!)
+priv fn glsl_loose_integrate() -> str {
+    join2(glsl_solver_header(), r#"
+layout(local_size_x = 256) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= ubo.counts.x) return;
+    BrickBody b = bricks_out[i];
+    if ((b.col_flags_chunk.y & 2u) == 0u) return;
+    if (stepPc.phase!=0u) {
+        if (any(isnan(b.pos_invmass)) || any(isinf(b.pos_invmass)) || any(isnan(b.vel_rest)) ||
+            any(isinf(b.vel_rest)) || any(isnan(b.quat)) || any(isinf(b.quat)) ||
+            any(isnan(b.angvel_fric)) || any(isinf(b.angvel_fric))) {
+            atomicAdd(stats[3],1u);
+            return;
+        }
+        bricks_in[i]=b;
+        return;
+    }
+
+    float dt = ubo.sim_params.x;
+    vec3 pos = b.pos_invmass.xyz;
+    vec3 vel = b.vel_rest.xyz;
+    vec4 quat = b.quat;
+    vec3 angv = b.angvel_fric.xyz;
+
+    float spd = length(vel);
+    if (spd > 56.0) vel *= 56.0 / spd;
+    float aspd = length(angv);
+    if (aspd > 14.0) angv *= 14.0 / aspd;
+    vel *= 0.992;
+    angv *= 0.980;
+    if (length(vel) < 0.14 && length(angv) < 0.14) {
+        vel *= 0.5;
+        angv *= 0.5;
+    }
+
+    float smallest=min(b.half_shape.x,min(b.half_shape.y,b.half_shape.z));
+    float sweep=min(dt,max(0.20,0.8*smallest)/max(0.001,length(vel)));
+    pos+=vel*sweep;
+    vec4 dq = qmul(vec4(angv, 0.0), quat) * (0.5 * dt);
+    quat += dq;
+    float ql = length(quat);
+    quat = (ql > 1e-6) ? (quat / ql) : vec4(0.0, 0.0, 0.0, 1.0);
+
+    if (any(isnan(pos)) || any(isinf(pos)) || any(isnan(vel))) {
+        atomicAdd(stats[3], 1u);
+        pos = vec3(12.0, 8.0, 22.0);
+        vel = vec3(0.0);
+        angv = vec3(0.0);
+        quat = vec4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    b.pos_invmass.xyz = pos;
+    b.vel_rest.xyz = vel;
+    b.quat = quat;
+    b.angvel_fric.xyz = angv;
+    bricks_in[i] = b;
+}
+"#)
+}
+
+// Passes 6A / 6B. One 240x240 wet/dry Audusse + Rusanov domain spans
+// the bay, seawall and downtown. Water and airborne spray exchange depth
+// in integer hundredths. The flux and momentum solve use float32.
+priv fn glsl_water_swe(is_pass_b: bool) -> str {
+    let defs: str = if is_pass_b {
+        "\n#define W_IN water_next\n#define W_OUT water_state\n#define IS_PASS_B 1\n"
+    } else {
+        "\n#define W_IN water_state\n#define W_OUT water_next\n#define IS_PASS_B 0\n"
+    }
+    join2(join2(glsl_common_header(), defs), r#"
+layout(local_size_x = 16, local_size_y = 16) in;
+
+const float G_SWE = 32.0;
+
+// Conservative Rusanov mass and momentum flux shared by opposing faces.
+// Returns vec3(F_h, F_hu_n, F_hu_t)
+vec3 rusanov_flux(float hL, float uL, float vL, float hR, float uR, float vR) {
+    float cL = abs(uL) + sqrt(G_SWE * max(hL, 0.0));
+    float cR = abs(uR) + sqrt(G_SWE * max(hR, 0.0));
+    float smax = max(cL, cR);
+    float f_h  = 0.5 * (hL * uL + hR * uR) - 0.5 * smax * (hR - hL);
+    float f_un = 0.5 * (hL * uL * uL + 0.5 * G_SWE * hL * hL + hR * uR * uR + 0.5 * G_SWE * hR * hR)
+               - 0.5 * smax * (hR * uR - hL * uL);
+    float f_ut = 0.5 * (hL * uL * vL + hR * uR * vR) - 0.5 * smax * (hR * vR - hL * vL);
+    return vec3(f_h, f_un, f_ut);
+}
+
+// The same grid point must be evaluated identically by both owners of a face.
+// Subtracting dx from an already rounded coordinate can cross a stepped rim.
+float bed_at(int x, int z) {
+    vec2 p = ubo.water_params.xy + (vec2(float(x), float(z)) + 0.5) * ubo.water_params.z;
+    return hydraulicBed(p);
+}
+
+#if IS_PASS_B == 0
+// The immersed volume of the iron sphere excludes water. Push that actual
+// volume to the contact line, using centi-depth increments on the equal-area
+// grid. Pass A only scatters. After a dispatch barrier pass B only gathers.
+float displace_iron(vec2 relative, float r, float bed, float h, float age, float speed) {
+    const float radius = 33.75;
+    float penetration = min(speed * age, radius);
+    if (r >= radius || age > 0.58 || h < 0.01) return 0.0;
+    float underside = radius - penetration - sqrt(max(radius * radius - r * r, 0.0));
+    int amount = int(100.0 * max(0.0, h - max(underside - bed, 0.0)));
+    if (amount < 1) return 0.0;
+    vec2 radial = r > 0.001 ? relative / r : vec2(0.0, 1.0);
+    float edge = sqrt(max(penetration * (2.0 * radius - penetration), 0.0));
+    vec2 to = ironXZ() + radial * (max(r, edge) + 2.4 + 0.08 * r);
+    vec2 cell = (to - ubo.water_params.xy) / ubo.water_params.z - 0.5;
+    ivec2 ij = ivec2(floor(cell));
+    if (min(ij.x, ij.y) < 0 || max(ij.x, ij.y) >= WATER_N - 1) return 0.0;
+    int dst = ij.y * WATER_N + ij.x;
+    vec2 w = fract(cell);
+    int lo = int(float(amount) * (1.0 - w.y) + 0.5);
+    int ll = int(float(lo) * (1.0 - w.x) + 0.5);
+    int ul = int(float(amount - lo) * (1.0 - w.x) + 0.5);
+    atomicAdd(water_imp[dst], ll);
+    atomicAdd(water_imp[dst + 1], lo - ll);
+    atomicAdd(water_imp[dst + WATER_N], ul);
+    atomicAdd(water_imp[dst + WATER_N + 1], amount - lo - ul);
+    return float(amount) * 0.01;
+}
+#else
+// The upper third of the pool belongs only to water. A four-way interleave
+// bounds this dispatch to 14,400 unique writes in 16,384 slots even at peak
+// flooding. A busy slot cancels the launch before any water is debited.
+bool spawn_bore_spray(vec3 p, vec2 v, vec2 radial, uint seed, int idx,
+                      bool crown, bool jet, float speed) {
+    uint slot = 32768u + (atomicAdd(stats[51], 1u) % 16384u);
+    if (splashes[slot].pos_life.w > 0.0) return false;
+    float a = rand01(seed);
+    float b = rand01(seed + 13u);
+    float c = rand01(seed + 37u);
+    float ang = a * 6.2831853;
+    vec2 scatter = vec2(cos(ang), sin(ang));
+    vec2 lateral = v * 0.76 + scatter * (3.0 + 5.0 * c);
+    float up = 8.0 + b * 14.0;
+    if (crown || jet) {
+        // The steep crown and Worthington jet are vertical motions that
+        // depth-averaged SWE alone cannot encode. Resolve their ballistic
+        // component in 3D, limited by the incident normal velocity.
+        float lobe = 0.5 + 0.5 * sin(17.0 * atan(radial.y, radial.x) + 1.7 * c);
+        float apex = jet ? 48.0 + 7.0 * b : 33.0 + 14.0 * lobe + 8.0 * b;
+        up = min(0.55 * speed, sqrt(2.0 * G_SWE * max(apex - p.y, 0.0)));
+        lateral = jet ? scatter * (1.5 + 3.0 * c)
+                      : radial * (12.0 + 9.0 * c) + 3.0 * scatter;
+    }
+    // Retain full precision for ballistic flight. Mark the launch speed
+    // for the blue / ice / foam / clear swaps, including short low jets.
+    splashes[slot].pos_life = vec4(p, 5.0);
+    splashes[slot].vel_scale = vec4(lateral.x, up, lateral.y, 1.0);
+    splashes[slot].rot_ang = vec4(0.0, 0.0, 0.0, up);
+    splashes[slot].col_shape = uvec4(BLUE, 9u, PTYPE_WATER_SPLASH, uint(idx));
+    return true;
+}
+#endif
+
+void main() {
+    int gx = int(gl_GlobalInvocationID.x);
+    int gz = int(gl_GlobalInvocationID.y);
+    if (gx >= WATER_N || gz >= WATER_N) return;
+
+    int idx = gz * WATER_N + gx;
+    float dx = ubo.water_params.z;
+    float wx = ubo.water_params.x + (float(gx) + 0.5) * dx;
+    float wz = ubo.water_params.y + (float(gz) + 0.5) * dx;
+    float dt_swe = 1.0 / 240.0;
+    float dtdx = dt_swe / dx;
+    uint frame = uint(ubo.sim_params.y);
+    float age = ironAge();
+    float speed = age < 0.0 ? 0.0 : clamp(ironSpeed(), 0.0, 170.0);
+    vec2 delta = age < 0.0 ? vec2(0.0) : vec2(wx, wz) - ironXZ();
+    float r = length(delta);
+    vec2 radial = r > 0.001 ? delta / r : vec2(0.0, 1.0);
+    // Four A/B pairs per frame. Only B writes the tick and only A reads
+    // it, so each pair sees one coherent contact radius across workgroups.
+    #if IS_PASS_B == 1
+    if (idx == 0 && age >= 0.0) stats[50] += 1u;
+    int incoming = atomicExchange(water_imp[idx], 0);
+    #else
+    if (age >= 0.0) age = (float(stats[50]) + 0.5) / 120.0;
+    #endif
+
+    vec4 qC = W_IN[idx];
+    float zC = bed_at(gx, gz);
+    if (water_obs[idx] != 0u) {
+        // Hold trapped water in place behind a reflecting boundary until
+        // the structure breaks. Never erase mass when the mask changes.
+        float trapped = max(qC.x, 0.0);
+        #if IS_PASS_B == 1
+        trapped += float(incoming) * 0.01;
+        atomicAdd(stats[36], uint(trapped * 100.0 + 0.5));
+        if ((frame & 1u) == 0u) water_aux[idx] = vec4(0.0, 0.0, 0.0, -1.0);
+        #endif
+        W_OUT[idx] = vec4(trapped, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float hC = max(qC.x, 0.0);
+    vec2 vC = swe_vel(hC, qC.y, qC.z);
+    float etaC = zC + hC;
+
+    // Fetch 4 neighbors with exact closed-domain + building obstacle wall reflection!
+    int idxL = gz * WATER_N + max(gx - 1, 0);
+    int idxR = gz * WATER_N + min(gx + 1, WATER_N - 1);
+    int idxD = max(gz - 1, 0) * WATER_N + gx;
+    int idxU = min(gz + 1, WATER_N - 1) * WATER_N + gx;
+
+    bool wallL = (gx == 0) || (water_obs[idxL] != 0u);
+    bool wallR = (gx == WATER_N - 1) || (water_obs[idxR] != 0u);
+    bool wallD = (gz == 0) || (water_obs[idxD] != 0u);
+    bool wallU = (gz == WATER_N - 1) || (water_obs[idxU] != 0u);
+
+    // X-Left face (i-1/2)
+    float h_xmR = hC;
+    vec3 fL;
+    if (wallL) {
+        fL = vec3(0.0, 0.5 * G_SWE * hC * hC, 0.0);
+    } else {
+        vec4 qL = W_IN[idxL];
+        float hL = max(qL.x, 0.0);
+        vec2 vL = swe_vel(hL, qL.y, qL.z);
+        float zL = bed_at(gx - 1, gz);
+        float zf = max(zL, zC);
+        float h_l = max(zL + hL - zf, 0.0);
+        h_xmR = max(etaC - zf, 0.0);
+        fL = rusanov_flux(h_l, vL.x, vL.y, h_xmR, vC.x, vC.y);
+    }
+
+    // X-Right face (i+1/2)
+    float h_xpL = hC;
+    vec3 fR;
+    if (wallR) {
+        fR = vec3(0.0, 0.5 * G_SWE * hC * hC, 0.0);
+    } else {
+        vec4 qR = W_IN[idxR];
+        float hR = max(qR.x, 0.0);
+        vec2 vR = swe_vel(hR, qR.y, qR.z);
+        float zR = bed_at(gx + 1, gz);
+        float zf = max(zC, zR);
+        h_xpL = max(etaC - zf, 0.0);
+        float h_r = max(zR + hR - zf, 0.0);
+        fR = rusanov_flux(h_xpL, vC.x, vC.y, h_r, vR.x, vR.y);
+    }
+
+    // Z-Down face (j-1/2)
+    float h_zmR = hC;
+    vec3 fD;
+    if (wallD) {
+        fD = vec3(0.0, 0.5 * G_SWE * hC * hC, 0.0);
+    } else {
+        vec4 qD = W_IN[idxD];
+        float hD = max(qD.x, 0.0);
+        vec2 vD = swe_vel(hD, qD.y, qD.z);
+        float zD = bed_at(gx, gz - 1);
+        float zf = max(zD, zC);
+        float h_d = max(zD + hD - zf, 0.0);
+        h_zmR = max(etaC - zf, 0.0);
+        fD = rusanov_flux(h_d, vD.y, vD.x, h_zmR, vC.y, vC.x);
+    }
+
+    // Z-Up face (j+1/2)
+    float h_zpL = hC;
+    vec3 fU;
+    if (wallU) {
+        fU = vec3(0.0, 0.5 * G_SWE * hC * hC, 0.0);
+    } else {
+        vec4 qU = W_IN[idxU];
+        float hU = max(qU.x, 0.0);
+        vec2 vU = swe_vel(hU, qU.y, qU.z);
+        float zU = bed_at(gx, gz + 1);
+        float zf = max(zC, zU);
+        h_zpL = max(etaC - zf, 0.0);
+        float h_u = max(zU + hU - zf, 0.0);
+        fU = rusanov_flux(h_zpL, vC.y, vC.x, h_u, vU.y, vU.x);
+    }
+
+    // Well-balanced Audusse hydrostatic source terms (EXACT lake-at-rest equilibrium!)
+    float sx = 0.5 * G_SWE * (h_xpL * h_xpL - h_xmR * h_xmR);
+    float sz = 0.5 * G_SWE * (h_zpL * h_zpL - h_zmR * h_zmR);
+
+    float h_new  = hC - dtdx * ((fR.x - fL.x) + (fU.x - fD.x));
+    float hu_new = qC.y - dtdx * ((fR.y - fL.y) + (fU.z - fD.z)) + dtdx * sx;
+    float hv_new = qC.z - dtdx * ((fR.z - fL.z) + (fU.y - fD.y)) + dtdx * sz;
+
+    // Keep h,hu,hv consistent when volume leaves a cell. On re-entry,
+    // the displaced volume carries outward momentum from the oblique hit.
+    h_new = max(h_new, 0.0);
+    #if IS_PASS_B == 0
+    if (age >= 0.0 && age < 0.6 && speed > 0.0) {
+        float removed = displace_iron(delta, r, zC, h_new, age, speed);
+        float remain = max(0.0, h_new - removed);
+        float share = remain / max(h_new, 0.00001);
+        hu_new *= share;
+        hv_new *= share;
+        h_new = remain;
+    }
+    #else
+    float added = float(incoming) * 0.01;
+    h_new += added;
+    if (age >= 0.0 && age < 0.6 && r < 45.0) {
+        vec2 impulse = added * min(64.0, 0.52 * speed) * radial;
+        hu_new += impulse.x;
+        hv_new += impulse.y;
+    }
+    #endif
+
+    if (h_new <= 0.002) {
+        hu_new = 0.0;
+        hv_new = 0.0;
+    } else {
+        vec2 vn = swe_vel(h_new, hu_new, hv_new);
+        if (age >= 0.0 && age < 4.8 && speed > 0.0) {
+            // Expanding cavity followed by inward gravitational collapse.
+            // Horizontal impulse scales with the measured iron impact speed.
+            float coupling = clamp(ubo.impact_cfg.z / 2.35, 0.0, 1.15);
+            float launch = min(74.0, 0.59 * speed * coupling);
+            if (r < 58.0 && age < 0.52) {
+                float strength = (1.0 - smoothstep(32.0, 58.0, r))
+                               * (1.0 - smoothstep(0.28, 0.52, age));
+                vn += radial * max(0.0, launch - dot(vn, radial))
+                    * (1.0 - exp(-18.0 * strength * dt_swe));
+            }
+            if (r < 64.0 && age > 0.52 && age < 1.94) {
+                // The cavity itself is nearly dry. The trailing rim must
+                // turn inward first, at a speed set by the available head.
+                float collapse = sin(3.14159265 * (age - 0.52) / 1.42)
+                               * (1.0 - smoothstep(43.0, 64.0, r))
+                               * (1.0 - 0.85 * smoothstep(0.1, 0.8, radial.y))
+                               * smoothstep(2.0, 13.0, r);
+                float head = clamp(max(-zC, h_new), 0.0, 18.0);
+                float inward = min(launch * 0.5, sqrt(2.0 * G_SWE * head));
+                vn -= radial * max(0.0, inward + dot(vn, radial))
+                    * (1.0 - exp(-6.0 * collapse * dt_swe));
+            }
+            // Oblique entry deposits its downrange impulse in a broad fan.
+            // A retarded pressure pulse accelerates the back of the bore,
+            // leaving the front free to steepen, refract and run up the
+            // seawall. Momentum only. Every flooded cell is supplied by flux.
+            if (delta.y > 0.0 && abs(delta.x) < 184.0) {
+                float path = length(delta * vec2(0.52, 1.0));
+                float delay = 0.12 + max(0.0, path - 26.0) / max(launch, 1.0);
+                float elapsed = age - delay;
+                float field = smoothstep(12.0, 44.0, r)
+                            * (1.0 - smoothstep(117.0, 184.0, abs(delta.x)))
+                            * (1.0 - smoothstep(0.0, 58.0, wz));
+                float front = smoothstep(0.0, 0.15, elapsed)
+                            * (1.0 - smoothstep(0.72, 1.55, elapsed));
+                vec2 forward = normalize(vec2(-0.035, 1.0) + 0.16 * radial);
+                vn += forward * max(0.0, launch * field - dot(vn, forward))
+                    * (1.0 - exp(-12.0 * field * front * dt_swe));
+            }
+        }
+        // Manning friction is proportional to n squared. Using n here
+        // instead extinguishes even a deep hydraulic jump at the first road.
+        float n = zC > 0.5 ? 0.018 : 0.007;
+        float drag = 1.0 + n * n * G_SWE * length(vn) * dt_swe
+                   / pow(max(h_new, 0.15), 1.3333333);
+        vec2 momentum = h_new * vn / drag;
+        hu_new = momentum.x;
+        hv_new = momentum.y;
+    }
+
+    vec3 check_q = vec3(h_new, hu_new, hv_new);
+    if (any(isnan(check_q)) || any(isinf(check_q))) {
+        atomicAdd(stats[3], 1u);
+        h_new = hC;
+        hu_new = 0.0;
+        hv_new = 0.0;
+    }
+
+    vec2 vf = swe_vel(h_new, hu_new, hv_new);
+    float spf = length(vf);
+    float eta_new = zC + h_new;
+    float foam_new = qC.w * 0.96;
+    if (h_new > 0.12 && spf > 5.5) {
+        foam_new = max(foam_new, clamp((spf - 4.5) * 0.065, 0.0, 1.0));
+    }
+    if (zC >= 2.0 && h_new > 0.08 && h_new < 2.2 && spf > 2.5) {
+        foam_new = max(foam_new, 0.85);
+    }
+
+    W_OUT[idx] = vec4(h_new, hu_new, hv_new, clamp(foam_new, 0.0, 1.0));
+
+    #if IS_PASS_B == 1
+    // Sample the surrounding input surface for slopes and crest curvature.
+    float etaL = wallL ? eta_new : (bed_at(gx - 1, gz) + max(W_IN[idxL].x, 0.0));
+    float etaR = wallR ? eta_new : (bed_at(gx + 1, gz) + max(W_IN[idxR].x, 0.0));
+    float etaD = wallD ? eta_new : (bed_at(gx, gz - 1) + max(W_IN[idxD].x, 0.0));
+    float etaU = wallU ? eta_new : (bed_at(gx, gz + 1) + max(W_IN[idxU].x, 0.0));
+    float dh_dx = (etaR - etaL) / (2.0 * dx);
+    float dh_dz = (etaU - etaD) / (2.0 * dx);
+    float curv = (eta_new * 4.0 - etaL - etaR - etaD - etaU);
+
+    // Launch from wet cells only. Debit the output immediately, before
+    // counting it, so the frame's h + airborne mass closes on every pass.
+    float slope = length(vec2(dh_dx, dh_dz));
+    bool crown = age >= 0.0 && age < 0.60 && r < 50.0 &&
+                 (incoming > 0 || (eta_new > 1.8 && dot(vf, radial) > 10.0));
+    bool jet = age > 0.80 && age < 2.45 && r < 9.0 &&
+               (dot(vf, radial) < -3.0 || eta_new > 2.0);
+    bool breaking = (eta_new > 3.0 && slope > 0.52 && spf > 6.0)
+                 || (wz >= 18.0 && spf > 12.0 && h_new < 5.0);
+    if (h_new > 0.40 && (crown || jet || breaking) && ((uint(idx) + frame) & 3u) == 0u) {
+        uint seed = pcg_hash(uint(idx) * 59u + frame * 23u + floatBitsToUint(h_new));
+        uint mask = jet ? 0u : (crown ? 3u : 127u);
+        if ((seed & mask) == 0u) {
+            vec3 p = vec3(wx, eta_new + 0.52 + rand01(seed) * 0.5, wz);
+            if (spawn_bore_spray(p, vf, radial, seed, idx, crown, jet, speed)) {
+                float remaining = h_new - 0.04;
+                W_OUT[idx].yz *= remaining / h_new;
+                W_OUT[idx].x = remaining;
+                h_new = remaining;
+                eta_new = zC + h_new;
+            }
+        }
+    }
+
+    // Only B publishes poses. Repeated B passes on the same exposure have
+    // the same tick, and the final pass includes the spray debit. No solver
+    // reads this display cache. Signed codes are downhill (+/-X, +/-Z).
+    if ((frame & 1u) == 0u) {
+        float top = round(eta_new / 0.4);
+        float axis = abs(dh_dx) > abs(dh_dz) ? -sign(dh_dx) : -2.0 * sign(dh_dz);
+        bool front = slope >= 0.18 && h_new >= 1.2 && (spf > 0.9 || abs(eta_new) > 0.4);
+        bool crest = h_new > 0.12 && foam_new > 0.54 &&
+                     (curv > 0.035 || h_new < 1.6 || crown || jet);
+        float start = frame == 0u ? -1.0 : water_aux[idx].w;
+        float tick = float(filmTick());
+        if (start >= 0.0 && tick - start >= 10.0) start = -1.0;
+        if (crest && start < 0.0) start = tick;
+        water_aux[idx] = vec4(h_new, top, front ? axis : 0.0, start);
+    }
+
+    // Round each depth to centi-studs. Counters reset before the last pair.
+    uint mass_u = uint(h_new * 100.0 + 0.5);
+    if (mass_u > 0u) atomicAdd(stats[36], mass_u);
+    if (wz < 18.0 && zC < 0.0 && h_new > 0.2 && eta_new > 0.0) {
+        atomicMax(stats[30], uint(eta_new * 100.0));
+        if (wx >= 76.0 && wx <= 120.0 && abs(wz + 4.0) <= 5.0) {
+            atomicMax(stats[54], uint(eta_new * 100.0));
+        }
+    }
+    // At initialization every cell at z >= 24 is land, even if the
+    // chondrite has since excavated a crater below the old grade.
+    if (wz >= 24.0 && h_new > 0.08) {
+        atomicAdd(stats[38], 1u);
+        atomicMax(stats[39], uint(h_new * 100.0));
+        atomicMax(stats[53], uint(wz * 100.0));
+    }
+    #endif
+}
+"#)
+}
+
+// PASS 7: UNIFIED 49,152-SLOT 3D PBR LEGO PARTICLE ENGINE ("ALL PIECES MATTER!")
+//   0 = PTYPE_WATER_SPLASH : exact +4 mass return to landing SWE cell (wets & flows down city streets!)
+//   1 = PTYPE_FIRE_SMOKE   : thermal buoyancy + toroidal vortex + Stefan-Boltzmann T^4 cooling -> gray LEGO smoke bricks!
+//   2 = PTYPE_SHOCKWAVE    : expanding Friedlander ring of trans-clear LEGO studs racing at shock_speed!
+//   3 = PTYPE_TOMATO_PULP  : persistent glossy red 1x1 studs resting on plaza & swept away by tsunami flood!
+//   4 = PTYPE_GLASS_SHARD  : persistent sparkling 1x2 glass plates bouncing on boulevard & swept by flood current!
+priv fn glsl_splash_step() -> str {
+    join2(glsl_common_header(), r#"
+layout(local_size_x = 256) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= MAX_SPLASH) return;
+
+    float dt = ubo.sim_params.x;
+    SplashStud s = splashes[i];
+    if (s.pos_life.w <= 0.0) return;
+
+    uint ptype = s.col_shape.z;
+    s.pos_life.w -= dt;
+    if (s.pos_life.w <= 0.0) {
+        // If water splash expires in flight, return mass at current cell so ZERO water ever vanishes!
+        if (ptype == PTYPE_WATER_SPLASH) {
+            int gx = clamp(int(floor((s.pos_life.x - ubo.water_params.x) / ubo.water_params.z)), 0, WATER_N - 1);
+            int gz = clamp(int(floor((s.pos_life.z - ubo.water_params.y) / ubo.water_params.z)), 0, WATER_N - 1);
+            atomicAdd(water_imp[gz * WATER_N + gx], 4);
+        }
+        splashes[i] = s;
+        return;
+    }
+
+    if (ptype == PTYPE_WATER_SPLASH) {
+        // Constant gravity, evaluated at the substep midpoint, gives a
+        // parabola independent of how the frame is divided into steps.
+        s.pos_life.xyz += s.vel_scale.xyz * dt;
+        s.pos_life.y -= 16.0 * dt * dt;
+        s.vel_scale.y -= 32.0 * dt;
+        if (s.pos_life.y > 0.0) atomicMax(stats[52], uint(100.0 * s.pos_life.y));
+
+        vec4 sw = sample_swe(s.pos_life.x, s.pos_life.z);
+        float surf_y = max(sw.x, terrain_height(s.pos_life.x, s.pos_life.z));
+        if (s.pos_life.y <= surf_y + 0.15) {
+            // SPLASHDOWN! Return exact +0.04 water mass into the landing SWE cell (ocean OR city street!)
+            int gx = clamp(int(floor((s.pos_life.x - ubo.water_params.x) / ubo.water_params.z)), 0, WATER_N - 1);
+            int gz = clamp(int(floor((s.pos_life.z - ubo.water_params.y) / ubo.water_params.z)), 0, WATER_N - 1);
+            atomicAdd(water_imp[gz * WATER_N + gx], 4);
+            s.pos_life.w = 0.0;
+        }
+    } else if (ptype == PTYPE_FIRE_SMOKE) {
+        // Real Thermal Buoyancy + Stefan-Boltzmann T^4 Radiative Cooling + Toroidal Mushroom Vortex!
+        float temp_k = s.rot_ang.w;
+        float t_amb = 300.0;
+        float rad_cool = 3.6e-11 * temp_k * temp_k * temp_k * temp_k;
+        float conv_cool = 210.0 * max(temp_k - t_amb, 0.0) / t_amb;
+        temp_k = max(t_amb, temp_k - (rad_cool + conv_cool) * dt);
+        s.rot_ang.w = temp_k;
+
+        // Thermal buoyancy lifts blazing fireball fast & gently billows cooled gray LEGO smoke bricks skyward!
+        float buoy = 22.0 * clamp((temp_k - t_amb) / 1450.0, 0.14, 2.5);
+        s.vel_scale.y += buoy * dt;
+
+        // Toroidal mushroom-plume curl vortex around impact crater!
+        if (stats[24] != 0u) {
+            vec2 imp_xz = vec2(uintBitsToFloat(stats[25]), uintBitsToFloat(stats[27]));
+            vec2 rel_xz = s.pos_life.xz - imp_xz;
+            float r = length(rel_xz);
+            if (r > 1.0 && r < 42.0) {
+                vec2 rad_d = rel_xz / r;
+                vec2 tan_d = vec2(-rad_d.y, rad_d.x);
+                float h_rel = s.pos_life.y - 12.0;
+                // Expand outward at top of plume, draw inward near hot stem!
+                float swirl = (h_rel > 22.0) ? 5.5 : -2.2;
+                s.vel_scale.xz += (rad_d * swirl + tan_d * 3.8) * dt;
+            }
+        }
+        s.vel_scale.xyz *= (1.0 - clamp(1.35 * dt, 0.0, 0.35));
+        s.pos_life.xyz += s.vel_scale.xyz * dt;
+        // The last clear studs travel outwards rather than shrinking.
+        if (s.pos_life.w < uintBitsToFloat(s.col_shape.w) * 0.18) {
+            vec2 radial = s.pos_life.xz - blastXZ();
+            s.pos_life.xz += dt * 5.0 * radial / max(1.0, length(radial));
+        }
+    } else if (ptype == PTYPE_SHOCKWAVE) {
+        s.pos_life.xyz += s.vel_scale.xyz * dt;
+    } else {
+        // PTYPE_TOMATO_PULP (3) & PTYPE_GLASS_SHARD (4) — PERSISTENT & SWEPT BY TSUNAMI FLOOD CURRENT!
+        s.vel_scale.y -= 32.0 * dt;
+        s.pos_life.xyz += s.vel_scale.xyz * dt;
+        s.rot_ang.xyz += vec3(s.rot_ang.w, s.rot_ang.w * 0.8, s.rot_ang.w * 1.1) * dt;
+
+        float th = terrain_height(s.pos_life.x, s.pos_life.z);
+        if (s.pos_life.y < th + 0.16) {
+            s.pos_life.y = th + 0.16;
+            float rest = (ptype == PTYPE_GLASS_SHARD) ? 0.34 : 0.04;
+            if (s.vel_scale.y < -1.8) {
+                s.vel_scale.y = -s.vel_scale.y * rest;
+                s.vel_scale.xz *= (ptype == PTYPE_GLASS_SHARD) ? 0.78 : 0.55;
+            } else {
+                s.vel_scale.y = 0.0;
+                s.vel_scale.xz *= 0.82;
+                s.rot_ang.w *= 0.80;
+            }
+        }
+        // Flood current advection sweeps tomato pulp & shattered glass shards down the streets!
+        vec4 sw = sample_swe(s.pos_life.x, s.pos_life.z);
+        if (sw.y > 0.10 && s.pos_life.y < sw.x + 0.4) {
+            s.vel_scale.xz += (sw.zw - s.vel_scale.xz) * clamp(6.0 * dt, 0.0, 0.70);
+            s.vel_scale.y += clamp((sw.x - s.pos_life.y) * 14.0, -4.0, 12.0) * dt;
+            s.rot_ang.w = max(s.rot_ang.w, length(sw.zw) * 0.4);
+        }
+    }
+
+    splashes[i] = s;
+}
+"#)
+}
+
+// Index units. 0..11 opaque, 12..23 transparent, 24..32 opaque shapes 12..20.
+priv fn glsl_draw_header() -> str {
+    join2(glsl_common_header(), r#"
+const uint B_BASE[33] = uint[33](
+    0u, 125000u, 275000u, 370000u, 485000u, 500000u, 512000u, 522000u,
+    531000u, 546000u, 649000u, 679000u, 711000u, 766000u, 846000u, 908000u,
+    1358000u, 1458000u, 1490000u, 1521000u, 1547000u, 1607000u, 1739000u, 1753000u,
+    1769000u, 1770000u, 1771000u, 1772000u, 1773000u, 1774000u, 1775000u, 1776000u,
+    1777000u
+);
+const uint B_CAP[33] = uint[33](
+    125000u, 150000u, 95000u, 115000u, 15000u, 12000u, 10000u, 9000u,
+    15000u, 103000u, 30000u, 32000u, 55000u, 80000u, 62000u, 450000u,
+    100000u, 32000u, 31000u, 26000u, 60000u, 132000u, 14000u, 16000u,
+    1000u, 1000u, 1000u, 1000u, 1000u, 1000u, 1000u, 1000u,
+    36000u
+);
+"#)
+}
+
+priv fn glsl_draw_reset() -> str {
+    join2(glsl_draw_header(), r#"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform MeshMeta { uvec4 offsets[6]; } pc;
+uint first(uint i) { return pc.offsets[i/4u][i%4u]; }
+void main() {
+    uint b=gl_GlobalInvocationID.x;
+    if (b >= 33u) return;
+    uint s=b<12u ? b : b-12u;
+    draw_cmds[b].indexCount=first(s+1u)-first(s);
+    draw_cmds[b].firstIndex=first(s);
+    draw_cmds[b].vertexOffset=0;
+    draw_cmds[b].instanceCount=0u;
+    draw_cmds[b].firstInstance=B_BASE[b];
+    if (b==0u) {
+        stats[37]=0u;
+        stats[40]=0u;
+        stats[63]=0u;
+    }
+    if (b >= 5u && b < 18u) {
+        stats[b] = 0u;
+    }
+    if (b==31u) stats[31]=0u;
+}
+"#)
+}
+
+priv fn glsl_draw_pack() -> str {
+    join2(glsl_draw_header(), r#"
+layout(local_size_x = 256) in;
+
+void emit_inst(uint bucket, vec3 pos, vec4 quat, vec3 he, float shader_mat, uint col, uint packed_fl, uint seed, uint extra_w) {
+    uint slot = atomicAdd(draw_cmds[bucket].instanceCount, 1u);
+    if (slot < B_CAP[bucket]) {
+        uint dst = B_BASE[bucket] + slot;
+        render_inst[dst].pos_scale = vec4(pos, 1.0);
+        render_inst[dst].quat = quat;
+        render_inst[dst].half_mat = vec4(he, shader_mat);
+        render_inst[dst].col_flags = uvec4(col, packed_fl, seed, extra_w);
+        if (bucket < 12u || bucket >= 24u) atomicAdd(stats[16], 1u);
+        else atomicAdd(stats[17], 1u);
+    } else {
+        atomicMin(draw_cmds[bucket].instanceCount, B_CAP[bucket]);
+        atomicAdd(stats[59],1u);
+    }
+}
+
+// All 1x1 effects use this one route to the actual mesh slices. Extents
+// convert the normalized catalog vertices to native part dimensions once.
+// No per-particle size, interpolated pose, pitch, roll or billboard axis.
+const vec4 UPRIGHT = vec4(0.0, 0.0, 0.0, 1.0);
+
+// Order-independent exposure fingerprint. Atomic draw packing can assign
+// different instance indices to identical geometry on successive frames.
+// Even-length pieces have a half-stud midpoint along exactly one axis.
+void auditPose(vec3 p, uint part, uint color, uint seed, int facing) {
+    vec3 units = p * vec3(2.0, 2.5, 2.0);
+    vec3 nearest = round(units);
+    bool strip = part == 3u || part == 4u;
+    ivec3 cell = ivec3(nearest);
+    ivec2 parity = cell.xz & ivec2(1);
+    ivec2 expected = strip ? (abs(facing) == 2 ? ivec2(0,1) : ivec2(1,0)) : ivec2(0);
+    if (any(isnan(units)) || any(isinf(units)) || any(notEqual(parity, expected)) ||
+        any(greaterThan(abs(units - nearest), vec3(0.0005)))) atomicAdd(stats[13], 1u);
+    uint loc = uint(cell.x) * 73856093u ^ uint(cell.y) * 19349663u ^ uint(cell.z) * 83492791u;
+    atomicAdd(stats[63], pcg_hash(loc ^ color ^ pcg_hash(seed) ^ (part << 20u) ^ uint(facing)));
+}
+
+void placeOne(vec3 p, uint part, uint color, float material, uint seed) {
+    bool trans = (color >> 24u) != 255u;
+    uint bucket = part == 20u || trans ? 12u + part : part;
+    uint flags = ((trans ? MAT_GLASS : MAT_LEGO_ABS) << 8u) | (trans ? 1u : 0u);
+    // 3005 uses plain ABS shading. Only the mesh bucket needs the full ID.
+    flags |= (part == 20u ? 0u : part) << 16u;
+    vec3 he = part == 9u ? vec3(0.5, 0.2, 0.5) : vec3(0.5, 0.6, 0.5);
+    vec3 pos = studGrid(p);
+    auditPose(pos, part, color, seed, 0);
+    emit_inst(bucket, pos, UPRIGHT, he, material, color, flags, seed, 0u);
+}
+
+void firePiece(vec3 p, int stage, uint seed, bool tall) {
+    // Bright yellow, trans-orange, trans-red, dark/light bluish gray,
+    // white and finally trans-clear. Never scale the last wisp to zero.
+    const uint dye[7] = uint[7](YELLOW, 0xD9FF800Du, 0xC9C91A09u, DBG, LBG, WHITE, CLEAR);
+    uint part = tall && stage == 0 ? 10u : (tall && stage == 3 ? 20u : 9u);
+    float material = stage < 3 ? 6.5 - float(stage) * 0.7 : (stage == 6 ? 3.2 : 0.0);
+    placeOne(p, part, dye[stage], material, seed);
+    if (stage == 6) atomicAdd(stats[11], 1u);
+    atomicAdd(stats[40], 1u);
+}
+
+void sprayPiece(vec3 p, int stage, uint seed) {
+    const uint dye[4] = uint[4](BLUE, ICE, WHITE, CLEAR);
+    placeOne(p, 9u, dye[stage], (stage == 0 || stage == 2) ? 0.0 : 3.2, seed);
+}
+
+// The solver has 240 samples at pitch 1.6. Rendering uses 192 pairs at
+// pitch 2 over the same 384 studs. Each pair owns a disjoint 2x2 footprint.
+vec4 waterPose(ivec2 cell) {
+    if (any(lessThan(cell, ivec2(0))) || any(greaterThanEqual(cell, ivec2(192))))
+        return vec4(0.0, 0.0, 0.0, -1.0);
+    ivec2 ij = ivec2(floor((vec2(cell) * 2.0 + 1.0) / ubo.water_params.z));
+    return water_aux[ij.y * WATER_N + ij.x];
+}
+uint waterTint(float h) {
+    return h > 7.5 ? 0xDF0055BFu : (h > 3.0 ? 0xDD0077CCu : 0xD739C5EEu);
+}
+float lowEdge(vec4 pose) {
+    return pose.y - (pose.z == 0.0 ? 0.0 : 2.0);
+}
+
+void waterTile(vec2 center, float plate, bool four, int facing, uint color, uint seed) {
+    vec3 he = four ? vec3(2.0, 0.2, 0.5) : vec3(1.0, 0.2, 0.5);
+    vec3 pos = vec3(center.x, plate * 0.4, center.y);
+    vec4 q = facing == 2 ? quat_from_yaw(-1.57079633) : UPRIGHT;
+    auditPose(pos, 3u, color, seed, facing);
+    emit_inst(15u, pos, q, he, 2.0, color,
+              1u | (MAT_GLASS << 8u) | (3u << 16u), seed, 0u);
+}
+
+void waterPatch(uint id) {
+    if (id >= 192u * 192u) return;
+    ivec2 cell = ivec2(int(id % 192u), int(id / 192u));
+    vec4 pose = waterPose(cell);
+    if (pose.x <= 0.07) return;
+    vec2 anchor = ubo.water_params.xy + 2.0 * vec2(cell);
+    uint tint = waterTint(pose.x);
+    bool slope = pose.z != 0.0;
+    bool alongZ = abs(pose.z) == 2.0;
+    vec2 axis = alongZ ? vec2(0.0, 1.0) : vec2(1.0, 0.0);
+    float yaw = alongZ ? -1.57079633 * sign(pose.z) : (pose.z < 0.0 ? 3.14159265 : 0.0);
+    vec4 q = quat_from_yaw(yaw);
+    // Only the exposed height difference needs stacked courses. Neighbors
+    // are read from the same exposure, including at the wet/dry boundary.
+    float levelX = min(lowEdge(waterPose(cell - ivec2(1,0))), lowEdge(waterPose(cell + ivec2(1,0))));
+    float levelZ = min(lowEdge(waterPose(cell - ivec2(0,1))), lowEdge(waterPose(cell + ivec2(0,1))));
+    float bottom = max(pose.y - ceil(pose.x / 0.4), min(levelX, levelZ));
+    float under = pose.y - (slope ? 3.0 : 1.0);
+    int layers = clamp(int(under - bottom) + 1, 0, 256);
+    for (int strip = 0; strip < 2; ++strip) {
+        uint seed = id * 2u + uint(strip);
+        vec2 mid = anchor + 0.5 * axis + float(strip) * axis.yx;
+        for (int k = 0; k < layers; ++k)
+            waterTile(mid, under - float(k), false, alongZ ? 2 : 1, 0xE00055BFu, seed);
+        if (slope) {
+            // 3040: three plates tall, rear stud uphill, low edge along +X.
+            vec3 pos = vec3(mid.x, (pose.y - 1.0) * 0.4, mid.y);
+            auditPose(pos, 4u, tint, seed, int(pose.z));
+            emit_inst(16u, pos, q, vec3(1.0, 0.6, 0.5),
+                      2.3, tint, 1u | (MAT_GLASS << 8u) | (4u << 16u), seed, 0u);
+            atomicAdd(stats[8], 1u);
+        } else {
+            // Identical predicate on both ends. Never bridge dry cells or
+            // leave a missing half when one end turns into a wave front.
+            bool left = ((cell.x + strip) & 1) == 0;
+            vec4 mate = waterPose(cell + ivec2(left ? 1 : -1, 0));
+            bool four = mate.x > 0.07 && mate.z == 0.0 && mate.y == pose.y && waterTint(mate.x) == tint;
+            if (!four || left) {
+                if (four) mid.x += 1.0;
+                waterTile(mid, pose.y, four, four ? 4 : 1, tint, seed);
+                atomicAdd(stats[6], 1u);
+            }
+        }
+    }
+    atomicAdd(stats[7], uint(layers) * 2u);
+    if (pose.w >= 0.0) {
+        int age = int(filmTick()) - int(pose.w);
+        vec2 lip = anchor + axis * (pose.z < 0.0 ? 1.0 : 0.0) + axis.yx * float(id & 1u);
+        sprayPiece(vec3(lip.x, (pose.y + 1.0) * 0.4, lip.y),
+                   age < 2 ? 0 : (age < 4 ? 1 : (age < 7 ? 2 : 3)), id);
+        atomicAdd(stats[12], 1u);
+    }
+}
+
+// A new course is ignited on each exposure at the measured chondrite hit.
+// A lane owns one integer XZ cell in a 41x41 course. Rise decelerates from
+// three plates per tick to one. The early billows form a broad head above
+// a narrower, wind-bent stem. Growth adds neighbors, never larger parts.
+const uint PLUME_LANES = 41u * 41u * 208u;
+void plumeCourse(uint id) {
+    float elapsed = filmAge(24u, 28u);
+    if (elapsed < 0.0) return;
+    int a = int(id / 1681u);
+    int birth = int(round(elapsed * 15.0)) - a;
+    if (birth < 0 || birth > 138) return;
+    vec2 cell = vec2(int(id % 41u) - 20, int((id / 41u) % 41u) - 20);
+    float r = length(cell);
+    float b = float(birth);
+    float age = float(a);
+    uint seed = pcg_hash((id % 1681u) + uint(birth) * 1681u);
+    float scatter = rand01(seed);
+    if (a > 174 + int(33.0 * scatter)) return;
+
+    // Successive pulses of fuel vary in width. Bound each tongue with
+    // scalloped lobes that follow the same course throughout its flight.
+    float fuel = 1.0 - smoothstep(44.0, 139.0, b);
+    float head = 9.0 * exp(-0.0026 * (b - 14.0) * (b - 14.0));
+    float lobe = sin(cell.x * 0.44 + b * 0.23) + cos(cell.y * 0.49 - b * 0.17);
+    float width = 4.0 + 1.5 * sin(b * 0.31) + lobe + scatter + head;
+    // Each new neighbor starts at ignition, even on a rising course.
+    // The mask is constant for its lifetime after this first appearance.
+    float reach = max(0.0, r / max(fuel, 0.0001) - width);
+    if (reach > 5.76 || (r > 4.0 && r < 0.78 * (fuel * width - 2.0) && scatter < 0.82)) return;
+    int start = int(ceil(reach / 0.48));
+    if (a < start) return;
+    int heat = a - start + int(2.0 * lobe + scatter);
+    int stage = heat < 6 ? 0 : (heat < 14 ? 1 : (heat < 23 ? 2 :
+                (heat < 53 ? 3 : (heat < 100 ? 4 : (heat < 147 ? 5 : 6)))));
+    // A tall cone or 3005 can only occupy a three-plate course.
+    bool tall = a < 36 && (stage == 3 || (seed & 3u) == 0u);
+    int plates = 3 * min(a, 36) + 2 * clamp(a - 36, 0, 14) + max(a - 50, 0);
+    vec2 center = round(blastXZ()) + round(vec2(0.135 * age + 2.0 * sin(b * 0.17),
+                                                 2.0 * sin(b * 0.29 + age * 0.065)));
+    float drift = max(age - 92.0, 0.0) * 0.16;
+    vec2 xz = center + cell + round(cell / max(r, 1.0) * drift);
+    firePiece(vec3(xz.x, 8.0 + float(plates) * 0.4, xz.y), stage, seed, tall);
+}
+
+// Rasterize the twisting wall, not a series of rounded polar samples that
+// collide on the inner turns. Each course owns its integer lattice points.
+const uint FUNNEL_LANES = 37u * 37u * 51u;
+const uint CLOUD_LANES = 73u * 39u * 7u;
+void stormPiece(uint id) {
+    int t = int(filmTick());
+    if (t < 72 || t > 217) return;
+    float cx = stormX();
+    float turn = float(t - 72) * 0.32;
+    if (id < FUNNEL_LANES) {
+        int row = int(id / 1369u);
+        // Touch down from the cloud base, then retreat back up the spout.
+        if (row < max(0, max(84 - t, t - 201)) * 4) return;
+        float h = float(row) / 50.0;
+        vec2 d = vec2(int(id % 37u) - 18, int((id / 37u) % 37u) - 18);
+        float r = length(d);
+        if (r < 0.5 || r > 6.0 + 13.0 * h * h) return;
+        float phase = atan(d.y, d.x) - turn + 10.0 * h;
+        float ridge = sin(3.0 * phase) + 0.45 * sin(5.0 * phase + h * 6.0);
+        float edge = 2.8 + 12.0 * h * h + 1.5 * ridge;
+        if (r > edge + 0.8 || r < edge - 1.85) return;
+        vec2 bend = vec2(7.0 * h + 2.0 * sin(turn * 0.4 + h * 7.0) * sin(3.14159 * h), -4.0 * h);
+        vec2 xz = vec2(cx, 39.0) + round(bend) + d;
+        uint dye = ridge > 0.8 ? LBG : (ridge > -0.5 ? DBG : 0xFF333D50u);
+        vec3 p = vec3(xz.x, 6.8 + 1.2 * float(row), xz.y);
+        atomicAdd(stats[9], 1u);
+        if (r > edge) {
+            placeOne(p - vec3(0,0.4,0), 9u, dye, 0.0, id);
+            placeOne(p, 9u, ridge > 1.0 ? WHITE : LBG, 0.0, id);
+        } else {
+            placeOne(p, 20u, dye, 0.0, id);
+        }
+        return;
+    }
+    id -= FUNNEL_LANES;
+    if (id < CLOUD_LANES) {
+        float layer = float(id / 2847u);
+        vec2 d = vec2(int(id % 73u) - 36, int((id / 73u) % 39u) - 19);
+        vec2 uv = d / vec2(34.0, 17.0);
+        float brim = dot(uv, uv) + 0.062 * (layer - 2.5) * (layer - 2.5);
+        // Freeze the occupied silhouette once dispersal begins.
+        float capTurn = 0.32 * float(min(t, 200) - 72);
+        float lobes = 0.14 * sin(d.x * 0.33 + capTurn * 0.22) + 0.10 * cos(d.y * 0.72);
+        if (brim > 1.0 + lobes) return;
+        vec3 p = vec3(cx + 7.0 + d.x, 68.0 + layer * 1.2, 35.0 + d.y);
+        uint color = layer < 2.0 ? 0xFF303846u : (layer < 5.0 ? DBG : LBG);
+        int dispersal = t - 200 - int(6.0 * rand01(id));
+        if (dispersal > 11) return;
+        // Spread neighbors together so no faster cell overtakes a slower
+        // one. Only the color changes and final release are staggered.
+        p.xz += round(d / max(1.0, length(d)) * float(max(t - 200, 0)));
+        if (dispersal >= 0) {
+            color = dispersal < 3 ? LBG : (dispersal < 6 ? WHITE : CLEAR);
+        }
+        placeOne(p, brim > 0.95 || dispersal >= 0 ? 9u : 20u, color,
+                 color == CLEAR ? 3.2 : 0.0, id);
+        return;
+    }
+    id -= CLOUD_LANES;
+    if (!boltLive() || id >= 153u) return;
+    // One segment per plate. Bridge horizontal steps so even the sharp
+    // elbows are continuous from the cloud to the promenade.
+    int n = int(id);
+    int leg = n / 30;
+    int j = n % 30;
+    int dx = (leg & 1) == 0 ? j / 3 : 10 - j / 3;
+    vec3 bolt = vec3(boltX() + float(dx), 67.2 - 0.4 * float(n), 28.0);
+    placeOne(bolt, 9u, YELLOW, 6.5, id);
+    atomicAdd(stats[10], 1u);
+    if (n > 0 && j % 3 == 0) {
+        float side = (leg & 1) == 0 ? -1.0 : 1.0;
+        if (j == 0) side = -side;
+        placeOne(bolt + vec3(side,0,0), 9u, YELLOW, 6.5, id);
+    }
+    if (n >= 55 && n < 93) {
+        float fork = float((n - 53) / 2);
+        vec3 branch = vec3(boltX() + 3.0 + fork, bolt.y, 28.0);
+        placeOne(branch, 9u, YELLOW, 5.8, id);
+        if ((n & 1) != 0) placeOne(branch - vec3(1,0,0), 9u, YELLOW, 5.8, id);
+    }
+}
+
+// Snapshot every live/dead slot, including births and deaths. Integration
+// and SWE return run at full speed. Airborne mass is always from the live
+// pool, never the pose which may be one film frame old.
+void drawParticle(uint i) {
+    SplashStud live = splashes[i];
+    bool water = live.col_shape.z == PTYPE_WATER_SPLASH;
+    if (live.pos_life.w > 0.0 && water) atomicAdd(stats[37], 4u);
+    SplashStud s;
+    if ((uint(ubo.sim_params.y) & 1u) == 0u) {
+        s = live;
+        if (water && s.pos_life.w > 0.0) {
+            float flight = (5.0 - s.pos_life.w) / clamp(s.rot_ang.w / 16.0, 0.5, 5.0);
+            s.rot_ang.x = flight < 0.18 ? 0.0 : (flight < 0.42 ? 1.0 : (flight < 0.77 ? 2.0 : 3.0));
+        } else if (water && filmTick() > 0u) {
+            // A fast rising crest can intercept a ballistic stud early.
+            // Complete the remaining color swaps on the landing cell.
+            SplashStud prior = splashes[MAX_SPLASH + i];
+            if (prior.pos_life.w > 0.0 && prior.rot_ang.x < 3.0) {
+                s.pos_life.w = 0.01;
+                s.rot_ang.x = prior.rot_ang.x + 1.0;
+            }
+        }
+        s.pos_life.xyz = studGrid(s.pos_life.xyz);
+        splashes[MAX_SPLASH + i] = s;
+    } else {
+        s = splashes[MAX_SPLASH + i];
+    }
+    if (s.pos_life.w <= 0.0) return;
+    atomicAdd(stats[5], 1u);
+    vec3 p = s.pos_life.xyz;
+    uint kind = s.col_shape.z;
+    if (kind == PTYPE_WATER_SPLASH) {
+        sprayPiece(p, int(s.rot_ang.x), i);
+        atomicAdd(stats[14], 1u);
+    } else if (kind == PTYPE_FIRE_SMOKE) {
+        float age = 1.0 - s.pos_life.w / uintBitsToFloat(s.col_shape.w);
+        int stage = age < 0.08 ? 0 : (age < 0.18 ? 1 : (age < 0.30 ? 2 :
+                    (age < 0.47 ? 3 : (age < 0.65 ? 4 : (age < 0.82 ? 5 : 6)))));
+        firePiece(p, stage, i, s.col_shape.y == 10u);
+    } else if (kind == PTYPE_SHOCKWAVE) {
+        placeOne(p, 9u, s.pos_life.w < 0.33 ? CLEAR : s.col_shape.x, 3.2, i);
+    } else if (kind == PTYPE_TOMATO_PULP) {
+        emit_inst(9u, p, UPRIGHT, vec3(0.5, 0.2, 0.5), 0.0, s.col_shape.x,
+                  (MAT_TOMATO << 8u) | (15u << 12u) | (9u << 16u), i, 0u);
+    } else if (kind == PTYPE_GLASS_SHARD) {
+        emit_inst(20u, p, UPRIGHT, vec3(1.0, 0.2, 0.5), 1.5, s.col_shape.x,
+                  1u | (MAT_GLASS << 8u) | (8u << 16u), i, 0u);
+    }
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint n_bricks = ubo.counts.x;
+    uint static_cnt = uint(ubo.sim_params.w);
+    uint frame = uint(ubo.sim_params.y);
+    uint launch_f = uint(ubo.asteroid_vel_launch.w);
+
+    // REGION A: Structural Metropolis + Tomato Stack + Steel Pillar + 420-Stud CNT Orbital Spire + Asteroid!
+    if (tid < n_bricks) {
+        BrickBody b = bricks_in[tid];
+        uint cid = b.col_flags_chunk.z;
+        uint root = resolve_root_chunk(cid);
+        if ((cid == CID_PROJECTILE || root == CID_PROJECTILE) && frame + 2u < launch_f) return;
+        uint bid=b.col_flags_chunk.w;
+        if (bid==98u && frame<launch_f+8u) return;
+        uint shape=min(uint(b.half_shape.w+0.5),19u);
+        uint fl=b.col_flags_chunk.y;
+        if (bid==850u && (fl&2u)==0u) return;
+        if (bid==98u && ironAge()>0.22) {
+            fl&=~4u;
+            b.col_flags_chunk.x=0xFF38343Cu;
+        }
+        bool is_trans=(fl&1u)!=0u && shape<12u;
+        bool is_emissive=(fl&4u)!=0u;
+        uint bucket=(shape>=12u || is_trans) ? 12u+shape : shape;
+        float shader_mat=is_emissive ? 5.2 : (is_trans ? 1.5 : 0.0);
+        uint packed_fl=(fl&0xFFF0FFFFu)|((shape<=15u ? shape : 11u)<<16u);
+        if ((fl&8u)!=0u) {
+            // The dark sill tracks its parent independently of the ejected pane.
+            ChunkBody support=chunks[root];
+            vec3 local=b.local_pos_break.xyz;
+            if (chunks[cid].meta.x==CHUNK_WELDED) local+=chunks[cid].local_in_parent.xyz;
+            vec3 pane=b.half_shape.xyz/vec3(0.56,0.38,0.56);
+            float lip=0.07+0.17*rand01(tid);
+            local.y-=(1.0-lip)*pane.y;
+            vec3 sill=support.pos_invmass.xyz+qrot(support.quat,local);
+            emit_inst(3u,sill,support.quat,vec3(pane.x,pane.y*lip,pane.z),0.0,
+                      0xFF20252Cu,(MAT_STEEL<<8u)|(3u<<16u),tid,0u);
+        }
+        emit_inst(bucket, b.pos_invmass.xyz, b.quat, b.half_shape.xyz, shader_mat, b.col_flags_chunk.x, packed_fl, tid, 0u);
+        return;
+    }
+
+    uint lane = tid - n_bricks;
+    if (lane < WATER_CELLS) {
+        waterPatch(lane);
+        return;
+    }
+    lane -= WATER_CELLS;
+    if (lane < OUTER_OCEAN_CNT) {
+        // Lay 96 x 64 rows south of the solver and 12 x 244 on either side.
+        // Each tile spans four integer stud centers, never a stretched slab.
+        int x, z;
+        if (lane < 6144u) {
+            x = -192 + int(lane % 96u) * 4;
+            z = -256 + int(lane / 96u);
+        } else {
+            int side = int(lane - 6144u);
+            x = (side < 2928 ? -240 : 192) + (side % 12) * 4;
+            z = -256 + (side % 2928) / 12;
+        }
+        waterTile(vec2(float(x) + 1.5, float(z)), 0.0, true, 4, 0xDF0055BFu, lane);
+        atomicAdd(stats[31], 1u);
+        return;
+    }
+    lane -= OUTER_OCEAN_CNT;
+    if (lane < FX_CELLS) {
+        if (ubo.counts.z == 1u) {
+            if (lane < PLUME_LANES) plumeCourse(lane);
+            else stormPiece(lane - PLUME_LANES);
+        }
+        return;
+    }
+    lane -= FX_CELLS;
+    if (lane < MAX_SPLASH) {
+        drawParticle(lane);
+        return;
+    }
+
+    // Static World & Boulevard Architecture
+    uint stid = lane - MAX_SPLASH;
+    if (stid < static_cnt) {
+        RenderInst si = statics[stid];
+        uint fl = si.col_flags.y;
+        uint shape = min(fl & 0xFFu, 11u);
+        bool is_trans = (fl & 0x100u) != 0u;
+        bool is_emissive = (fl & 0x200u) != 0u;
+        uint bucket = is_trans ? (12u + shape) : shape;
+        float shader_mat = is_emissive ? max(si.half_mat.w, 5.2) : si.half_mat.w;
+        uint st_mat = is_trans ? MAT_GLASS : ((si.col_flags.x == 0xFF34383Eu || si.col_flags.x == 0xFFB4BAC0u) ? MAT_CONCRETE : MAT_LEGO_ABS);
+        uint packed_fl = (is_trans ? 1u : 0u) | (is_emissive ? 4u : 0u) | (st_mat << 8u) | ((shape & 15u) << 16u);
+        vec3 p=si.pos_scale.xyz;
+        // Lift individual faces from the actual asphalt and crosswalk
+        // strips as the funnel crosses them. The torn subgrade remains,
+        // and the pieces land behind the storm. Never disturb rigid poses.
+        if (ubo.counts.z == 1u && abs(p.y - 5.56) < 0.01 && p.z >= 37.0 && p.z <= 43.0 &&
+            abs(si.half_mat.x - 0.49) < 0.01 && abs(si.half_mat.z - 0.98) < 0.01 &&
+            p.x >= -44.0 && p.x < 66.0 && (pcg_hash(stid) & 3u) != 0u) {
+            float a = stormX() - floor(p.x);
+            if (a >= 0.0) {
+                float f = min(a / 31.0, 1.0);
+                float rise = 4.0 * f * (1.0 - f);
+                float angle = a * 0.56 + p.z;
+                float reach = (5.0 + 5.0 * rand01(stid)) * rise;
+                vec3 torn = vec3(floor(p.x) + 18.0 * f + reach * cos(angle),
+                                 6.4 + (8.0 + 20.0 * rand01(stid + 17u)) * rise,
+                                 p.z + reach * sin(angle));
+                placeOne(torn, 9u, si.col_flags.x | 0xFF000000u, 0.0, stid);
+                si.col_flags.x = 0xFF22262Bu;
+            }
+        }
+        if (p.z>=18.0 && blastAge()>=0.0) {
+            float shift=groundDelta(p.xz);
+            float r=distance(p.xz,blastXZ());
+            si.pos_scale.y+=shift;
+            if ((fl&1024u)!=0u && (bricks_in[si.col_flags.z].col_flags_chunk.y&2u)!=0u) {
+                float top=si.pos_scale.y+si.half_mat.y;
+                si.half_mat.y=max(0.25,(top+13.5)*0.5);
+                si.pos_scale.y=top-si.half_mat.y;
+                si.col_flags.x=0xFF31292Bu;
+                shader_mat=7.25;
+                bucket=3u;
+                packed_fl=(MAT_CONCRETE<<8u)|(3u<<16u);
+            } else if (shift>0.05 && abs(r-ubo.impact_cfg.w)<9.0) {
+                vec2 dir=(p.xz-blastXZ())/max(r,0.01);
+                si.quat=qmul(quat_from_euler(vec3(dir.y,0,-dir.x)*shift*0.085),si.quat);
+            }
+        } else if (p.y < -8.0 && ironAge()>=0.0) {
+            si.pos_scale.y+=terrain_height(p.x,p.z)+10.0;
+        }
+        emit_inst(bucket, si.pos_scale.xyz, si.quat, si.half_mat.xyz, shader_mat, si.col_flags.x, packed_fl, stid, 0u);
+    }
+}
+"#)
+}
+
+// =========================================================================
+// FEATURE-FILM HDR GRAPHICS SHADERS:
+// The sky is a backdrop. Clouds, the flash, smoke and spray are meshes.
+// =========================================================================
+
+priv fn glsl_shadow_vert() -> str {
+    join2(glsl_common_header(), r#"
+layout(location = 0) in vec3 in_pos;
+layout(location = 1) in vec3 in_norm;
+layout(location = 2) in vec2 in_ao_tag;
+
+void main() {
+    RenderInst inst = render_inst[gl_InstanceIndex];
+    vec3 world_pos = inst.pos_scale.xyz + qrot(inst.quat, in_pos * inst.half_mat.xyz);
+    gl_Position = ubo.light_vp * vec4(world_pos, 1.0);
+}
+"#)
+}
+
+priv fn glsl_sky_vert() -> str {
+    r#"#version 450
+layout(location = 0) out vec2 out_uv;
+void main() {
+    vec2 pts[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    gl_Position = vec4(pts[gl_VertexIndex], 0.9999, 1.0);
+    out_uv = pts[gl_VertexIndex] * 0.5 + 0.5;
+}
+"#
+}
+
+// Distant background beyond the modeled shoreline.
+priv fn glsl_sky_frag() -> str {
+    join2(glsl_common_header(), r#"
+layout(location = 0) in vec2 in_uv;
+layout(location = 0) out vec4 out_color;
+
+void main() {
+    vec4 ndc = vec4(in_uv * 2.0 - 1.0, 1.0, 1.0);
+    vec4 wp = ubo.inv_view_proj * ndc;
+    vec3 cam = ubo.cam_pos_time.xyz;
+    vec3 dir = normalize(wp.xyz / wp.w - cam);
+    vec3 sun_dir = normalize(ubo.sun_dir_int.xyz);
+
+    float y = clamp(dir.y, -0.25, 1.0);
+    vec3 zenith = vec3(0.035, 0.17, 0.58);
+    vec3 mid_sky = vec3(0.14, 0.44, 0.88);
+    vec3 horizon = vec3(0.72, 0.82, 0.96);
+    vec3 sky_col = mix(horizon, mid_sky, smoothstep(-0.04, 0.10, y));
+    sky_col = mix(sky_col, zenith, smoothstep(0.10, 0.52, y));
+
+    float sdot = max(dot(dir, sun_dir), 0.0);
+    sky_col += vec3(1.15, 0.66, 0.28) * pow(sdot, 5.5) * 0.58;
+    sky_col += vec3(2.10, 1.48, 0.84) * pow(sdot, 92.0) * 1.15;
+    sky_col += vec3(5.6, 4.4, 3.1) * smoothstep(0.9986, 0.9996, sdot);
+
+    float storm = clamp(min(float(filmTick()) - 71.0, 218.0 - float(filmTick())) / 14.0, 0.0, 1.0);
+    sky_col *= mix(vec3(1.0), vec3(0.44, 0.50, 0.66), storm);
+
+    vec3 col = sky_col;
+
+    // Continue the fixed 1x4 seam spacing to the distant horizon.
+    if (dir.y < -0.0005 && cam.y > -0.2) {
+        float dist = max(0.0, cam.y - 0.2) / max(-dir.y, 0.0005);
+        vec3 hp = cam + dir * min(dist, 4500.0);
+        if (ubo.counts.z == 1u && abs(hp.x) < 211.0 && hp.z > 20.0 && hp.z < 282.0) {
+            col = vec3(0.055, 0.060, 0.070);
+        } else {
+            vec3 wn = vec3(0.0, 1.0, 0.0);
+            vec2 gcell = fract((hp.xz + 0.5) / vec2(4.0, 1.0));
+            float bevel = smoothstep(0.0, 0.04, gcell.x) * smoothstep(0.0, 0.08, gcell.y)
+                        * smoothstep(0.0, 0.04, 1.0 - gcell.x) * smoothstep(0.0, 0.08, 1.0 - gcell.y);
+            float ndv = max(dot(wn, -dir), 0.01);
+            float fres = 0.022 + 0.978 * pow(1.0 - ndv, 5.0);
+            vec3 R = reflect(dir, wn);
+            float glint = pow(max(dot(R, sun_dir), 0.0), 180.0) * 5.2 + pow(max(dot(R, sun_dir), 0.0), 26.0) * 0.48;
+            vec3 deep_sapphire = vec3(0.008, 0.095, 0.30) * (0.86 + 0.14 * bevel);
+            vec3 sky_refl = mix(vec3(0.10, 0.36, 0.78), vec3(1.42, 1.08, 0.68), pow(max(dot(R, sun_dir), 0.0), 3.0));
+            vec3 ocean_col = mix(deep_sapphire, sky_refl, clamp(fres * 0.68 + 0.06, 0.0, 0.85)) + vec3(1.85, 1.46, 1.00) * glint;
+            float h_fade = clamp((dist - 750.0) / 2600.0, 0.0, 0.84);
+            col = mix(ocean_col, horizon * 0.94, h_fade);
+        }
+    }
+
+    out_color = vec4(col, 1.0);
+}
+"#)
+}
+
+priv fn glsl_brick_vert() -> str {
+    join2(glsl_common_header(), r#"
+layout(location = 0) in vec3 in_pos;
+layout(location = 1) in vec3 in_norm;
+layout(location = 2) in vec2 in_ao_tag;
+
+layout(location = 0) out vec3 out_wpos;
+layout(location = 1) out vec3 out_wnorm;
+layout(location = 2) out vec4 out_color;
+layout(location = 3) out vec4 out_meta; // x=ao, y=shader_mat, z=detail_tag, w=inst_var
+layout(location = 4) out vec4 out_shadow_pos;
+layout(location = 5) out vec3 out_lpos;
+layout(location = 6) out vec3 out_lnorm;
+layout(location = 7) flat out uint out_pack; // bits 0..3=phys_mat, 4..7=dmg, 8..11=shape, 12..31=seed_hi
+layout(location = 8) flat out uint out_temp_bits;
+
+vec4 unpack_rgba8(uint c) {
+    float a = float((c >> 24u) & 255u) / 255.0;
+    float r = float((c >> 16u) & 255u) / 255.0;
+    float g = float((c >> 8u) & 255u) / 255.0;
+    float b = float(c & 255u) / 255.0;
+    return vec4(r, g, b, a);
+}
+
+void main() {
+    RenderInst inst = render_inst[gl_InstanceIndex];
+    vec3 he = inst.half_mat.xyz;
+    vec3 local_p = in_pos * he;
+    vec3 world_pos = inst.pos_scale.xyz + qrot(inst.quat, local_p);
+    vec3 scaled_n = normalize(in_norm / max(he, vec3(0.05)));
+    vec3 world_norm = normalize(qrot(inst.quat, scaled_n));
+
+    uint fl = inst.col_flags.y;
+    uint phys_mat = (fl >> 8u) & 0xFu;
+    uint dmg = (fl >> 12u) & 0xFu;
+    uint shape = (fl >> 16u) & 0xFu;
+    float inst_var = rand01(inst.col_flags.z * 73u + 19u);
+
+    out_wpos = world_pos;
+    out_wnorm = world_norm;
+    out_color = unpack_rgba8(inst.col_flags.x);
+    out_meta = vec4(in_ao_tag.x, inst.half_mat.w, in_ao_tag.y, inst_var);
+    out_shadow_pos = ubo.light_vp * vec4(world_pos + world_norm * 0.14, 1.0);
+    out_lpos = local_p;
+    out_lnorm = scaled_n;
+    out_pack = phys_mat | (dmg << 4u) | (shape << 8u) | ((inst.col_flags.z & 0xFFFFFu) << 12u);
+    out_temp_bits = inst.col_flags.w;
+    gl_Position = ubo.view_proj * vec4(world_pos, 1.0);
+}
+"#)
+}
+
+// Direct light received by geometry. Opaque plume studs cast real shadows.
+priv fn glsl_lighting_header() -> str {
+    join2(glsl_common_header(), r#"
+// Narrow-band Planck samples at 610, 550 and 460 nm. Divide each by its
+// 6500 K response for the white point, then expose the red channel.
+vec3 thermalRGB(float kelvin) {
+    float temp = clamp(kelvin, 900.0, 6500.0);
+    const vec3 c2OverLambda = vec3(23586.5, 26159.6, 31277.8);
+    vec3 power = (exp(c2OverLambda / 6500.0) - 1.0) / (exp(c2OverLambda / temp) - 1.0);
+    return power / max(power.r, 1e-12);
+}
+
+vec3 impactLight(vec3 p, vec3 n, vec3 r, float gloss, vec2 epicenter, float age, float level) {
+    if (age < 0.0 || age > 5.0) return vec3(0.0);
+    vec3 delta = vec3(epicenter.x, 16.0 + 9.0 * age, epicenter.y) - p;
+    float d2 = max(dot(delta, delta), 0.01);
+    vec3 l = delta * inversesqrt(d2);
+    float flash = exp(-age * 16.0);
+    float irradiance = (42.0 * flash + 4.8 * exp(-age * 1.05)) / (1.0 + d2 * 0.00052);
+    vec3 tint = thermalRGB(1250.0 + 2250.0 * exp(-age * 1.3) + 3000.0 * flash);
+    float phase = max(dot(n, l), 0.0) + gloss * pow(max(dot(r, l), 0.0), 24.0);
+    return tint * (level * irradiance * phase);
+}
+
+vec3 impactLighting(vec3 p, vec3 n, vec3 r, float gloss) {
+    vec3 light = impactLight(p, n, r, gloss, blastXZ(), filmAge(24u, 28u), 1.0)
+               + impactLight(p, n, r, gloss, ironXZ(), filmAge(45u, 46u), 1.3);
+    if (boltLive()) {
+        vec3 delta = vec3(boltX() + 5.0, clamp(p.y + 6.0, 6.4, 67.2), 28.0) - p;
+        float d2 = max(0.01, dot(delta, delta));
+        float incident = max(dot(n, delta * inversesqrt(d2)), 0.0);
+        light += vec3(1.0, 0.83, 0.4) * ((0.4 + incident) * 7.0 / (1.0 + d2 * 0.002));
+    }
+    return light;
+}
+"#)
+}
+
+// Injection-molded ABS, clearcoat, microtexture and impact illumination.
+priv fn glsl_opaque_frag() -> str {
+    join2(glsl_lighting_header(), r#"
+layout(set = 1, binding = 0) uniform sampler2D shadow_map;
+
+layout(location = 0) in vec3 in_wpos;
+layout(location = 1) in vec3 in_wnorm;
+layout(location = 2) in vec4 in_color;
+layout(location = 3) in vec4 in_meta;
+layout(location = 4) in vec4 in_shadow_pos;
+layout(location = 5) in vec3 in_lpos;
+layout(location = 6) in vec3 in_lnorm;
+layout(location = 7) flat in uint in_pack;
+layout(location = 8) flat in uint in_temp_bits;
+
+layout(location = 0) out vec4 out_color;
+
+float sample_shadow_vogel16(vec4 sp, float ndl, vec2 frag_xy) {
+    vec3 proj = sp.xyz / sp.w;
+    vec2 uv = proj.xy * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) return 1.0;
+    float bias = max(0.0012 * (1.0 - ndl), 0.00028);
+    float texel = 1.0 / float(ubo.counts.w);
+    float rot = fract(52.9829189 * fract(dot(frag_xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
+    float radius = texel * 2.1;
+    float lit = 0.0;
+    for (int i = 0; i < 16; i++) {
+        float fi = float(i) + 0.5;
+        float r = sqrt(fi / 16.0) * radius;
+        float th = fi * 2.39996323 + rot;
+        float d = texture(shadow_map, uv + vec2(cos(th), sin(th)) * r).r;
+        lit += (proj.z - bias <= d) ? 1.0 : 0.0;
+    }
+    return lit / 16.0;
+}
+
+float ggx_D(float ndh, float rough) {
+    float a = rough * rough;
+    float a2 = a * a;
+    float d = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / (3.14159265 * d * d + 1e-5);
+}
+
+// Pad printing in molded-part coordinates (studs), before lighting and
+// clearcoat. The face follows the round head even as its body tumbles.
+float inkMask(float edge, float aa) {
+    return 1.0 - smoothstep(-aa, aa, edge);
+}
+
+vec3 minifigurePrint(uint shape, vec3 p, vec3 n, vec3 dye, float aa) {
+    const vec3 ink = vec3(0.006, 0.008, 0.012);
+    const vec3 ivory = vec3(0.94, 0.91, 0.79);
+    if (shape == 12u && p.z < -0.39) {
+        vec2 st = vec2(0.65 * atan(p.x, -p.z), p.y);
+        vec2 eye = vec2(abs(st.x) - 0.223, st.y - 0.072);
+        float u = clamp(st.x, -0.195, 0.195);
+        vec2 smile = vec2(u, -0.183 + 2.1 * u * u);
+        float dark = min(length(eye) - 0.065, length(st - smile) - 0.025);
+        dye = mix(dye, ink, inkMask(dark, aa));
+        float gleam = length(eye - vec2(-0.013, 0.024)) - 0.017;
+        dye = mix(dye, ivory, inkMask(gleam, aa));
+    }
+    if (shape == 13u && abs(n.y) < 0.9) {
+        // Contrast piping wraps around the jacket. The shield and zipper
+        // stop at the edge of the chest.
+        float stripe = abs(p.y + 0.36);
+        dye = mix(dye, ink, inkMask(stripe - 0.13, aa));
+        dye = mix(dye, ivory, inkMask(stripe - 0.075, aa));
+        if (p.z < -0.47) {
+            float collar = 0.315 + 1.33 * abs(p.x) - p.y;
+            dye = mix(dye, ink, inkMask(min(collar, abs(p.x) - 0.045), aa));
+            dye = mix(dye, ivory, inkMask(collar + 0.068, aa));
+            float pull = max(abs(p.x) - 0.029, abs(p.y - 0.21) - 0.074);
+            dye = mix(dye, vec3(0.82, 0.72, 0.51), inkMask(pull, aa));
+            vec2 badge = p.xy - vec2(0.421, 0.192);
+            float crest = max(max(abs(badge.x) - 0.144, badge.y - 0.135),
+                              abs(badge.x) * 0.58 - badge.y - 0.188);
+            dye = mix(dye, ink, inkMask(crest, aa));
+            dye = mix(dye, vec3(1.0, 0.59, 0.018), inkMask(crest + 0.036, aa));
+        }
+    }
+    return dye;
+}
+
+void main() {
+    vec3 N = normalize(in_wnorm);
+    vec3 LN = normalize(in_lnorm);
+    vec3 V = normalize(ubo.cam_pos_time.xyz - in_wpos);
+    vec3 L = normalize(ubo.sun_dir_int.xyz);
+
+    float ao = in_meta.x;
+    float shader_mat = in_meta.y;
+    float dtag = in_meta.z;
+    float ivar = in_meta.w;
+
+    uint phys_mat = in_pack & 0xFu;
+    uint dmg = (in_pack >> 4u) & 0xFu;
+    uint shape = (in_pack >> 8u) & 0xFu;
+    float inst_seed = float((in_pack >> 12u) & 0xFFFu);
+
+    // Subtle real injection-molded plastic batch variation (+/- 1.8% warm/cool tint + brightness!)
+    vec3 mold_tint = vec3(
+        0.985 + 0.030 * fract(ivar * 3.7),
+        0.988 + 0.024 * fract(ivar * 7.3),
+        0.985 + 0.030 * fract(ivar * 11.1)
+    );
+    vec3 albedo = pow(in_color.rgb, vec3(2.2)) * mold_tint;
+    float printAA = clamp(0.39 * length(fwidth(in_lpos)), 0.003, 0.075);
+    if (shape == 12u || shape == 13u) albedo = minifigurePrint(shape, in_lpos, LN, albedo, printAA);
+
+    // Exposed crater steps radiate through fractures in the cooling crust.
+    // Sample horizontally so the glowing seams continue across adjacent parts.
+    if (shader_mat > 7.2 && shader_mat < 7.3) {
+        float radial = distance(in_wpos.xz, blastXZ()) / max(ubo.impact_cfg.w, 1.0);
+        float ageLava = max(filmAge(24u, 28u), 0.0);
+        vec3 rock = vec3(in_wpos.xz * 0.21, 2.4);
+        float coarse = fbm3(rock);
+        float fissure = 1.0 - smoothstep(0.010, 0.092, abs(coarse - 0.475));
+        float edge = 1.0 - smoothstep(0.16, 1.03, radial);
+        float crust = smoothstep(0.0, 0.82, coarse) * exp(-ageLava * 0.66);
+        float heat = edge * (0.12 + 0.90 * fissure + crust) * exp(-ageLava * 0.074);
+        vec3 basalt = vec3(0.045, 0.032, 0.031) * (0.56 + coarse + max(dot(N, L), 0.0)) * ao;
+        out_color = vec4(basalt + thermalRGB(1020.0 + 1310.0 * heat) * (6.0 * heat * heat), 1.0);
+        return;
+    }
+
+    // Emissive office windows, streetlamps, CNT beacons and meteor veins.
+    if (shader_mat >= 4.0) {
+        if (shader_mat > 6.4 && shader_mat < 6.6) {
+            // Keep the sidewall and top button visible inside yellow light.
+            float face = 0.85 + 0.65 * max(dot(N, L), 0.0) + 0.32 * max(N.y, 0.0);
+            out_color = vec4(albedo * (face * ao * 2.0) + vec3(0.12) * max(N.y, 0.0), 1.0);
+            return;
+        }
+        float em_boost = (shader_mat >= 5.5) ? 7.6 : 3.2;
+        vec3 em_col = albedo * em_boost + vec3(0.24, 0.14, 0.05);
+        // Quench exposed iron at the waterline first. Do not leave a
+        // daylight-bright red sphere sitting at the center of the spray.
+        if (phys_mat == MAT_STEEL && ironAge() >= 0.0 && distance(in_wpos.xz, ironXZ()) < 41.0) {
+            float cooling = exp(-ironAge() * (1.3 + 2.5 * (1.0 - smoothstep(0.0, 27.0, in_wpos.y))));
+            vec3 scale = vec3(0.050, 0.039, 0.033) * (0.54 + max(dot(N, L), 0.0));
+            em_col = mix(scale, em_col, cooling);
+        }
+        out_color = vec4(em_col, 1.0);
+        return;
+    }
+
+    // 1. PROCEDURAL 3D MICRO-SURFACE TEXTURES (Real Plastic Grain, Micro-Scratches, Frosted Pebbled Slopes, Woodgrain, Stone!)
+    vec3 lp = in_lpos + vec3(inst_seed * 0.37, inst_seed * 0.19, inst_seed * 0.53);
+    float micro_grain = vnoise3(lp * 18.0);
+    float smudge = vnoise3(lp * 3.4);
+    float scratch = smoothstep(0.76, 0.94, vnoise3(lp * vec3(28.0, 4.5, 28.0) + vec3(smudge * 2.0)));
+
+    // AUTHENTIC FROSTED PEBBLED LEGO SLOPE TEXTURE (on sloped faces of 45-deg, 33-deg & cheese slopes!)
+    bool is_frosted_slope = (phys_mat == MAT_LEGO_ABS)
+        && (shape == 4u || shape == 5u || shape == 7u)
+        && (abs(LN.y) > 0.22 && abs(LN.y) < 0.94);
+
+    if (is_frosted_slope) {
+        float p0 = vnoise3(lp * 34.0);
+        float px = vnoise3(lp * 34.0 + vec3(0.25, 0.0, 0.0)) - p0;
+        float py = vnoise3(lp * 34.0 + vec3(0.0, 0.25, 0.0)) - p0;
+        float pz = vnoise3(lp * 34.0 + vec3(0.0, 0.0, 0.25)) - p0;
+        N = normalize(N + vec3(px, py, pz) * 0.38);
+    } else if (phys_mat == MAT_CONCRETE || phys_mat == MAT_CHONDRITE) {
+        float c0 = vnoise3(in_wpos * 4.2);
+        float cx = vnoise3(in_wpos * 4.2 + vec3(0.18, 0.0, 0.0)) - c0;
+        float cz = vnoise3(in_wpos * 4.2 + vec3(0.0, 0.0, 0.18)) - c0;
+        N = normalize(N + vec3(cx, 0.0, cz) * (phys_mat == MAT_CHONDRITE ? 0.52 : 0.22));
+        albedo *= (0.90 + 0.20 * c0);
+    } else if (phys_mat == MAT_WOOD) {
+        float wg = sin(lp.x * 16.0 + vnoise3(lp * 4.5) * 4.2) * 0.5 + 0.5;
+        albedo *= (0.86 + 0.26 * wg);
+    } else if (phys_mat == MAT_CNT_ORBITAL) {
+        float weave = sin(in_wpos.x * 14.0) * sin(in_wpos.y * 14.0) * 0.5 + 0.5;
+        albedo *= (0.88 + 0.22 * weave);
+    } else if (phys_mat == MAT_LEGO_ABS) {
+        // Subtle tactile micro-normal perturbation so studio highlights shimmer like real molded ABS!
+        N = normalize(N + vec3(micro_grain - 0.5, smudge - 0.5, scratch - 0.3) * 0.026);
+    }
+
+    // 2. TRUE PER-MATERIAL PHYSICALLY BASED PARAMETERS (Metallic, Roughness, F0, Clearcoat, SSS!)
+    float metallic = 0.0;
+    float rough = 0.18;
+    vec3 F0 = vec3(0.045); // ABS Plastic IOR 1.54!
+    float clearcoat = 0.0;
+    float sss_strength = 0.0;
+
+    if (phys_mat == MAT_STEEL) {
+        metallic = 0.90;
+        rough = clamp(0.24 + (micro_grain - 0.5) * 0.08 + scratch * 0.06, 0.16, 0.38);
+        F0 = mix(vec3(0.04), albedo, metallic);
+    } else if (phys_mat == MAT_TOMATO) {
+        metallic = 0.0;
+        // Waxy skin + wet glistening pulp when squished/ruptured!
+        rough = (dmg >= 6u) ? 0.085 : 0.14;
+        F0 = vec3(0.048);
+        clearcoat = (dmg >= 6u) ? 0.72 : 0.45;
+        sss_strength = 0.85;
+    } else if (phys_mat == MAT_CONCRETE) {
+        rough = clamp(0.62 + (micro_grain - 0.5) * 0.12, 0.46, 0.78);
+        F0 = vec3(0.032);
+    } else if (phys_mat == MAT_WOOD) {
+        rough = clamp(0.46 + (micro_grain - 0.5) * 0.10, 0.34, 0.62);
+        F0 = vec3(0.036);
+    } else if (phys_mat == MAT_CHONDRITE) {
+        rough = 0.78;
+        F0 = vec3(0.030);
+    } else if (phys_mat == MAT_CNT_ORBITAL) {
+        metallic = 0.50;
+        rough = 0.18;
+        F0 = mix(vec3(0.06), albedo, metallic);
+        clearcoat = 0.35;
+    } else {
+        // AUTHENTIC INJECTION-MOLDED LEGO ABS PLASTIC (Dual-Lobe Clearcoat + Micro-Scratches + Frosted Slopes!)
+        float abs_r = is_frosted_slope ? 0.42 : (0.15 + smudge * 0.07 + scratch * 0.07);
+        rough = clamp(abs_r - (dtag >= 0.45 ? 0.035 : 0.0), 0.08, 0.48);
+        F0 = vec3(0.045);
+        clearcoat = is_frosted_slope ? 0.08 : 0.48;
+        sss_strength = (dtag >= 1.0) ? 0.34 : 0.18;
+    }
+
+    vec3 H = normalize(V + L + vec3(1e-7));
+    float ndl = clamp(dot(N, L), 0.0, 1.0);
+    float ndv = clamp(dot(N, V), 0.001, 1.0);
+    float ndh = clamp(dot(N, H), 0.0, 1.0);
+    float vdh = clamp(dot(V, H), 0.0, 1.0);
+
+    // Base GGX Lobe
+    float D = ggx_D(ndh, rough);
+    float k = (rough + 1.0) * (rough + 1.0) * 0.125;
+    float G = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+    vec3 F = F0 + (1.0 - F0) * pow(1.0 - vdh, 5.0);
+    vec3 spec = (D * G * F) / max(4.0 * ndv * ndl, 0.001);
+
+    // Crisp Secondary Clearcoat Lobe (IOR 1.50 mirror plastic coat on LEGO bricks, stud collars & wet tomatoes!)
+    float baseTransmission = 1.0;
+    if (clearcoat > 0.01) {
+        float Dc = ggx_D(ndh, 0.068);
+        float Fc = 0.04 + 0.96 * pow(1.0 - vdh, 5.0);
+        baseTransmission = 1.0 - Fc * clearcoat;
+        spec = spec * baseTransmission + vec3(Dc * Fc * 0.25 * clearcoat);
+    }
+
+    // Extra crisp glint on 12-edge micro-bevels (dtag=0.5) & beveled stud rings (dtag=1.2)!
+    float bevel_boost = (dtag >= 1.15) ? 1.52 : ((dtag >= 0.45) ? 1.28 : 1.0);
+    spec *= bevel_boost;
+
+    float shadow = sample_shadow_vogel16(in_shadow_pos, ndl, gl_FragCoord.xy);
+    vec3 sun_col = vec3(1.64, 1.32, 0.94) * ubo.sun_dir_int.w;
+
+    // Multi-Bounce Sky + Golden Boulevard GI
+    float hemi = N.y * 0.5 + 0.5;
+    vec3 amb_sky = mix(vec3(0.16, 0.17, 0.22), vec3(0.28, 0.50, 0.86), hemi);
+    float fill_ndl = max(dot(N, normalize(vec3(-L.x, 0.35, -L.z))), 0.0);
+    vec3 diff_albedo = albedo * (1.0 - metallic);
+    vec3 amb = (amb_sky * 0.50 + vec3(0.30, 0.24, 0.19) * fill_ndl * 0.34) * diff_albedo * ao;
+
+    // Glossy Fresnel Environment Reflection (strong metallic reflection on Steel & clearcoat sheen on ABS!)
+    float fres = pow(1.0 - ndv, 4.2);
+    vec3 R = reflect(-V, N);
+    vec3 env_refl = mix(vec3(0.32, 0.54, 0.86), vec3(1.25, 0.94, 0.58), pow(max(dot(R, L), 0.0), 4.0));
+    vec3 refl_tint = mix(vec3(1.0), albedo, metallic);
+    float refl_w = mix(dtag >= 0.45 ? 0.22 : 0.15, 0.78, metallic);
+
+    vec3 col = amb + (diff_albedo * baseTransmission * (1.0 - F) / 3.14159265 + spec) * sun_col * ndl * shadow * ao;
+    col += env_refl * refl_tint * (fres * (1.0 - metallic) + metallic * 0.55) * refl_w * ao;
+    col += impactLighting(in_wpos, N, R, 1.0 - rough) * (diff_albedo * 0.64 + F0) * ao;
+
+    // BACKLIT SUBSURFACE SCATTERING (Warm Glow on Sunlit LEGO ABS Studs/Edges & Juicy Red Tomatoes!)
+    if (sss_strength > 0.01) {
+        float back_lit = pow(clamp(dot(-L, V), 0.0, 1.0), 3.0) * 0.55 + clamp(0.35 - ndl, 0.0, 0.35) * 0.65;
+        vec3 sss_tint = (phys_mat == MAT_TOMATO) ? vec3(1.35, 0.16, 0.05) : (albedo * vec3(1.18, 1.02, 0.86));
+        col += sss_tint * sun_col * back_lit * sss_strength * (0.35 + 0.65 * shadow) * ao;
+    }
+
+    // Subtle Atmospheric Aerial Perspective for Distant Horizon Skyline & Orbital Spire
+    float dist = length(ubo.cam_pos_time.xyz - in_wpos);
+    float fog = clamp((dist - 270.0) / 760.0, 0.0, 0.32);
+    vec3 fog_col = mix(vec3(0.42, 0.64, 0.90), vec3(0.82, 0.68, 0.52), pow(max(dot(-V, L), 0.0), 3.0) * 0.45);
+    col = mix(col, fog_col, fog);
+
+    out_color = vec4(col, 1.0);
+}
+"#)
+}
+
+// CRYSTAL-CLEAR OPTICAL LEGO WATER (Screen-Space Beer-Lambert Refraction + Studded Tan Seabed + Golden Caustics
+// + faceted acrylic glints, tempered glass and discrete trans-orange/red.
+priv fn glsl_trans_frag() -> str {
+    join2(glsl_lighting_header(), r#"
+layout(set = 1, binding = 0) uniform sampler2D shadow_map;
+layout(set = 1, binding = 1) uniform sampler2D scene_copy_tex;
+layout(set = 1, binding = 2) uniform sampler2D depth_copy_tex;
+
+layout(location = 0) in vec3 in_wpos;
+layout(location = 1) in vec3 in_wnorm;
+layout(location = 2) in vec4 in_color;
+layout(location = 3) in vec4 in_meta;
+layout(location = 4) in vec4 in_shadow_pos;
+layout(location = 5) in vec3 in_lpos;
+layout(location = 6) in vec3 in_lnorm;
+layout(location = 7) flat in uint in_pack;
+layout(location = 8) flat in uint in_temp_bits;
+
+layout(location = 0) out vec4 out_color;
+
+vec3 reconstruct_bg_world(vec2 uv, float depth) {
+    vec4 ndc = vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec4 wp = ubo.inv_view_proj * ndc;
+    return wp.xyz / wp.w;
+}
+
+float sample_shadow_fast(vec4 sp, float ndl) {
+    vec3 proj = sp.xyz / sp.w;
+    vec2 uv = proj.xy * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) return 1.0;
+    float bias = max(0.0014 * (1.0 - ndl), 0.00035);
+    float d = texture(shadow_map, uv).r;
+    return (proj.z - bias <= d) ? 1.0 : 0.36;
+}
+
+float caustic_web(vec2 p, float t) {
+    vec2 p1 = p * 0.34 + vec2(t * 0.42, -t * 0.31);
+    vec2 p2 = p * 0.46 + vec2(-t * 0.35, t * 0.48);
+    float c1 = abs(sin(p1.x + sin(p1.y * 1.3 + t)) + cos(p1.y + cos(p1.x * 1.1 - t * 0.8)));
+    float c2 = abs(sin(p2.x * 1.2 - cos(p2.y + t * 0.9)) + cos(p2.y * 1.4 + sin(p2.x - t)));
+    return pow(clamp(1.0 - min(c1, c2) * 0.55, 0.0, 1.0), 4.5);
+}
+
+void main() {
+    vec3 N = normalize(in_wnorm);
+    vec3 V = normalize(ubo.cam_pos_time.xyz - in_wpos);
+    vec3 L = normalize(ubo.sun_dir_int.xyz);
+    vec3 H = normalize(V + L + vec3(1e-7));
+    float t = float(filmTick()) / 15.0;
+
+    vec3 base = pow(in_color.rgb, vec3(2.2));
+    float ao = in_meta.x;
+    float shader_mat = in_meta.y;
+    float dtag = in_meta.z;
+
+    // Use the stud's dyed plastic, never a continuous temperature ramp.
+    if (shader_mat >= 4.8) {
+        float key = 0.65 + 0.55 * max(dot(N, L), 0.0) + 0.20 * max(N.y, 0.0);
+        float rim = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 3.0);
+        vec3 light = base * (key * ao * (shader_mat > 5.5 ? 2.7 : 1.9));
+        out_color = vec4(light + 0.16 * rim, in_color.a);
+        return;
+    }
+
+    float ndl = clamp(dot(N, L), 0.0, 1.0);
+    float ndv = clamp(dot(N, V), 0.001, 1.0);
+    float ndh = clamp(dot(N, H), 0.0, 1.0);
+    float shadow = sample_shadow_fast(in_shadow_pos, ndl);
+    vec3 R = reflect(-V, N);
+    vec3 impact = impactLighting(in_wpos, N, R, 2.1);
+    vec3 sun_col = vec3(1.58, 1.32, 0.96) * ubo.sun_dir_int.w;
+    float dist = length(ubo.cam_pos_time.xyz - in_wpos);
+
+    // 2. TEMPERED ARCHITECTURAL GLASS & SHATTERED GLASS SHARDS (IOR 1.52 -> F0 = 0.043, ultra-smooth rough 0.045!)
+    if (shader_mat < 1.95) {
+        float fres = 0.043 + 0.957 * pow(1.0 - ndv, 5.0);
+        vec3 sky_refl = mix(vec3(0.20, 0.44, 0.86), vec3(1.55, 1.18, 0.80), pow(max(dot(R, L), 0.0), 4.0));
+        float sun_spec = pow(max(dot(R, L), 0.0), 260.0) * 5.6;
+        vec3 col = base * (0.26 + 0.56 * ndl * shadow) * ao + sky_refl * fres * 0.92 + sun_col * sun_spec * shadow;
+        col += impact * (0.09 + 0.44 * fres);
+        if (dtag >= 0.45) col += vec3(0.22, 0.30, 0.40) * fres;
+        float fog = clamp((dist - 210.0) / 620.0, 0.0, 0.46);
+        col = mix(col, vec3(0.56, 0.74, 0.94), fog);
+        out_color = vec4(col, clamp(in_color.a * 0.76 + fres * 0.42, 0.44, 0.94));
+        return;
+    }
+
+    // 3. COHESIVE WHITE FOAM CAPS & 1x1 BALLISTIC WATER SPLASH STUDS (shader_mat >= 2.95)!
+    if (shader_mat >= 2.95) {
+        float fres = 0.035 + 0.965 * pow(1.0 - ndv, 4.5);
+        float glint = pow(max(dot(R, L), 0.0), 160.0) * 4.5;
+        float edge_glint = (dtag >= 0.45) ? (0.45 + 1.1 * pow(max(dot(R, L), 0.0), 24.0)) : 0.0;
+        vec3 sky_env = mix(vec3(0.32, 0.62, 0.92), vec3(1.45, 1.16, 0.82), pow(max(dot(R, L), 0.0), 3.0));
+        vec3 col = base * (vec3(0.45, 0.60, 0.78) * 0.65 + sun_col * (0.45 + 0.55 * ndl * shadow)) * ao;
+        col = mix(col, sky_env, fres * 0.36) + sun_col * (glint + edge_glint) * shadow;
+        col += impact * 0.31;
+        float back = pow(clamp(dot(-L, V), 0.0, 1.0), 3.0);
+        col += vec3(0.45, 0.92, 1.15) * back * 0.55;
+        float fog = clamp((dist - 240.0) / 760.0, 0.0, 0.46);
+        col = mix(col, vec3(0.56, 0.74, 0.94), fog);
+        // Clear is a real last material with a visible rim, held for
+        // several exposures. Do not force it back to opaque white foam.
+        out_color = vec4(col, min(0.97, in_color.a + fres * 0.12));
+        return;
+    }
+
+    // 4. CRYSTAL-CLEAR OPTICAL "THE LEGO MOVIE" TRANSLUCENT PLASTIC WATER (TRUE BEER-LAMBERT REFRACTION + CAUSTICS!)
+    vec2 screen_uv = gl_FragCoord.xy / ubo.post_params.xy;
+    vec2 refr_off = (N.xz * 0.015 + in_lnorm.xz * 0.008) * clamp(18.0 / max(dist, 5.0), 0.10, 1.0);
+    vec2 refr_uv = clamp(screen_uv + refr_off, vec2(0.002), vec2(0.998));
+
+    float d_bg = texture(depth_copy_tex, refr_uv).r;
+    if (d_bg < gl_FragCoord.z - 0.0005) {
+        refr_uv = screen_uv;
+        d_bg = texture(depth_copy_tex, screen_uv).r;
+    }
+
+    float optical_depth = 8.0;
+    vec3 bg_radiance = vec3(0.0);
+    vec3 ray_dir = -V;
+
+    if (d_bg < 0.9990) {
+        // REAL OPAQUE SCENE BEHIND WATER (Flooded City Asphalt, Crosswalks, Cars, Seawalls, Piers, Sunken Rubble!)
+        vec3 p_bg = reconstruct_bg_world(refr_uv, d_bg);
+        optical_depth = clamp(length(in_wpos - p_bg), 0.15, 28.0);
+        bg_radiance = texture(scene_copy_tex, refr_uv).rgb;
+        float caust = caustic_web(p_bg.xz, t) * exp(-optical_depth * 0.16) * shadow;
+        bg_radiance += vec3(1.15, 0.98, 0.62) * caust * 0.58;
+    } else {
+        // OPEN OCEAN BAY: Analytically refract down to the STUDDED WARM-TAN LEGO SEABED + GOLDEN CAUSTICS!
+        float z_bed = terrain_height(in_wpos.x, in_wpos.z);
+        float w_depth = max(in_wpos.y - z_bed, 0.25);
+        optical_depth = clamp(w_depth / max(abs(ray_dir.y), 0.30), 0.25, 28.0);
+        vec3 p_bed = in_wpos + refract(ray_dir, N, 0.75) * (w_depth / max(abs(ray_dir.y), 0.35));
+
+        vec2 tile_f = fract(p_bed.xz * 0.25);
+        float tile_seam = smoothstep(0.0, 0.06, tile_f.x) * smoothstep(0.0, 0.06, tile_f.y)
+                        * smoothstep(0.0, 0.06, 1.0 - tile_f.x) * smoothstep(0.0, 0.06, 1.0 - tile_f.y);
+        vec2 stud_f = fract(p_bed.xz * 0.5) - 0.5;
+        float stud_r = length(stud_f);
+        float stud_ring = (1.0 - smoothstep(0.26, 0.32, stud_r)) * (1.08 - 0.18 * smoothstep(0.18, 0.26, stud_r));
+        vec3 tan_sand = vec3(0.68, 0.54, 0.33) * (0.84 + 0.16 * tile_seam) * (0.94 + 0.10 * stud_ring);
+        float caust = caustic_web(p_bed.xz, t) * exp(-w_depth * 0.14) * shadow;
+        bg_radiance = tan_sand * (0.38 + 0.85 * shadow) + vec3(1.45, 1.25, 0.78) * caust * 0.92;
+    }
+
+    // TRUE BEER-LAMBERT OPTICAL ABSORPTION (Shallows Turquoise -> Mid Aquamarine -> Deep Sapphire!)
+    vec3 transmittance = exp(-optical_depth * vec3(0.42, 0.135, 0.068));
+    vec3 jewel_scatter = mix(vec3(0.014, 0.30, 0.44), vec3(0.006, 0.085, 0.26), clamp(optical_depth / 12.0, 0.0, 1.0));
+    vec3 water_body = bg_radiance * transmittance + jewel_scatter * (1.0 - transmittance) * (0.48 + 0.65 * shadow);
+
+    // Backlit translucent acrylic subsurface glow through curling wave slopes & tsunami walls!
+    float back_lit = pow(clamp(dot(-L, V), 0.0, 1.0), 3.0) * 0.52 + (1.0 - ndv) * 0.20;
+    water_body += vec3(0.06, 0.62, 0.78) * back_lit * (shader_mat >= 2.2 ? 1.15 : 0.46) * (0.45 + 0.55 * shadow);
+
+    // Exact Water Fresnel Sky Reflection (IOR 1.333 -> F0 = 0.022) + Glittering Sun Path!
+    float fres = 0.022 + 0.978 * pow(1.0 - ndv, 5.0);
+    vec3 sky_env = mix(vec3(0.12, 0.40, 0.84), vec3(1.45, 1.10, 0.72), pow(max(dot(R, L), 0.0), 3.5));
+
+    // FACETED TRANSLUCENT ACRYLIC LEGO SPECULAR + CHAMFERED EDGE & STUD COLLAR GLINTS!
+    float rough = (dtag >= 0.45) ? 0.045 : 0.068;
+    float a = rough * rough;
+    float a2 = a * a;
+    float denom_d = ndh * ndh * (a2 - 1.0) + 1.0;
+    float D = a2 / (3.14159265 * denom_d * denom_d + 1e-5);
+    float sun_glint = pow(max(dot(R, L), 0.0), 190.0) * 4.4;
+    float edge_sparkle = (dtag >= 1.15) ? 2.15 : ((dtag >= 0.45) ? 1.65 : 1.0);
+    vec3 spec = sun_col * (D * 0.14 + sun_glint) * edge_sparkle * shadow;
+    vec3 acrylic_edge = (dtag >= 0.45) ? (vec3(0.32, 0.84, 1.05) * (0.14 + 0.34 * fres) * ao) : vec3(0.0);
+
+    float fres_mix = clamp(fres * mix(0.76, 0.42, clamp((dist - 160.0) / 380.0, 0.0, 1.0)), 0.02, 0.86);
+    vec3 col = mix(mix(water_body, base, 0.28) * ao, sky_env, fres_mix) + spec + acrylic_edge;
+    col += impact * (0.045 + 0.52 * fres);
+
+    float fog = clamp((dist - 240.0) / 760.0, 0.0, 0.46);
+    col = mix(col, vec3(0.56, 0.74, 0.94), fog);
+
+    out_color = vec4(col, 0.96);
+}
+"#)
+}
+
+// =========================================================================
+// HDR highlights, occlusion and AgX grading.
+// =========================================================================
+
+priv fn glsl_post_bloom_extract() -> str {
+    join2(glsl_common_header(), r#"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 1, binding = 0) uniform sampler2D hdr_tex;
+layout(set = 1, binding = 1) uniform sampler2D depth_tex;
+layout(set = 1, binding = 2, rgba16f) uniform image2D bloom_a;
+layout(set = 1, binding = 3, rgba16f) uniform image2D bloom_b;
+layout(set = 1, binding = 4, rgba8) uniform writeonly image2D final_out;
+layout(set = 1, binding = 5) uniform sampler2D shadow_map;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(bloom_a);
+    if (px.x >= sz.x || px.y >= sz.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(sz);
+    vec2 htex = 0.5 / vec2(ubo.post_params.xy);
+
+    vec3 c = 0.25 * (
+        texture(hdr_tex, uv + vec2(-htex.x, -htex.y)).rgb +
+        texture(hdr_tex, uv + vec2( htex.x, -htex.y)).rgb +
+        texture(hdr_tex, uv + vec2(-htex.x,  htex.y)).rgb +
+        texture(hdr_tex, uv + vec2( htex.x,  htex.y)).rgb
+    );
+    float lum = max(c.r, max(c.g, c.b));
+    float thresh = 1.28;
+    float knee = 0.55;
+    float soft = clamp(lum - thresh + knee, 0.0, 2.0 * knee);
+    soft = (soft * soft) / (4.0 * knee + 1e-5);
+    float contrib = max(soft, lum - thresh) / max(lum, 1e-5);
+    vec3 bright = clamp(c * contrib, vec3(0.0), vec3(16.0));
+    imageStore(bloom_a, px, vec4(bright, 1.0));
+}
+"#)
+}
+
+priv fn glsl_post_bloom_blur() -> str {
+    join2(glsl_common_header(), r#"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant) uniform BlurPC {
+    ivec4 params;
+} pc;
+
+layout(set = 1, binding = 0) uniform sampler2D hdr_tex;
+layout(set = 1, binding = 1) uniform sampler2D depth_tex;
+layout(set = 1, binding = 2, rgba16f) uniform image2D bloom_a;
+layout(set = 1, binding = 3, rgba16f) uniform image2D bloom_b;
+layout(set = 1, binding = 4, rgba8) uniform writeonly image2D final_out;
+layout(set = 1, binding = 5) uniform sampler2D shadow_map;
+
+const float W[5] = float[5](0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(bloom_a);
+    if (px.x >= sz.x || px.y >= sz.y) return;
+
+    ivec2 step_v = pc.params.xy * pc.params.z;
+    bool read_a = (pc.params.w != 0);
+    vec3 acc = (read_a ? imageLoad(bloom_a, px).rgb : imageLoad(bloom_b, px).rgb) * W[0];
+    for (int k = 1; k <= 4; k++) {
+        ivec2 p1 = clamp(px + step_v * k, ivec2(0), sz - ivec2(1));
+        ivec2 p2 = clamp(px - step_v * k, ivec2(0), sz - ivec2(1));
+        vec3 s1 = read_a ? imageLoad(bloom_a, p1).rgb : imageLoad(bloom_b, p1).rgb;
+        vec3 s2 = read_a ? imageLoad(bloom_a, p2).rgb : imageLoad(bloom_b, p2).rgb;
+        acc += (s1 + s2) * W[k];
+    }
+    if (read_a) imageStore(bloom_b, px, vec4(acc, 1.0));
+    else imageStore(bloom_a, px, vec4(acc, 1.0));
+}
+"#)
+}
+
+// 16-tap SSAO, close-up depth of field, restrained bloom and AgX.
+priv fn glsl_post_ssao_tonemap() -> str {
+    join2(glsl_common_header(), r#"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 1, binding = 0) uniform sampler2D hdr_tex;
+layout(set = 1, binding = 1) uniform sampler2D depth_tex;
+layout(set = 1, binding = 2, rgba16f) uniform image2D bloom_a;
+layout(set = 1, binding = 3, rgba16f) uniform image2D bloom_b;
+layout(set = 1, binding = 4, rgba8) uniform writeonly image2D final_out;
+
+vec3 reconstruct_world(vec2 uv, float depth) {
+    vec4 ndc = vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec4 wp = ubo.inv_view_proj * ndc;
+    return wp.xyz / wp.w;
+}
+
+// Troy Sobotka AgX Filmic Tone Mapping (preserves rich LEGO primary reds/yellows/blues without orange clipping!)
+vec3 agx_default_contrast(vec3 x) {
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    return + 15.5     * x4 * x2
+           - 40.14    * x4 * x
+           + 31.96    * x4
+           - 6.868    * x2 * x
+           + 0.4298   * x2
+           + 0.1191   * x
+           - 0.00232;
+}
+
+vec3 agx_tonemap(vec3 val) {
+    const mat3 agx_mat = mat3(
+        0.842479062253094,  0.0423282422610123, 0.0423756549057051,
+        0.0784335999999992, 0.878468636469772,  0.0784336,
+        0.0792237451477643, 0.0791661274605434, 0.879142973793104
+    );
+    const mat3 agx_mat_inv = mat3(
+        1.19687900512017,   -0.0528968517574562, -0.0529716355144438,
+       -0.0980208811401368,  1.15190312990417,   -0.0980434501171241,
+       -0.0990297440797205, -0.0989611768448433,  1.15107367264116
+    );
+    val = max(val, vec3(1e-6));
+    val = agx_mat * val;
+    val = clamp(log2(val), -12.47393, 4.026069);
+    val = (val - (-12.47393)) / (4.026069 - (-12.47393));
+    val = agx_default_contrast(val);
+    val = agx_mat_inv * val;
+    return clamp(val, 0.0, 1.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(final_out);
+    if (px.x >= sz.x || px.y >= sz.y) return;
+
+    vec2 inv_sz = 1.0 / vec2(sz);
+    vec2 uv = (vec2(px) + 0.5) * inv_sz;
+    vec3 hdr = texture(hdr_tex, uv).rgb;
+    float d0 = texture(depth_tex, uv).r;
+
+    vec3 cam = ubo.cam_pos_time.xyz;
+    uint frame = uint(ubo.sim_params.y);
+
+    vec3 hit_p = reconstruct_world(uv, min(d0, 0.99985));
+    vec3 ray_vec = hit_p - cam;
+    float hit_dist = (d0 < 0.9996) ? length(ray_vec) : 1400.0;
+    float ign = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
+
+    // 1. Subtle Macro Tilt-Shift Miniature LEGO Depth-of-Field on Close-Up Shot 1a (F0..112)!
+    if (frame < 112u && hit_dist > 30.0) {
+        float coc = clamp((hit_dist - 30.0) / 72.0, 0.0, 1.0) * 2.4;
+        if (coc > 0.35) {
+            vec3 dof_acc = hdr;
+            float w_acc = 1.0;
+            for (int k = 0; k < 8; k++) {
+                float ang = float(k) * 0.785398 + ign * 6.2831853;
+                vec2 suv = clamp(uv + vec2(cos(ang), sin(ang)) * inv_sz * coc, vec2(0.001), vec2(0.999));
+                float sd = texture(depth_tex, suv).r;
+                if (sd >= d0 - 0.0015) {
+                    dof_acc += texture(hdr_tex, suv).rgb;
+                    w_acc += 1.0;
+                }
+            }
+            hdr = dof_acc / w_acc;
+        }
+    }
+
+    // 2. 16-Tap Depth-Based Hemisphere SSAO!
+    float ssao = 1.0;
+    float ssao_str = ubo.post_params.z;
+    if (d0 < 0.9992 && ssao_str > 0.01) {
+        vec3 P = hit_p;
+        float dL = texture(depth_tex, uv - vec2(inv_sz.x, 0.0)).r;
+        float dR = texture(depth_tex, uv + vec2(inv_sz.x, 0.0)).r;
+        float dU = texture(depth_tex, uv - vec2(0.0, inv_sz.y)).r;
+        float dD = texture(depth_tex, uv + vec2(0.0, inv_sz.y)).r;
+
+        vec3 dPdx = (abs(dR - d0) < abs(dL - d0))
+            ? (reconstruct_world(uv + vec2(inv_sz.x, 0.0), dR) - P)
+            : (P - reconstruct_world(uv - vec2(inv_sz.x, 0.0), dL));
+        vec3 dPdy = (abs(dD - d0) < abs(dU - d0))
+            ? (reconstruct_world(uv + vec2(0.0, inv_sz.y), dD) - P)
+            : (P - reconstruct_world(uv - vec2(0.0, inv_sz.y), dU));
+
+        vec3 N = normalize(cross(dPdy, dPdx) + vec3(1e-6));
+        if (dot(N, cam - P) < 0.0) N = -N;
+        vec3 up_v = (abs(N.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 T = normalize(cross(up_v, N));
+        vec3 B = cross(N, T);
+
+        float radius = clamp(hit_dist * 0.036, 0.72, 3.0);
+        float rot = ign * 6.2831853;
+        float occ = 0.0;
+        for (int k = 0; k < 16; k++) {
+            float fk = float(k) + 0.5;
+            float ang = fk * 2.39996323 + rot;
+            float frac = sqrt(fk / 16.0);
+            vec3 sp = P + (T * cos(ang) + B * sin(ang)) * (frac * radius) + N * ((0.18 + 0.82 * (1.0 - frac * 0.55)) * radius * 0.65);
+            vec4 clip = ubo.view_proj * vec4(sp, 1.0);
+            if (clip.w <= 0.001) continue;
+            vec3 ndc = clip.xyz / clip.w;
+            vec2 suv = ndc.xy * 0.5 + 0.5;
+            if (suv.x > 0.001 && suv.x < 0.999 && suv.y > 0.001 && suv.y < 0.999) {
+                float sd = texture(depth_tex, suv).r;
+                if (sd < ndc.z - 0.00008) {
+                    vec3 hp2 = reconstruct_world(suv, sd);
+                    occ += 1.0 - smoothstep(radius * 0.25, radius * 2.1, length(hp2 - P));
+                }
+            }
+        }
+        float raw_ao = clamp(1.0 - (occ / 16.0) * 1.32, 0.36, 1.0);
+        float hdr_lum = max(hdr.r, max(hdr.g, hdr.b));
+        ssao = mix(mix(1.0, raw_ao, ssao_str), 1.0, smoothstep(1.4, 2.8, hdr_lum));
+    }
+
+    // Filter only actual scene highlights. No synthetic fire, steam or fog.
+    ivec2 bsz = imageSize(bloom_a);
+    vec2 bpos = uv * vec2(bsz) - 0.5;
+    ivec2 b0 = clamp(ivec2(floor(bpos)), ivec2(0), bsz - ivec2(1));
+    ivec2 b1 = clamp(b0 + ivec2(1), ivec2(0), bsz - ivec2(1));
+    vec2 bf = clamp(fract(bpos), 0.0, 1.0);
+    vec3 bloom = mix(
+        mix(imageLoad(bloom_a, ivec2(b0.x, b0.y)).rgb, imageLoad(bloom_a, ivec2(b1.x, b0.y)).rgb, bf.x),
+        mix(imageLoad(bloom_a, ivec2(b0.x, b1.y)).rgb, imageLoad(bloom_a, ivec2(b1.x, b1.y)).rgb, bf.x),
+        bf.y
+    );
+
+    vec3 col = hdr * ssao + bloom * (0.48 * ubo.post_params.w);
+    if (any(isnan(col)) || any(isinf(col))) {
+        atomicAdd(stats[3], 1u);
+        col = vec3(0.0);
+    }
+
+    // Gentle optical vignette
+    vec2 vig_v = uv * 2.0 - 1.0;
+    float vig = 1.0 - dot(vig_v, vig_v) * 0.055;
+    col *= clamp(vig, 0.88, 1.0);
+
+    // True AgX Filmic Tonemap (NOTE: AgX already outputs display sRGB [0,1] — ZERO double-gamma!)
+    // + Feature-Film Cinema Color Correction (Deep Cool Shadows, Warm Golden Highlights, Rich Glossy LEGO Primaries!)
+    col = agx_tonemap(col * 1.15);
+    // Gentle cinema S-curve contrast for rich glossy LEGO depth
+    col = clamp(col * col * (3.0 - 2.0 * col) * 0.22 + col * 0.78, 0.0, 1.0);
+    float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    vec3 grade = mix(vec3(0.945, 0.985, 1.055), vec3(1.055, 1.012, 0.950), smoothstep(0.15, 0.85, luma));
+    col *= grade;
+    // Punchy LEGO cinema saturation (+18% after fixing double-gamma!)
+    col = mix(vec3(luma), col, 1.18);
+    imageStore(final_out, px, vec4(clamp(col, 0.0, 1.0), 1.0));
+}
+"#)
+}
+
+priv struct ShaderSpec {
+    pub dir: str
+    pub name: str
+    pub ext: str
+    pub src: str
+}
+
+priv fn compile_and_validate_shader(spec: ShaderSpec) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    let src_path: str = "${spec.dir}/${spec.name}.${spec.ext}"
+    let spv_path: str = "${spec.dir}/${spec.name}.spv"
+    std.sys.write_text(src_path, spec.src)?
+
+    let cmd_c: std.sys.Command = std.sys.command("/usr/bin/glslc")
+    cmd_c.args.push("-O")
+    cmd_c.args.push("--target-env=vulkan1.2")
+    cmd_c.args.push(src_path.clone())
+    cmd_c.args.push("-o")
+    cmd_c.args.push(spv_path.clone())
+    let _ = std.sys.Process.run(cmd_c) catch {
+        std.sys.Nonzero { output } => {
+            let err_s: str = std.text.from_utf8_slice(output.stderr) catch { std.Malformed { .. } => "<non-utf8 glslc stderr>" }
+            log_line("GLSLC FAILED [${spec.name}.${spec.ext}]:\n$err_s")
+            fail std.sys.Nonzero { output: output }
+        }
+        _ => ?
+    }
+
+    let cmd_v: std.sys.Command = std.sys.command("/usr/bin/spirv-val")
+    cmd_v.args.push("--target-env")
+    cmd_v.args.push("vulkan1.2")
+    cmd_v.args.push(spv_path.clone())
+    let _ = std.sys.Process.run(cmd_v) catch {
+        std.sys.Nonzero { output } => {
+            let err_s: str = std.text.from_utf8_slice(output.stderr) catch { std.Malformed { .. } => "<non-utf8 spirv-val stderr>" }
+            log_line("SPIRV-VAL FAILED [${spec.name}.spv]:\n$err_s")
+            fail std.sys.Nonzero { output: output }
+        }
+        _ => ?
+    }
+
+    let bytes: Vec<u8> = std.sys.Fs.read(spv_path)?
+    log_line("  [OK] Shader ${spec.name}.${spec.ext} -> ${bytes.len()} B SPIR-V (spirv-val PASS)")
+    bytes
+}
+
+pub fn build_all_shaders(shader_dir: str) -> CompiledShaders needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(shader_dir)?
+    log_line("Compiling & validating 21 V6 stop-motion shaders (glslc + spirv-val)...")
+    let sync_clear: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "sync_clear", ext: "comp", src: glsl_sync_clear() })?
+    let hash_insert: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "hash_insert", ext: "comp", src: glsl_hash_insert() })?
+    let material_stress: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "material_stress", ext: "comp", src: glsl_material_stress() })?
+    let phys_solve: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "physics_solve", ext: "comp", src: glsl_physics_solve() })?
+    let chunk_integrate: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "chunk_integrate", ext: "comp", src: glsl_chunk_integrate() })?
+    let loose_integrate: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "loose_integrate", ext: "comp", src: glsl_loose_integrate() })?
+    let water_swe_a: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "water_swe_a", ext: "comp", src: glsl_water_swe(false) })?
+    let water_swe_b: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "water_swe_b", ext: "comp", src: glsl_water_swe(true) })?
+    let splash_step: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "splash_step", ext: "comp", src: glsl_splash_step() })?
+    let draw_reset: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "draw_reset", ext: "comp", src: glsl_draw_reset() })?
+    let draw_pack: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "draw_pack", ext: "comp", src: glsl_draw_pack() })?
+
+    let post_bloom_extract: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "post_bloom_extract", ext: "comp", src: glsl_post_bloom_extract() })?
+    let post_bloom_blur: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "post_bloom_blur", ext: "comp", src: glsl_post_bloom_blur() })?
+    let post_ssao_tonemap: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "post_ssao_tonemap", ext: "comp", src: glsl_post_ssao_tonemap() })?
+
+    let shadow_vert: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "shadow", ext: "vert", src: glsl_shadow_vert() })?
+    let sky_vert: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "sky", ext: "vert", src: glsl_sky_vert() })?
+    let sky_frag: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "sky", ext: "frag", src: glsl_sky_frag() })?
+    let brick_v: str = glsl_brick_vert()
+    let opaque_vert: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "opaque", ext: "vert", src: brick_v.clone() })?
+    let opaque_frag: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "opaque", ext: "frag", src: glsl_opaque_frag() })?
+    let trans_vert: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "trans", ext: "vert", src: brick_v })?
+    let trans_frag: Vec<u8> = compile_and_validate_shader(ShaderSpec { dir: shader_dir.clone(), name: "trans", ext: "frag", src: glsl_trans_frag() })?
+
+    CompiledShaders {
+        sync_clear: sync_clear,
+        hash_insert: hash_insert,
+        material_stress: material_stress,
+        phys_solve: phys_solve,
+        chunk_integrate: chunk_integrate,
+        loose_integrate: loose_integrate,
+        water_swe_a: water_swe_a,
+        water_swe_b: water_swe_b,
+        splash_step: splash_step,
+        draw_reset: draw_reset,
+        draw_pack: draw_pack,
+        post_bloom_extract: post_bloom_extract,
+        post_bloom_blur: post_bloom_blur,
+        post_ssao_tonemap: post_ssao_tonemap,
+        shadow_vert: shadow_vert,
+        sky_vert: sky_vert,
+        sky_frag: sky_frag,
+        opaque_vert: opaque_vert,
+        opaque_frag: opaque_frag,
+        trans_vert: trans_vert,
+        trans_frag: trans_frag,
+    }
+}

@@ -1,0 +1,3115 @@
+namespace everbrick
+
+// ============================================================================
+// Everbrick Mechanical Dynamics Engine in Pure Blood 0.0.23 (`caps: []`)
+// ============================================================================
+//
+// Pillar #4 of Everbrick High-Realism Physics:
+//   1. BeamNG-Grade N-Wheel Spring-Damper Suspension & Pacejka Magic Formula Tires
+//      - Independent wheel-arc multi-ray suspension sweeps (smooth brick curb climb)
+//      - Asymmetric bump/rebound damping, progressive bump-stops, anti-roll bars
+//      - Real off-center forces & torques (r_wheel x F) driving chassis roll, dive, squat
+//      - Pacejka Magic Formula longitudinal/lateral traction + combined-slip ellipse
+//      - Newton's 3rd Law reaction forces onto movable road/bridge/rubble bricks
+//   2. 6-DOF Blade-Element Aerodynamics (Asymmetric Damage Capable)
+//      - Per-panel aerodynamic evaluation at true brick COM offsets (v_local = v + w x r)
+//      - Nonlinear pre-stall / post-stall C_L(alpha) and C_D(alpha) airfoil polars
+//      - Wieselsberger ground effect near runways, natural roll/pitch/yaw damping
+//      - Mid-flight asymmetric panel detachment -> real rolling spiral/spin
+//      - Propeller/jet thrusters + torque reaction + shock-absorbing landing gear
+//   3. Real Technic Mechanical Powertrains, Differentials, Worm Gears & Slip Clutch
+//      - DC electric motor torque-RPM curve: tau(w) = tau_stall * (u - w / w_max)
+//      - Arbitrary Technic gear ratio chains (8T/12T/16T/20T/24T/36T/40T)
+//      - Open, Limited-Slip (LSD) and Locked differentials with real half-shaft inertias
+//      - Self-locking worm gears (forward drives, reverse back-drive locks rigidly)
+//      - 24T white Technic slip clutch protecting brick axles above tau_clutch
+//   4. Projectile Ballistics, Newton's 3rd Law Recoil & Structural Impact Energy
+//      - Exact momentum-conserving cannon firing impulse (-m_proj * v_proj) + off-center torque
+//      - RK4 quadratic-drag + gravity ballistic arcs with swept raycast anti-tunneling
+//      - Exact impact kinetic energy E_k = 0.5*m*v^2 & impulse events for structural_fea
+
+// ----------------------------------------------------------------------------
+// Constants & Kind Tags
+// ----------------------------------------------------------------------------
+
+pub const MECH_DYNAMICS_VERSION: u32 = 100u32
+
+pub const MECH_AERO_LEFT_WING: u32 = 0u32
+pub const MECH_AERO_RIGHT_WING: u32 = 1u32
+pub const MECH_AERO_H_STAB: u32 = 2u32
+pub const MECH_AERO_V_FIN: u32 = 3u32
+pub const MECH_AERO_FUSELAGE: u32 = 4u32
+pub const MECH_AERO_CANARD: u32 = 5u32
+
+pub const MECH_CTRL_NONE: u32 = 0u32
+pub const MECH_CTRL_AILERON: u32 = 1u32
+pub const MECH_CTRL_ELEVATOR: u32 = 2u32
+pub const MECH_CTRL_RUDDER: u32 = 3u32
+pub const MECH_CTRL_FLAP: u32 = 4u32
+
+pub const MECH_STAGE_SPUR: u32 = 0u32
+pub const MECH_STAGE_WORM: u32 = 1u32
+pub const MECH_STAGE_CLUTCH: u32 = 2u32
+
+pub const MECH_DIFF_OPEN: u32 = 0u32
+pub const MECH_DIFF_LSD: u32 = 1u32
+pub const MECH_DIFF_LOCKED: u32 = 2u32
+
+pub const MECH_WHEEL_FREE: u32 = 0u32
+pub const MECH_WHEEL_STEER: u32 = 1u32
+pub const MECH_WHEEL_DRIVEN: u32 = 2u32
+pub const MECH_WHEEL_STEER_DRIVEN: u32 = 3u32
+
+// ----------------------------------------------------------------------------
+// Internal Math & Attitude Helpers
+// ----------------------------------------------------------------------------
+
+@inline(always)
+priv fn md_abs(v: f64) -> f64 { std.f64.abs(v) }
+
+@inline(always)
+priv fn md_min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+@inline(always)
+priv fn md_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+@inline(always)
+priv fn md_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn md_sign(v: f64) -> f64 {
+    if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }
+}
+
+@inline(always)
+priv fn md_smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let span: f64 = e1 - e0
+    if span <= 1.0e-12 {
+        return if x >= e1 { 1.0 } else { 0.0 }
+    }
+    let t: f64 = md_clamp((x - e0) / span, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline(always)
+priv fn md_lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+/// Extract attitude angles (pitch, roll, yaw) in radians from an Everbrick body quaternion.
+/// Everbrick axes: +X = left, +Y = up, +Z = forward (nose).
+/// - `pitch > 0`: nose UP (rear squat under acceleration / climbing aircraft)
+/// - `pitch < 0`: nose DOWN (nose-dive under braking / diving aircraft)
+/// - `roll > 0`: right side / right wing DOWN (outward lean in a left turn)
+/// - `yaw > 0`: nose turned LEFT (+X)
+pub fn mech_body_attitude(q: Quat) -> (f64, f64, f64) {
+    let left: Vec3 = quat_rotate(q, vec3(1.0, 0.0, 0.0))
+    let up: Vec3 = quat_rotate(q, vec3(0.0, 1.0, 0.0))
+    let fwd: Vec3 = quat_rotate(q, vec3(0.0, 0.0, 1.0))
+    let pitch: f64 = std.f64.asin(md_clamp(fwd.y, -1.0, 1.0))
+    let roll: f64 = std.f64.atan2(left.y, up.y)
+    let yaw: f64 = std.f64.atan2(fwd.x, fwd.z)
+    (pitch, roll, yaw)
+}
+
+/// Extract body-frame angular rates `(pitch_rate, roll_rate, yaw_rate)` in rad/s.
+/// Signs match `mech_body_attitude`:
+/// - `pitch_rate > 0`: pitching nose UP (`-w_loc.x`)
+/// - `roll_rate > 0`: rolling right-wing DOWN (`+w_loc.z`)
+/// - `yaw_rate > 0`: yawing nose LEFT (`+w_loc.y`)
+pub fn mech_body_rates(q: Quat, ang_vel_world: Vec3) -> (f64, f64, f64) {
+    let w_loc: Vec3 = quat_rotate_inv(q, ang_vel_world)
+    (-w_loc.x, w_loc.z, w_loc.y)
+}
+
+/// Pacejka Magic Formula 1996 normalized curve:
+///   y(x) = D * sin(C * atan(B * x - E * (B * x - atan(B * x))))
+@inline(always)
+pub fn mech_pacejka_eval(slip: f64, b: f64, c: f64, d: f64, e: f64) -> f64 {
+    let bx: f64 = b * slip
+    let inner: f64 = bx - e * (bx - std.f64.atan(bx))
+    d * std.f64.sin(c * std.f64.atan(inner))
+}
+
+/// Nonlinear airfoil polar returning `(C_L, C_D, is_stalling)` across full 360-degree AoA.
+/// Linear lift rise -> realistic critical stall drop above `stall_aoa_rad` -> post-stall flat-plate regime.
+pub fn mech_airfoil_polar(
+    alpha_rad: f64,
+    cl_zero: f64,
+    cl_slope: f64,
+    stall_aoa_rad: f64,
+    cd_zero: f64,
+    aspect_ratio: f64,
+    oswald_e: f64,
+    ground_effect_ind: f64,
+) -> (f64, f64, bool) {
+    let a: f64 = md_clamp(alpha_rad, -std.f64.PI, std.f64.PI)
+    let abs_a: f64 = md_abs(a)
+    let sa: f64 = md_max(0.10, stall_aoa_rad)
+    let ar: f64 = md_max(1.0, aspect_ratio)
+    let oe: f64 = md_clamp(oswald_e, 0.3, 1.0)
+    let ge: f64 = md_clamp(ground_effect_ind, 0.25, 1.0)
+
+    // Wieselsberger ground effect boosts lift slope slightly while slashing induced drag
+    let lift_ge: f64 = 1.0 + 0.20 * (1.0 - ge)
+    let cl_linear: f64 = (cl_zero + cl_slope * a) * lift_ge
+
+    // Smooth post-stall blend: sharp drop above critical AoA into Newtonian flat-plate curve
+    let w_stall: f64 = md_smoothstep(sa, sa + 0.13, abs_a)
+    let cl_post: f64 = 0.92 * std.f64.sin(2.0 * a)
+    let cl: f64 = md_lerp(cl_linear, cl_post, w_stall)
+
+    let cd_ind: f64 = (cl * cl) / (std.f64.PI * oe * ar) * ge
+    let cd_pre: f64 = cd_zero + cd_ind
+    let s_a: f64 = std.f64.sin(a)
+    let cd_post: f64 = cd_zero + 1.65 * s_a * s_a
+    let cd: f64 = md_lerp(cd_pre, cd_post, w_stall)
+
+    let stalling: bool = abs_a > sa
+    (cl, cd, stalling)
+}
+
+// ============================================================================
+// 1. N-Wheel BeamNG-Grade Spring-Damper Suspension & Pacejka Tire Model
+// ============================================================================
+
+pub struct MechWheel {
+    pub attach_local: Vec3
+    pub susp_axis_local: Vec3
+    pub rest_length: f64
+    pub wheel_radius: f64
+    pub max_compression: f64
+    pub spring_k: f64
+    pub damper_bump: f64
+    pub damper_rebound: f64
+    pub bump_stop_k: f64
+    pub anti_roll_k: f64
+    pub pair_wheel_idx: i32
+
+    pub steerable: bool
+    pub steer_ratio: f64
+    pub driven: bool
+    pub drive_share: f64
+    pub brake_torque_max: f64
+    pub handbrake_factor: f64
+    pub wheel_inertia: f64
+    pub rolling_resistance: f64
+    pub nominal_load: f64
+    pub load_sensitivity: f64
+
+    // Pacejka longitudinal (X) and lateral (Y) Magic Formula coefficients
+    pub pacejka_bx: f64
+    pub pacejka_cx: f64
+    pub pacejka_dx: f64
+    pub pacejka_ex: f64
+    pub pacejka_by: f64
+    pub pacejka_cy: f64
+    pub pacejka_dy: f64
+    pub pacejka_ey: f64
+
+    // Dynamic state & telemetry
+    pub in_contact: bool
+    pub contact_body_idx: i32
+    pub contact_point: SectorPos
+    pub contact_normal: Vec3
+    pub compression: f64
+    pub prev_compression: f64
+    pub compression_vel: f64
+    pub normal_force: f64
+    pub steer_angle: f64
+    pub spin_omega: f64
+    pub spin_angle: f64
+    pub slip_ratio: f64
+    pub slip_angle: f64
+    pub long_force: f64
+    pub lat_force: f64
+    pub skid_intensity: f64
+    pub drive_torque_in: f64
+    pub brake_torque_in: f64
+}
+
+pub struct MechVehicle {
+    pub body_idx: i32
+    pub wheels: Vec<MechWheel>
+    pub wheelbase: f64
+    pub track_width: f64
+    pub max_steer_rad: f64
+    pub engine_max_torque: f64
+    pub engine_max_speed: f64
+    pub drag_area_cd: f64
+    pub downforce_coeff: f64
+    pub use_external_drivetrain: bool
+
+    // Controls
+    pub throttle_cmd: f64
+    pub brake_cmd: f64
+    pub steer_cmd: f64
+    pub handbrake_cmd: f64
+
+    // Live telemetry
+    pub speed_fwd: f64
+    pub speed_lat: f64
+    pub pitch_rad: f64
+    pub roll_rad: f64
+    pub yaw_rad: f64
+    pub wheels_in_contact: u32
+    pub front_mean_comp: f64
+    pub rear_mean_comp: f64
+    pub left_mean_comp: f64
+    pub right_mean_comp: f64
+    pub max_skid: f64
+}
+
+pub fn mech_make_wheel(
+    attach_local: Vec3,
+    rest_length: f64,
+    wheel_radius: f64,
+    spring_k: f64,
+    damper_bump: f64,
+    damper_rebound: f64,
+    wheel_role: u32,
+    nominal_load: f64,
+) -> MechWheel {
+    let steerable: bool = (wheel_role & MECH_WHEEL_STEER) != 0u32
+    let driven: bool = (wheel_role & MECH_WHEEL_DRIVEN) != 0u32
+    MechWheel {
+        attach_local,
+        susp_axis_local: vec3(0.0, -1.0, 0.0),
+        rest_length,
+        wheel_radius,
+        max_compression: rest_length * 0.82,
+        spring_k,
+        damper_bump,
+        damper_rebound,
+        bump_stop_k: spring_k * 6.0,
+        anti_roll_k: spring_k * 0.25,
+        pair_wheel_idx: -1,
+        steerable,
+        steer_ratio: if steerable { 1.0 } else { 0.0 },
+        driven,
+        drive_share: if driven { 0.5 } else { 0.0 },
+        brake_torque_max: nominal_load * wheel_radius * 1.45,
+        handbrake_factor: if !steerable { 1.0 } else { 0.0 },
+        wheel_inertia: md_max(0.25, 0.45 * wheel_radius * wheel_radius),
+        rolling_resistance: 0.015,
+        nominal_load: md_max(1.0, nominal_load),
+        load_sensitivity: 0.06,
+        pacejka_bx: 10.5,
+        pacejka_cx: 1.85,
+        pacejka_dx: 1.15,
+        pacejka_ex: 0.95,
+        pacejka_by: 8.8,
+        pacejka_cy: 1.65,
+        pacejka_dy: 1.10,
+        pacejka_ey: 0.94,
+        in_contact: false,
+        contact_body_idx: -2,
+        contact_point: sector_pos_local(0.0, 0.0, 0.0),
+        contact_normal: vec3(0.0, 1.0, 0.0),
+        compression: 0.0,
+        prev_compression: 0.0,
+        compression_vel: 0.0,
+        normal_force: 0.0,
+        steer_angle: 0.0,
+        spin_omega: 0.0,
+        spin_angle: 0.0,
+        slip_ratio: 0.0,
+        slip_angle: 0.0,
+        long_force: 0.0,
+        lat_force: 0.0,
+        skid_intensity: 0.0,
+        drive_torque_in: 0.0,
+        brake_torque_in: 0.0,
+    }
+}
+
+/// Multi-ray tire-envelope sweep along the wheel's lower circular arc so wheels roll
+/// smoothly over 2-plate / 3-plate LEGO brick curbs and rubble without edge snagging.
+/// When `use_arc_sweep == false` (no non-floor obstacle bodies near the vehicle), a single
+/// center ray is mathematically identical on a flat plane and 5x faster.
+priv fn mech_sweep_wheel_contact(
+    world: UnifiedWorld,
+    ignore_idx: i32,
+    p_attach: SectorPos,
+    susp_down: Vec3,
+    wheel_fwd: Vec3,
+    rest_length: f64,
+    wheel_radius: f64,
+    use_arc_sweep: bool,
+) -> (bool, i32, f64, SectorPos, Vec3) {
+    if !use_arc_sweep {
+        let hit: RaycastHit = world_raycast(world, p_attach, susp_down, rest_length + wheel_radius, ignore_idx)
+        if hit.hit {
+            let comp: f64 = rest_length - (hit.dist - wheel_radius)
+            if comp > 0.0 {
+                return (true, hit.body_idx, comp, hit.point, hit.normal)
+            }
+        }
+        return (false, -2, 0.0, p_attach, vec3(0.0, 1.0, 0.0))
+    }
+
+    let best_hit: bool = false
+    let best_body: i32 = -2
+    let best_comp: f64 = -1.0
+    let best_pt: SectorPos = p_attach
+    let best_n: Vec3 = vec3(0.0, 1.0, 0.0)
+    let best_s_frac: f64 = 0.0
+
+    // 5-ray arc profile across lower wheel perimeter: s in [-0.68R, -0.36R, 0, +0.36R, +0.68R]
+    let fracs: [f64; 5] = [-0.68, -0.36, 0.0, 0.36, 0.68]
+    for k in 0i32..5i32 {
+        let sf: f64 = fracs[k.to_u64()]
+        let s_off: f64 = sf * wheel_radius
+        let chord_h: f64 = wheel_radius * std.f64.sqrt(md_max(0.04, 1.0 - sf * sf))
+        let ray_origin: SectorPos = sector_add(p_attach, vec3_scale(wheel_fwd, s_off))
+        let max_len: f64 = rest_length + chord_h
+        let hit: RaycastHit = world_raycast(world, ray_origin, susp_down, max_len, ignore_idx)
+        if hit.hit {
+            let comp: f64 = rest_length - (hit.dist - chord_h)
+            if comp > 0.0 && comp > best_comp {
+                best_hit = true
+                best_body = hit.body_idx
+                best_comp = comp
+                best_pt = hit.point
+                best_n = hit.normal
+                best_s_frac = sf
+            }
+        }
+    }
+
+    if best_hit && md_abs(best_s_frac) > 0.05 {
+        // Gently tilt effective contact normal along wheel circle tangent on leading/trailing curb hits
+        let tilted: Vec3 = vec3_sub(best_n, vec3_scale(wheel_fwd, best_s_frac * 0.28))
+        best_n = vec3_norm(tilted)
+    }
+
+    (best_hit, best_body, if best_hit { best_comp } else { 0.0 }, best_pt, best_n)
+}
+
+/// Core N-wheel suspension & Pacejka tire solver shared by vehicles and aircraft landing gear.
+priv fn mech_step_wheel_array(
+    mut wheels: Vec<MechWheel>,
+    mut world: UnifiedWorld,
+    body_idx: i32,
+    dt: f64,
+    steer_base: f64,
+    wheelbase: f64,
+    track_width: f64,
+    brake_cmd: f64,
+    handbrake_cmd: f64,
+    auto_drive_torque_total: f64,
+    use_external_torque: bool,
+) -> (u32, f64) {
+    if body_idx < 0 || body_idx.to_u64() >= world.bodies.len() || dt <= 1.0e-7 {
+        return (0u32, 0.0)
+    }
+    let bi: u64 = body_idx.to_u64()
+    if !world.bodies[bi].active || world.bodies[bi].is_static {
+        return (0u32, 0.0)
+    }
+
+    let pos: SectorPos = world.bodies[bi].pos
+    let q: Quat = world.bodies[bi].quat
+    let v_cm: Vec3 = world.bodies[bi].vel
+    let w_cm: Vec3 = world.bodies[bi].ang_vel
+    let up_w: Vec3 = quat_rotate(q, vec3(0.0, 1.0, 0.0))
+    let fwd_w: Vec3 = quat_rotate(q, vec3(0.0, 0.0, 1.0))
+
+    let nw: u64 = wheels.len()
+    let driven_share_sum: f64 = 0.0
+    for i in 0u64..nw {
+        if wheels[i].driven {
+            driven_share_sum += md_max(0.0, wheels[i].drive_share)
+        }
+    }
+
+    // Check once per vehicle if any non-floor obstacle body is within wheel reach
+    let chassis_reach: f64 = world.bodies[bi].bound_radius + 4.0
+    let has_nearby_obstacle: bool = for oi in 0u64..world.bodies.len() {
+        if oi == bi || !world.bodies[oi].active { continue }
+        let d_obs: Vec3 = sector_delta(pos, world.bodies[oi].pos)
+        let lim: f64 = chassis_reach + world.bodies[oi].bound_radius
+        if vec3_len_sq(d_obs) <= lim * lim {
+            break true
+        }
+    } else {
+        false
+    }
+
+    // Pass 1: Wheel-arc raycasts, spring compression, velocity & Ackermann steering angles
+    let contact_count: u32 = 0u32
+    for i in 0u64..nw {
+        let was_in_contact: bool = wheels[i].in_contact
+        let prev_comp: f64 = wheels[i].compression
+        wheels[i].prev_compression = prev_comp
+
+        // Ackermann inner/outer steering geometry
+        let delta: f64 = 0.0
+        if wheels[i].steerable {
+            let base_ang: f64 = steer_base * wheels[i].steer_ratio
+            if md_abs(base_ang) > 1.0e-4 && wheelbase > 0.1 && track_width > 0.1 {
+                let tan_d: f64 = std.f64.tan(md_abs(base_ang))
+                let turn_r: f64 = wheelbase / md_max(1.0e-5, tan_d)
+                let is_inner: bool = (base_ang > 0.0 && wheels[i].attach_local.x > 0.0)
+                    || (base_ang < 0.0 && wheels[i].attach_local.x < 0.0)
+                let r_wheel: f64 = if is_inner {
+                    md_max(track_width * 0.35, turn_r - track_width * 0.5)
+                } else {
+                    turn_r + track_width * 0.5
+                }
+                delta = md_sign(base_ang) * std.f64.atan2(wheelbase, r_wheel)
+            } else {
+                delta = base_ang
+            }
+        }
+        wheels[i].steer_angle = delta
+
+        let r_attach_w: Vec3 = quat_rotate(q, wheels[i].attach_local)
+        let p_attach: SectorPos = sector_add(pos, r_attach_w)
+        let susp_down: Vec3 = vec3_norm(quat_rotate(q, wheels[i].susp_axis_local))
+        let q_steer: Quat = quat_from_axis_angle(up_w, delta)
+        let w_fwd_body: Vec3 = vec3_norm(quat_rotate(q_steer, fwd_w))
+
+        let (hit, hit_body, raw_comp, hit_pt, hit_n) = mech_sweep_wheel_contact(
+            world,
+            body_idx,
+            p_attach,
+            susp_down,
+            w_fwd_body,
+            wheels[i].rest_length,
+            wheels[i].wheel_radius,
+            has_nearby_obstacle,
+        )
+
+        if hit {
+            let comp: f64 = md_clamp(raw_comp, 0.0, wheels[i].rest_length)
+            wheels[i].in_contact = true
+            wheels[i].contact_body_idx = hit_body
+            wheels[i].contact_point = hit_pt
+            wheels[i].contact_normal = hit_n
+            wheels[i].compression = comp
+            contact_count += 1u32
+
+            if !was_in_contact {
+                // Exact touchdown impact rate avoids artificial first-frame finite-difference spikes
+                let v_hub: Vec3 = vec3_add(v_cm, vec3_cross(w_cm, r_attach_w))
+                wheels[i].compression_vel = md_max(0.0, -vec3_dot(v_hub, hit_n))
+            } else {
+                wheels[i].compression_vel = (comp - prev_comp) / dt
+            }
+        } else {
+            wheels[i].in_contact = false
+            wheels[i].contact_body_idx = -2
+            wheels[i].compression = 0.0
+            wheels[i].compression_vel = 0.0
+            wheels[i].normal_force = 0.0
+            wheels[i].long_force = 0.0
+            wheels[i].lat_force = 0.0
+            wheels[i].slip_ratio = 0.0
+            wheels[i].slip_angle = 0.0
+            wheels[i].skid_intensity = 0.0
+        }
+    }
+
+    // Pass 2: Spring-damper + anti-roll bar + Pacejka tire forces + real off-center chassis torques
+    let max_skid: f64 = 0.0
+    for i in 0u64..nw {
+        let drive_tau: f64 = if use_external_torque {
+            wheels[i].drive_torque_in
+        } else if wheels[i].driven && driven_share_sum > 1.0e-9 {
+            auto_drive_torque_total * (wheels[i].drive_share / driven_share_sum)
+        } else {
+            0.0
+        }
+        wheels[i].drive_torque_in = drive_tau
+
+        let brk_frac: f64 = md_clamp(
+            md_max(brake_cmd, handbrake_cmd * wheels[i].handbrake_factor),
+            0.0,
+            1.0,
+        )
+        let brake_tau: f64 = brk_frac * wheels[i].brake_torque_max
+        wheels[i].brake_torque_in = brake_tau
+
+        if !wheels[i].in_contact {
+            // Free-spinning airborne wheel still obeys rotational dynamics
+            let inv_iw: f64 = 1.0 / md_max(0.05, wheels[i].wheel_inertia)
+            let w_next: f64 = wheels[i].spin_omega + drive_tau * inv_iw * dt
+            let brk_dw: f64 = (brake_tau + 0.35 * md_abs(w_next)) * inv_iw * dt
+            if md_abs(w_next) <= brk_dw {
+                w_next = 0.0
+            } else {
+                w_next -= md_sign(w_next) * brk_dw
+            }
+            wheels[i].spin_omega = md_clamp(w_next, -250.0, 250.0)
+            wheels[i].spin_angle += wheels[i].spin_omega * dt
+            continue
+        }
+
+        // Spring + asymmetric bump/rebound damper + progressive bump stop + anti-roll bar
+        let comp: f64 = wheels[i].compression
+        let cvel: f64 = wheels[i].compression_vel
+        let damp_c: f64 = if cvel >= 0.0 { wheels[i].damper_bump } else { wheels[i].damper_rebound }
+        let f_susp: f64 = wheels[i].spring_k * comp + damp_c * cvel
+        if comp > wheels[i].max_compression {
+            f_susp += wheels[i].bump_stop_k * (comp - wheels[i].max_compression)
+        }
+        let pair_i: i32 = wheels[i].pair_wheel_idx
+        if pair_i >= 0 && pair_i.to_u64() < nw && pair_i.to_u64() != i {
+            let pair_comp: f64 = wheels[pair_i.to_u64()].compression
+            f_susp += wheels[i].anti_roll_k * (comp - pair_comp)
+        }
+        let f_z: f64 = md_max(0.0, f_susp)
+        wheels[i].normal_force = f_z
+        if f_z <= 1.0e-7 {
+            continue
+        }
+
+        // Contact-patch tangent basis aligned with steered wheel heading
+        let n_c: Vec3 = wheels[i].contact_normal
+        let q_steer: Quat = quat_from_axis_angle(up_w, wheels[i].steer_angle)
+        let w_fwd_raw: Vec3 = quat_rotate(q_steer, fwd_w)
+        let w_fwd_proj: Vec3 = vec3_sub(w_fwd_raw, vec3_scale(n_c, vec3_dot(w_fwd_raw, n_c)))
+        let w_fwd: Vec3 = if vec3_len_sq(w_fwd_proj) > 1.0e-9 { vec3_norm(w_fwd_proj) } else { fwd_w }
+        let w_left: Vec3 = vec3_norm(vec3_cross(n_c, w_fwd))
+
+        // Contact-patch velocity relative to contacted surface (supports moving platforms/bricks!)
+        let r_contact: Vec3 = sector_delta(pos, wheels[i].contact_point)
+        let v_patch: Vec3 = vec3_add(v_cm, vec3_cross(w_cm, r_contact))
+        let hit_bi: i32 = wheels[i].contact_body_idx
+        if hit_bi >= 0 && hit_bi.to_u64() < world.bodies.len() {
+            let r_tgt: Vec3 = sector_delta(world.bodies[hit_bi.to_u64()].pos, wheels[i].contact_point)
+            let v_tgt: Vec3 = vec3_add(
+                world.bodies[hit_bi.to_u64()].vel,
+                vec3_cross(world.bodies[hit_bi.to_u64()].ang_vel, r_tgt),
+            )
+            v_patch = vec3_sub(v_patch, v_tgt)
+        }
+
+        let v_long: f64 = vec3_dot(v_patch, w_fwd)
+        let v_lat: f64 = vec3_dot(v_patch, w_left)
+        let r_w: f64 = md_max(0.1, wheels[i].wheel_radius)
+        let inv_iw: f64 = 1.0 / md_max(0.05, wheels[i].wheel_inertia)
+
+        // Advance wheel spin half-step from engine/brake torque so Pacejka responds immediately
+        let w_pred: f64 = wheels[i].spin_omega + drive_tau * inv_iw * dt
+        if brake_tau > 0.0 {
+            let b_dw: f64 = brake_tau * inv_iw * dt
+            if md_abs(w_pred) <= b_dw {
+                w_pred = 0.0
+            } else {
+                w_pred -= md_sign(w_pred) * b_dw
+            }
+        }
+
+        // Load-sensitive friction scaling
+        let load_ratio: f64 = f_z / wheels[i].nominal_load
+        let mu_scale: f64 = md_clamp(
+            1.0 - wheels[i].load_sensitivity * (load_ratio - 1.0),
+            0.70,
+            1.18,
+        )
+
+        // Slip ratio (kappa) & slip angle (alpha) with low-speed regularization
+        let v_wheel: f64 = w_pred * r_w
+        let v_denom_x: f64 = md_max(md_abs(v_long), 1.6)
+        let slip_ratio: f64 = md_clamp((v_wheel - v_long) / v_denom_x, -2.5, 2.5)
+        let v_denom_y: f64 = md_max(md_abs(v_long), 1.1)
+        let slip_angle: f64 = std.f64.atan2(-v_lat, v_denom_y)
+
+        // Pacejka Magic Formula pure-slip longitudinal & lateral forces
+        let fx_pure: f64 = f_z * mu_scale * mech_pacejka_eval(
+            slip_ratio,
+            wheels[i].pacejka_bx,
+            wheels[i].pacejka_cx,
+            wheels[i].pacejka_dx,
+            wheels[i].pacejka_ex,
+        )
+        let fy_pure: f64 = f_z * mu_scale * mech_pacejka_eval(
+            slip_angle,
+            wheels[i].pacejka_by,
+            wheels[i].pacejka_cy,
+            wheels[i].pacejka_dy,
+            wheels[i].pacejka_ey,
+        )
+
+        // Add gentle low-speed brake hold & rolling resistance without overshooting zero velocity
+        let f_rr: f64 = -wheels[i].rolling_resistance * f_z * md_clamp(v_long * 1.5, -1.0, 1.0)
+        let fx_tot: f64 = fx_pure + f_rr
+        if brk_frac > 0.05 && md_abs(v_long) < 2.0 {
+            let hold_need: f64 = -v_long * (f_z / md_max(world.gravity, 1.0)) / md_max(dt * 4.0, 0.02)
+            let hold_cap: f64 = f_z * mu_scale * wheels[i].pacejka_dx * brk_frac
+            fx_tot = md_clamp(hold_need, -hold_cap, hold_cap)
+        }
+
+        // Combined-slip traction circle (Kamm friction ellipse -> authentic oversteer/drifting!)
+        let fx_max: f64 = md_max(1.0e-5, f_z * mu_scale * wheels[i].pacejka_dx)
+        let fy_max: f64 = md_max(1.0e-5, f_z * mu_scale * wheels[i].pacejka_dy)
+        let nx_ell: f64 = fx_tot / fx_max
+        let ny_ell: f64 = fy_pure / fy_max
+        let ell_norm: f64 = std.f64.hypot(nx_ell, ny_ell)
+
+        let fx_final: f64 = fx_tot
+        let fy_final: f64 = fy_pure
+        if ell_norm > 1.0 {
+            let inv_ell: f64 = 1.0 / ell_norm
+            fx_final *= inv_ell
+            fy_final *= inv_ell
+        }
+
+        // Also enforce subtle velocity-damping cap at near-zero speed to prevent static chatter
+        let wheel_mass_share: f64 = md_max(0.5, f_z / md_max(world.gravity, 1.0))
+        if md_abs(v_lat) < 0.25 && md_abs(fy_final) > wheel_mass_share * md_abs(v_lat) / dt {
+            fy_final = md_clamp(-v_lat * wheel_mass_share / (dt * 2.5), -fy_max, fy_max)
+        }
+
+        // Coupled wheel angular velocity update from road reaction torque (-fx_final * r_w)
+        let w_new: f64 = w_pred - (fx_final * r_w) * inv_iw * dt
+        // Prevent wheel spin sign-oscillation when braking to a stop
+        if brk_frac > 0.25 && md_abs(v_long) < 0.8 && md_abs(drive_tau) < 1.0e-3 {
+            w_new *= 0.25
+        }
+        wheels[i].spin_omega = md_clamp(w_new, -250.0, 250.0)
+        wheels[i].spin_angle += wheels[i].spin_omega * dt
+
+        let skid: f64 = md_clamp(
+            std.f64.hypot(slip_ratio / 0.16, slip_angle / 0.20) - 0.65,
+            0.0,
+            1.0,
+        )
+        if skid > max_skid { max_skid = skid }
+
+        wheels[i].slip_ratio = slip_ratio
+        wheels[i].slip_angle = slip_angle
+        wheels[i].long_force = fx_final
+        wheels[i].lat_force = fy_final
+        wheels[i].skid_intensity = skid
+
+        // Apply REAL off-center 3D force & torque (r_contact x F_wheel) to chassis rigid body!
+        let f_wheel: Vec3 = vec3_add(
+            vec3_scale(n_c, f_z),
+            vec3_add(vec3_scale(w_fwd, fx_final), vec3_scale(w_left, fy_final)),
+        )
+        world_apply_force(mut world, body_idx, f_wheel)
+        world_apply_torque(mut world, body_idx, vec3_cross(r_contact, f_wheel))
+
+        // Newton's 3rd Law on dynamic road/bridge/rubble bricks!
+        if hit_bi >= 0 && hit_bi.to_u64() < world.bodies.len() {
+            if !world.bodies[hit_bi.to_u64()].is_static && !world.bodies[hit_bi.to_u64()].is_kinematic {
+                let r_tgt: Vec3 = sector_delta(world.bodies[hit_bi.to_u64()].pos, wheels[i].contact_point)
+                let f_react: Vec3 = vec3_scale(f_wheel, -1.0)
+                world_apply_force(mut world, hit_bi, f_react)
+                world_apply_torque(mut world, hit_bi, vec3_cross(r_tgt, f_react))
+            }
+        }
+    }
+
+    (contact_count, max_skid)
+}
+
+/// Step one N-wheel vehicle, applying suspension, Pacejka tire traction, aero drag/downforce,
+/// and updating all live pitch/roll/yaw & suspension telemetry.
+pub fn mech_vehicle_step(mut veh: MechVehicle, mut world: UnifiedWorld, dt: f64) {
+    if veh.body_idx < 0 || veh.body_idx.to_u64() >= world.bodies.len() || dt <= 1.0e-7 {
+        return
+    }
+    let bi: u64 = veh.body_idx.to_u64()
+    if !world.bodies[bi].active { return }
+
+    let q: Quat = world.bodies[bi].quat
+    let v: Vec3 = world.bodies[bi].vel
+    let left_w: Vec3 = quat_rotate(q, vec3(1.0, 0.0, 0.0))
+    let up_w: Vec3 = quat_rotate(q, vec3(0.0, 1.0, 0.0))
+    let fwd_w: Vec3 = quat_rotate(q, vec3(0.0, 0.0, 1.0))
+
+    let v_fwd: f64 = vec3_dot(v, fwd_w)
+    let v_lat: f64 = vec3_dot(v, left_w)
+
+    // Simple internal motor torque curve when not coupled to an external MechDrivetrain
+    let speed_frac: f64 = md_clamp(md_abs(v_fwd) / md_max(1.0, veh.engine_max_speed), 0.0, 1.05)
+    let drive_tau_tot: f64 = veh.throttle_cmd * veh.engine_max_torque * md_max(0.0, 1.0 - 0.85 * speed_frac)
+
+    let steer_base: f64 = md_clamp(veh.steer_cmd, -1.0, 1.0) * veh.max_steer_rad
+    let (contacts, max_skid) = mech_step_wheel_array(
+        mut veh.wheels,
+        mut world,
+        veh.body_idx,
+        dt,
+        steer_base,
+        veh.wheelbase,
+        veh.track_width,
+        veh.brake_cmd,
+        veh.handbrake_cmd,
+        drive_tau_tot,
+        veh.use_external_drivetrain,
+    )
+
+    // Chassis aerodynamic drag & downforce
+    let speed: f64 = vec3_len(v)
+    if speed > 0.1 {
+        let q_dyn: f64 = 0.5 * world.air_density * speed * speed
+        let f_drag: Vec3 = vec3_scale(v, -(q_dyn * veh.drag_area_cd) / speed)
+        let f_down: Vec3 = vec3_scale(up_w, -q_dyn * veh.downforce_coeff)
+        world_apply_force(mut world, veh.body_idx, vec3_add(f_drag, f_down))
+    }
+
+    // Update vehicle telemetry
+    let (pitch, roll, yaw) = mech_body_attitude(q)
+    veh.speed_fwd = v_fwd
+    veh.speed_lat = v_lat
+    veh.pitch_rad = pitch
+    veh.roll_rad = roll
+    veh.yaw_rad = yaw
+    veh.wheels_in_contact = contacts
+    veh.max_skid = max_skid
+
+    let f_sum: f64 = 0.0
+    let f_cnt: u32 = 0u32
+    let r_sum: f64 = 0.0
+    let r_cnt: u32 = 0u32
+    let l_sum: f64 = 0.0
+    let l_cnt: u32 = 0u32
+    let ri_sum: f64 = 0.0
+    let ri_cnt: u32 = 0u32
+    for i in 0u64..veh.wheels.len() {
+        let c: f64 = veh.wheels[i].compression
+        if veh.wheels[i].attach_local.z >= 0.0 {
+            f_sum += c
+            f_cnt += 1u32
+        } else {
+            r_sum += c
+            r_cnt += 1u32
+        }
+        if veh.wheels[i].attach_local.x >= 0.0 {
+            l_sum += c
+            l_cnt += 1u32
+        } else {
+            ri_sum += c
+            ri_cnt += 1u32
+        }
+    }
+    veh.front_mean_comp = if f_cnt > 0u32 { f_sum / f_cnt.to_f64() } else { 0.0 }
+    veh.rear_mean_comp = if r_cnt > 0u32 { r_sum / r_cnt.to_f64() } else { 0.0 }
+    veh.left_mean_comp = if l_cnt > 0u32 { l_sum / l_cnt.to_f64() } else { 0.0 }
+    veh.right_mean_comp = if ri_cnt > 0u32 { ri_sum / ri_cnt.to_f64() } else { 0.0 }
+}
+
+/// Build a balanced 4-wheel LEGO sports/rally car inside `UnifiedWorld`.
+pub fn mech_make_lego_car(mut world: UnifiedWorld, pos: SectorPos) -> MechVehicle {
+    // Chassis body: 4 studs wide (hx=2.0), 1.4 studs tall (hy=0.7), 8 studs long (hz=4.0), mass=16.0
+    let body: UnifiedBody = make_rigid_body(BODY_KIND_VEHICLE, pos, 2.0, 0.7, 4.0, 16.0)
+    body.lin_damping = 0.005
+    body.ang_damping = 0.04
+    body.can_sleep = false
+    let bidx: i32 = world_add_body(mut world, move body)
+
+    let g: f64 = world.gravity
+    let nom_load: f64 = 16.0 * g * 0.25
+    // Natural suspension frequency ~1.9 Hz, damping ratio ~0.38 for lively BeamNG feel
+    let rest_l: f64 = 1.15
+    let wheel_r: f64 = 1.10
+    let spring_k: f64 = nom_load / 0.48
+    let damp_b: f64 = 2.0 * 0.36 * std.f64.sqrt(spring_k * 4.0)
+    let damp_r: f64 = 2.0 * 0.46 * std.f64.sqrt(spring_k * 4.0)
+
+    let wheels: Vec<MechWheel> = Vec.with_capacity(4u64)
+    // 0: Front-Left (+X, +Z), 1: Front-Right (-X, +Z), 2: Rear-Left (+X, -Z), 3: Rear-Right (-X, -Z)
+    let w_fl: MechWheel = mech_make_wheel(vec3(2.15, -0.25, 2.85), rest_l, wheel_r, spring_k, damp_b, damp_r, MECH_WHEEL_STEER, nom_load)
+    w_fl.pair_wheel_idx = 1
+    w_fl.anti_roll_k = spring_k * 0.14
+    w_fl.brake_torque_max = nom_load * wheel_r * 1.65
+
+    let w_fr: MechWheel = mech_make_wheel(vec3(-2.15, -0.25, 2.85), rest_l, wheel_r, spring_k, damp_b, damp_r, MECH_WHEEL_STEER, nom_load)
+    w_fr.pair_wheel_idx = 0
+    w_fr.anti_roll_k = spring_k * 0.14
+    w_fr.brake_torque_max = nom_load * wheel_r * 1.65
+
+    let w_rl: MechWheel = mech_make_wheel(vec3(2.15, -0.25, -2.85), rest_l, wheel_r, spring_k, damp_b, damp_r, MECH_WHEEL_DRIVEN, nom_load)
+    w_rl.pair_wheel_idx = 3
+    w_rl.anti_roll_k = spring_k * 0.12
+    w_rl.drive_share = 0.5
+    w_rl.brake_torque_max = nom_load * wheel_r * 1.25
+
+    let w_rr: MechWheel = mech_make_wheel(vec3(-2.15, -0.25, -2.85), rest_l, wheel_r, spring_k, damp_b, damp_r, MECH_WHEEL_DRIVEN, nom_load)
+    w_rr.pair_wheel_idx = 2
+    w_rr.anti_roll_k = spring_k * 0.12
+    w_rr.drive_share = 0.5
+    w_rr.brake_torque_max = nom_load * wheel_r * 1.25
+
+    wheels.push(move w_fl)
+    wheels.push(move w_fr)
+    wheels.push(move w_rl)
+    wheels.push(move w_rr)
+
+    MechVehicle {
+        body_idx: bidx,
+        wheels: move wheels,
+        wheelbase: 5.70,
+        track_width: 4.30,
+        max_steer_rad: 0.48,
+        engine_max_torque: 420.0,
+        engine_max_speed: 65.0,
+        drag_area_cd: 0.035,
+        downforce_coeff: 0.02,
+        use_external_drivetrain: false,
+        throttle_cmd: 0.0,
+        brake_cmd: 0.0,
+        steer_cmd: 0.0,
+        handbrake_cmd: 0.0,
+        speed_fwd: 0.0,
+        speed_lat: 0.0,
+        pitch_rad: 0.0,
+        roll_rad: 0.0,
+        yaw_rad: 0.0,
+        wheels_in_contact: 0u32,
+        front_mean_comp: 0.0,
+        rear_mean_comp: 0.0,
+        left_mean_comp: 0.0,
+        right_mean_comp: 0.0,
+        max_skid: 0.0,
+    }
+}
+
+// ============================================================================
+// 2. 6-DOF Blade-Element Aerodynamics (Asymmetric Wing-Loss Capable)
+// ============================================================================
+
+pub struct MechAeroPanel {
+    pub id: u32
+    pub kind: u32
+    pub attached: bool
+    pub damage_frac: f64
+    pub offset_local: Vec3
+    pub normal_local: Vec3
+    pub chord_local: Vec3
+    pub area: f64
+    pub aspect_ratio: f64
+    pub oswald_e: f64
+    pub incidence_rad: f64
+    pub cl_zero: f64
+    pub cl_slope: f64
+    pub stall_aoa_rad: f64
+    pub cd_zero: f64
+    pub control_axis: u32
+    pub control_gain: f64
+    pub wingspan_ref: f64
+
+    // Live per-panel telemetry
+    pub last_aoa: f64
+    pub last_cl: f64
+    pub last_cd: f64
+    pub last_lift: f64
+    pub last_drag: f64
+    pub last_stalling: bool
+    pub last_ground_effect: f64
+}
+
+pub struct MechThruster {
+    pub attached: bool
+    pub offset_local: Vec3
+    pub dir_local: Vec3
+    pub max_thrust: f64
+    pub prop_torque_factor: f64
+    pub v_max_eff: f64
+    pub last_thrust: f64
+}
+
+pub struct MechAircraft {
+    pub body_idx: i32
+    pub panels: Vec<MechAeroPanel>
+    pub thrusters: Vec<MechThruster>
+    pub gear_wheels: Vec<MechWheel>
+    pub wind_world: Vec3
+
+    // Pilot control inputs
+    pub throttle_cmd: f64
+    pub pitch_cmd: f64
+    pub roll_cmd: f64
+    pub yaw_cmd: f64
+    pub flap_cmd: f64
+    pub brake_cmd: f64
+    pub gear_deployed: bool
+
+    // Flight telemetry
+    pub airspeed: f64
+    pub total_lift: f64
+    pub total_drag: f64
+    pub total_thrust: f64
+    pub pitch_rad: f64
+    pub roll_rad: f64
+    pub yaw_rad: f64
+    pub roll_rate_rad: f64
+    pub pitch_rate_rad: f64
+    pub yaw_rate_rad: f64
+    pub any_stalling: bool
+    pub intact_panels: u32
+    pub gear_in_contact: u32
+    pub max_gear_compression: f64
+}
+
+pub fn mech_make_aero_panel(
+    id: u32,
+    kind: u32,
+    offset_local: Vec3,
+    normal_local: Vec3,
+    area: f64,
+    aspect_ratio: f64,
+    incidence_rad: f64,
+    cl_zero: f64,
+    cl_slope: f64,
+    control_axis: u32,
+    control_gain: f64,
+    wingspan_ref: f64,
+) -> MechAeroPanel {
+    MechAeroPanel {
+        id,
+        kind,
+        attached: true,
+        damage_frac: 0.0,
+        offset_local,
+        normal_local: vec3_norm(normal_local),
+        chord_local: vec3(0.0, 0.0, 1.0),
+        area,
+        aspect_ratio,
+        oswald_e: 0.82,
+        incidence_rad,
+        cl_zero,
+        cl_slope,
+        stall_aoa_rad: 0.28,
+        cd_zero: 0.028,
+        control_axis,
+        control_gain,
+        wingspan_ref,
+        last_aoa: 0.0,
+        last_cl: 0.0,
+        last_cd: 0.0,
+        last_lift: 0.0,
+        last_drag: 0.0,
+        last_stalling: false,
+        last_ground_effect: 1.0,
+    }
+}
+
+/// Detach an aerodynamic panel mid-flight (e.g. cannon snaps off the right LEGO wing!).
+/// Returns `true` if the panel existed and was newly detached.
+pub fn mech_aircraft_detach_panel(mut craft: MechAircraft, panel_idx: u64) -> bool {
+    if panel_idx >= craft.panels.len() { return false }
+    if !craft.panels[panel_idx].attached { return false }
+    craft.panels[panel_idx].attached = false
+    craft.panels[panel_idx].last_lift = 0.0
+    craft.panels[panel_idx].last_drag = 0.0
+    craft.panels[panel_idx].last_cl = 0.0
+    craft.panels[panel_idx].last_cd = 0.0
+    true
+}
+
+/// Apply real 6-DOF per-panel blade-element aerodynamics, thruster forces, propeller torque,
+/// and landing-gear suspension shocks to the aircraft rigid body inside `UnifiedWorld`.
+pub fn mech_aircraft_step(mut craft: MechAircraft, mut world: UnifiedWorld, dt: f64) {
+    if craft.body_idx < 0 || craft.body_idx.to_u64() >= world.bodies.len() || dt <= 1.0e-7 {
+        return
+    }
+    let bi: u64 = craft.body_idx.to_u64()
+    if !world.bodies[bi].active || world.bodies[bi].is_static { return }
+
+    // Ensure UnifiedWorld's legacy single-body PID aero is off so 100% of forces are real blade-element!
+    world.bodies[bi].aero_enabled = false
+
+    let pos: SectorPos = world.bodies[bi].pos
+    let q: Quat = world.bodies[bi].quat
+    let v_cm: Vec3 = world.bodies[bi].vel
+    let w_cm: Vec3 = world.bodies[bi].ang_vel
+    let rho: f64 = md_max(0.0, world.air_density)
+
+    let floor_y_abs: f64 = (pos.sy - world.floor_sector_y).to_f64() * UPHYS_SECTOR_SIZE + pos.ly - world.floor_y
+
+    let sum_lift: f64 = 0.0
+    let sum_drag: f64 = 0.0
+    let any_stall: bool = false
+    let intact_cnt: u32 = 0u32
+
+    let np: u64 = craft.panels.len()
+    for i in 0u64..np {
+        if !craft.panels[i].attached {
+            craft.panels[i].last_lift = 0.0
+            craft.panels[i].last_drag = 0.0
+            craft.panels[i].last_stalling = false
+            continue
+        }
+        intact_cnt += 1u32
+
+        let r_w: Vec3 = quat_rotate(q, craft.panels[i].offset_local)
+        let v_panel: Vec3 = vec3_sub(vec3_add(v_cm, vec3_cross(w_cm, r_w)), craft.wind_world)
+        let v_mag: f64 = vec3_len(v_panel)
+        if v_mag < 1.0e-4 {
+            craft.panels[i].last_aoa = 0.0
+            craft.panels[i].last_cl = 0.0
+            craft.panels[i].last_cd = 0.0
+            craft.panels[i].last_lift = 0.0
+            craft.panels[i].last_drag = 0.0
+            craft.panels[i].last_stalling = false
+            continue
+        }
+
+        let n_w: Vec3 = vec3_norm(quat_rotate(q, craft.panels[i].normal_local))
+        let c_w: Vec3 = vec3_norm(quat_rotate(q, craft.panels[i].chord_local))
+        let span_w: Vec3 = vec3_norm(vec3_cross(c_w, n_w))
+
+        let v_c: f64 = vec3_dot(v_panel, c_w)
+        let v_n: f64 = vec3_dot(v_panel, n_w)
+        let v_inplane: f64 = std.f64.hypot(v_c, v_n)
+        if v_inplane < 1.0e-4 { continue }
+
+        let alpha_flow: f64 = std.f64.atan2(-v_n, v_c)
+        let ctrl_in: f64 = match craft.panels[i].control_axis {
+            MECH_CTRL_AILERON => md_clamp(craft.roll_cmd, -1.0, 1.0),
+            MECH_CTRL_ELEVATOR => md_clamp(craft.pitch_cmd, -1.0, 1.0),
+            MECH_CTRL_RUDDER => md_clamp(craft.yaw_cmd, -1.0, 1.0),
+            MECH_CTRL_FLAP => md_clamp(craft.flap_cmd, 0.0, 1.0),
+            _ => 0.0,
+        }
+        let flap_bonus: f64 = if craft.panels[i].kind == MECH_AERO_LEFT_WING || craft.panels[i].kind == MECH_AERO_RIGHT_WING {
+            md_clamp(craft.flap_cmd, 0.0, 1.0) * 0.14
+        } else {
+            0.0
+        }
+        let alpha_eff: f64 = alpha_flow + craft.panels[i].incidence_rad + craft.panels[i].control_gain * ctrl_in + flap_bonus
+
+        // Ground effect near runway (Wieselsberger factor for horizontal lifting surfaces)
+        let h_panel: f64 = floor_y_abs + r_w.y
+        let ge_ind: f64 = if world.floor_enabled && craft.panels[i].wingspan_ref > 0.5 && h_panel > 0.0 && h_panel < craft.panels[i].wingspan_ref {
+            let hb: f64 = md_clamp(h_panel / craft.panels[i].wingspan_ref, 0.05, 1.0)
+            let t16: f64 = 16.0 * hb
+            let t2: f64 = t16 * t16
+            t2 / (1.0 + t2)
+        } else {
+            1.0
+        }
+
+        let (cl_raw, cd_raw, stalling) = mech_airfoil_polar(
+            alpha_eff,
+            craft.panels[i].cl_zero,
+            craft.panels[i].cl_slope,
+            craft.panels[i].stall_aoa_rad,
+            craft.panels[i].cd_zero,
+            craft.panels[i].aspect_ratio,
+            craft.panels[i].oswald_e,
+            ge_ind,
+        )
+
+        let dmg: f64 = md_clamp(craft.panels[i].damage_frac, 0.0, 1.0)
+        let eff_area: f64 = craft.panels[i].area * (1.0 - 0.85 * dmg)
+        let cd_eff: f64 = cd_raw + 0.25 * dmg
+        let q_dyn: f64 = 0.5 * rho * v_inplane * v_inplane
+
+        let lift_mag: f64 = q_dyn * eff_area * cl_raw
+        let drag_mag: f64 = q_dyn * eff_area * cd_eff
+
+        // Exact perpendicular lift vector: span_w x v_panel points along +n_w when moving along +c_w
+        let raw_lift_dir: Vec3 = vec3_cross(span_w, v_panel)
+        let lift_dir: Vec3 = if vec3_len_sq(raw_lift_dir) > 1.0e-10 { vec3_norm(raw_lift_dir) } else { n_w }
+        let drag_dir: Vec3 = vec3_scale(v_panel, -1.0 / v_mag)
+
+        let f_panel: Vec3 = vec3_add(vec3_scale(lift_dir, lift_mag), vec3_scale(drag_dir, drag_mag))
+        world_apply_force(mut world, craft.body_idx, f_panel)
+        world_apply_torque(mut world, craft.body_idx, vec3_cross(r_w, f_panel))
+
+        craft.panels[i].last_aoa = alpha_eff
+        craft.panels[i].last_cl = cl_raw
+        craft.panels[i].last_cd = cd_eff
+        craft.panels[i].last_lift = lift_mag
+        craft.panels[i].last_drag = drag_mag
+        craft.panels[i].last_stalling = stalling
+        craft.panels[i].last_ground_effect = ge_ind
+
+        if craft.panels[i].kind == MECH_AERO_LEFT_WING
+            || craft.panels[i].kind == MECH_AERO_RIGHT_WING
+            || craft.panels[i].kind == MECH_AERO_H_STAB
+            || craft.panels[i].kind == MECH_AERO_CANARD
+        {
+            sum_lift += lift_mag
+        }
+        sum_drag += drag_mag
+        if stalling && (craft.panels[i].kind == MECH_AERO_LEFT_WING || craft.panels[i].kind == MECH_AERO_RIGHT_WING) {
+            any_stall = true
+        }
+    }
+
+    // Thrusters (propeller/jet thrust + off-center yaw torque + prop reaction torque)
+    let sum_thrust: f64 = 0.0
+    let thr_cmd: f64 = md_clamp(craft.throttle_cmd, -0.25, 1.25)
+    for ti in 0u64..craft.thrusters.len() {
+        if !craft.thrusters[ti].attached {
+            craft.thrusters[ti].last_thrust = 0.0
+            continue
+        }
+        let r_t: Vec3 = quat_rotate(q, craft.thrusters[ti].offset_local)
+        let dir_t: Vec3 = vec3_norm(quat_rotate(q, craft.thrusters[ti].dir_local))
+        let v_ax: f64 = md_max(0.0, vec3_dot(vec3_sub(v_cm, craft.wind_world), dir_t))
+        let adv_factor: f64 = md_clamp(1.0 - 0.35 * (v_ax / md_max(5.0, craft.thrusters[ti].v_max_eff)), 0.25, 1.0)
+        let t_mag: f64 = craft.thrusters[ti].max_thrust * thr_cmd * adv_factor
+        let f_t: Vec3 = vec3_scale(dir_t, t_mag)
+        world_apply_force(mut world, craft.body_idx, f_t)
+        world_apply_torque(mut world, craft.body_idx, vec3_cross(r_t, f_t))
+        if md_abs(craft.thrusters[ti].prop_torque_factor) > 1.0e-9 {
+            let prop_tau: Vec3 = vec3_scale(dir_t, -t_mag * craft.thrusters[ti].prop_torque_factor)
+            world_apply_torque(mut world, craft.body_idx, prop_tau)
+        }
+        craft.thrusters[ti].last_thrust = t_mag
+        sum_thrust += t_mag
+    }
+
+    // Shock-absorbing tricycle/taildragger landing gear
+    let gear_hits: u32 = 0u32
+    let max_g_comp: f64 = 0.0
+    if craft.gear_deployed && !craft.gear_wheels.is_empty() {
+        let (gh, _skid) = mech_step_wheel_array(
+            mut craft.gear_wheels,
+            mut world,
+            craft.body_idx,
+            dt,
+            craft.yaw_cmd * 0.30,
+            6.5,
+            3.6,
+            craft.brake_cmd,
+            0.0,
+            0.0,
+            true,
+        )
+        gear_hits = gh
+        for gi in 0u64..craft.gear_wheels.len() {
+            if craft.gear_wheels[gi].compression > max_g_comp {
+                max_g_comp = craft.gear_wheels[gi].compression
+            }
+        }
+    }
+
+    let (pitch, roll, yaw) = mech_body_attitude(q)
+    let (pr, rr, yr) = mech_body_rates(q, w_cm)
+    craft.airspeed = vec3_len(vec3_sub(v_cm, craft.wind_world))
+    craft.total_lift = sum_lift
+    craft.total_drag = sum_drag
+    craft.total_thrust = sum_thrust
+    craft.pitch_rad = pitch
+    craft.roll_rad = roll
+    craft.yaw_rad = yaw
+    craft.pitch_rate_rad = pr
+    craft.roll_rate_rad = rr
+    craft.yaw_rate_rad = yr
+    craft.any_stalling = any_stall
+    craft.intact_panels = intact_cnt
+    craft.gear_in_contact = gear_hits
+    if max_g_comp > craft.max_gear_compression {
+        craft.max_gear_compression = max_g_comp
+    }
+}
+
+/// Build a 6-panel twin-wing LEGO aircraft with real blade-element aerodynamics & tricycle landing gear.
+/// Panel indices:
+///   0: Left main wing (`+X`, aileron)
+///   1: Right main wing (`-X`, aileron) -> detach mid-flight to prove asymmetric wing-loss spin!
+///   2: Horizontal stabilizer (`-Z`, elevator)
+///   3: Vertical tail fin (`-Z`, rudder)
+///   4: Fuselage vertical lift/drag body
+///   5: Fuselage lateral keel
+pub fn mech_make_lego_aircraft(mut world: UnifiedWorld, pos: SectorPos) -> MechAircraft {
+    // Aircraft rigid body: mass=14.0, streamlined fuselage extents
+    let body: UnifiedBody = make_rigid_body(BODY_KIND_VEHICLE, pos, 1.5, 0.85, 5.2, 14.0)
+    body.aero_enabled = false
+    body.lin_damping = 0.002
+    body.ang_damping = 0.03
+    body.can_sleep = false
+    // Give realistic roll/pitch/yaw inertia tensor matching a winged LEGO plane
+    body.inv_inertia_local = vec3(1.0 / 120.0, 1.0 / 145.0, 1.0 / 72.0)
+    let bidx: i32 = world_add_body(mut world, move body)
+
+    let panels: Vec<MechAeroPanel> = Vec.with_capacity(6u64)
+    let span: f64 = 12.0
+
+    // 0: Left wing at (+3.2, +0.25, +0.15) -> slight dihedral/high-wing placement gives natural stability!
+    // Pitching moment balance: wing slightly behind COM (-0.15) + H-stab negative incidence (-0.035)
+    let p_lw: MechAeroPanel = mech_make_aero_panel(
+        0u32, MECH_AERO_LEFT_WING,
+        vec3(3.2, 0.30, -0.18), vec3(0.0, 1.0, 0.0),
+        0.52, 7.2, 0.045, 0.28, 4.8,
+        MECH_CTRL_AILERON, 0.19, span,
+    )
+    // 1: Right wing symmetric at (-3.2, +0.30, -0.18)
+    let p_rw: MechAeroPanel = mech_make_aero_panel(
+        1u32, MECH_AERO_RIGHT_WING,
+        vec3(-3.2, 0.30, -0.18), vec3(0.0, 1.0, 0.0),
+        0.52, 7.2, 0.045, 0.28, 4.8,
+        MECH_CTRL_AILERON, -0.19, span,
+    )
+    // 2: Horizontal stabilizer at tail (0, +0.35, -5.6) with negative incidence for static pitch stability
+    let p_hs: MechAeroPanel = mech_make_aero_panel(
+        2u32, MECH_AERO_H_STAB,
+        vec3(0.0, 0.35, -5.6), vec3(0.0, 1.0, 0.0),
+        0.30, 4.5, -0.045, 0.0, 4.2,
+        MECH_CTRL_ELEVATOR, -0.26, 4.5,
+    )
+    // 3: Vertical tail fin at tail (0, +1.25, -5.6) with +X normal for weathercock yaw stability & rudder
+    let p_vf: MechAeroPanel = mech_make_aero_panel(
+        3u32, MECH_AERO_V_FIN,
+        vec3(0.0, 1.25, -5.6), vec3(1.0, 0.0, 0.0),
+        0.24, 3.2, 0.0, 0.0, 3.8,
+        MECH_CTRL_RUDDER, -0.25, 0.0,
+    )
+    // 4: Fuselage lifting body / drag
+    let p_fv: MechAeroPanel = mech_make_aero_panel(
+        4u32, MECH_AERO_FUSELAGE,
+        vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0),
+        0.16, 1.5, 0.0, 0.0, 1.2,
+        MECH_CTRL_NONE, 0.0, 0.0,
+    )
+    p_fv.cd_zero = 0.055
+    // 5: Fuselage side keel
+    let p_fl: MechAeroPanel = mech_make_aero_panel(
+        5u32, MECH_AERO_FUSELAGE,
+        vec3(0.0, 0.0, -0.4), vec3(1.0, 0.0, 0.0),
+        0.18, 1.5, 0.0, 0.0, 1.6,
+        MECH_CTRL_NONE, 0.0, 0.0,
+    )
+    p_fl.cd_zero = 0.045
+
+    panels.push(move p_lw)
+    panels.push(move p_rw)
+    panels.push(move p_hs)
+    panels.push(move p_vf)
+    panels.push(move p_fv)
+    panels.push(move p_fl)
+
+    let thrusters: Vec<MechThruster> = Vec.with_capacity(1u64)
+    let eng: MechThruster = MechThruster {
+        attached: true,
+        offset_local: vec3(0.0, 0.0, 4.6),
+        dir_local: vec3(0.0, 0.0, 1.0),
+        max_thrust: 240.0,
+        prop_torque_factor: 0.0,
+        v_max_eff: 95.0,
+        last_thrust: 0.0,
+    }
+    thrusters.push(move eng)
+
+    // Tricycle shock-absorbing landing gear (nose wheel + left/right main struts)
+    let g: f64 = world.gravity
+    let gear_load: f64 = 14.0 * g / 3.0
+    let gear_k: f64 = gear_load / 0.42
+    let gear_db: f64 = 2.0 * 0.58 * std.f64.sqrt(gear_k * 4.6)
+    let gear_dr: f64 = 2.0 * 0.65 * std.f64.sqrt(gear_k * 4.6)
+
+    let gear: Vec<MechWheel> = Vec.with_capacity(3u64)
+    let g_nose: MechWheel = mech_make_wheel(vec3(0.0, -0.55, 3.8), 1.15, 0.55, gear_k, gear_db, gear_dr, MECH_WHEEL_STEER, gear_load)
+    g_nose.rolling_resistance = 0.008
+    g_nose.pacejka_dx = 0.85
+    g_nose.pacejka_dy = 0.85
+
+    let g_ml: MechWheel = mech_make_wheel(vec3(1.8, -0.55, -0.9), 1.15, 0.55, gear_k, gear_db, gear_dr, MECH_WHEEL_FREE, gear_load)
+    g_ml.pair_wheel_idx = 2
+    g_ml.rolling_resistance = 0.008
+    g_ml.pacejka_dx = 0.85
+    g_ml.pacejka_dy = 0.85
+
+    let g_mr: MechWheel = mech_make_wheel(vec3(-1.8, -0.55, -0.9), 1.15, 0.55, gear_k, gear_db, gear_dr, MECH_WHEEL_FREE, gear_load)
+    g_mr.pair_wheel_idx = 1
+    g_mr.rolling_resistance = 0.008
+    g_mr.pacejka_dx = 0.85
+    g_mr.pacejka_dy = 0.85
+
+    gear.push(move g_nose)
+    gear.push(move g_ml)
+    gear.push(move g_mr)
+
+    MechAircraft {
+        body_idx: bidx,
+        panels: move panels,
+        thrusters: move thrusters,
+        gear_wheels: move gear,
+        wind_world: vec3_zero(),
+        throttle_cmd: 0.0,
+        pitch_cmd: 0.0,
+        roll_cmd: 0.0,
+        yaw_cmd: 0.0,
+        flap_cmd: 0.0,
+        brake_cmd: 0.0,
+        gear_deployed: true,
+        airspeed: 0.0,
+        total_lift: 0.0,
+        total_drag: 0.0,
+        total_thrust: 0.0,
+        pitch_rad: 0.0,
+        roll_rad: 0.0,
+        yaw_rad: 0.0,
+        roll_rate_rad: 0.0,
+        pitch_rate_rad: 0.0,
+        yaw_rate_rad: 0.0,
+        any_stalling: false,
+        intact_panels: 6u32,
+        gear_in_contact: 0u32,
+        max_gear_compression: 0.0,
+    }
+}
+
+// ============================================================================
+// 3. Technic Mechanical Powertrain, Gear Chains, Differentials, Worm & Clutch
+// ============================================================================
+
+@derive(Copy)
+pub struct MechMotor {
+    pub stall_torque: f64
+    pub no_load_omega: f64
+    pub rotor_inertia: f64
+    pub viscous_drag: f64
+    pub throttle: f64
+    pub brake_winding: bool
+    pub omega: f64
+    pub last_torque: f64
+}
+
+@derive(Copy)
+pub struct MechGearStage {
+    pub kind: u32
+    pub teeth_in: u32
+    pub teeth_out: u32
+    pub efficiency: f64
+    pub clutch_torque_limit: f64
+    pub worm_hold_torque: f64
+    pub last_slip_omega: f64
+    pub is_slipping: bool
+    pub is_locked: bool
+}
+
+pub struct MechDifferential {
+    pub diff_type: u32
+    pub preload_torque: f64
+    pub lsd_lock_coeff: f64
+    pub lsd_viscous: f64
+    pub lsd_max_lock: f64
+    pub spider_friction: f64
+    pub inertia_left: f64
+    pub inertia_right: f64
+    pub omega_left: f64
+    pub omega_right: f64
+    pub torque_left: f64
+    pub torque_right: f64
+    pub last_lock_torque: f64
+}
+
+pub struct MechDrivetrain {
+    pub motor: MechMotor
+    pub stages: Vec<MechGearStage>
+    pub diff: MechDifferential
+    pub use_diff: bool
+    pub output_inertia: f64
+    pub output_omega: f64
+    pub output_angle: f64
+    pub output_torque: f64
+    pub total_ratio: f64
+    pub any_clutch_slipping: bool
+    pub any_worm_locked: bool
+    pub clutch_heat_power: f64
+}
+
+pub fn mech_make_motor(stall_torque: f64, no_load_omega: f64, rotor_inertia: f64) -> MechMotor {
+    MechMotor {
+        stall_torque,
+        no_load_omega: md_max(0.1, no_load_omega),
+        rotor_inertia: md_max(1.0e-4, rotor_inertia),
+        viscous_drag: 0.002,
+        throttle: 0.0,
+        brake_winding: false,
+        omega: 0.0,
+        last_torque: 0.0,
+    }
+}
+
+/// Evaluate real DC electric motor torque-speed law:
+///   tau(omega) = tau_stall * (throttle - omega / omega_max)
+pub fn mech_motor_torque(m: MechMotor, omega: f64) -> f64 {
+    let u: f64 = md_clamp(m.throttle, -1.0, 1.0)
+    if md_abs(u) <= 1.0e-6 {
+        if m.brake_winding {
+            return md_clamp(-(m.stall_torque / m.no_load_omega) * omega, -m.stall_torque, m.stall_torque)
+        }
+        return -m.viscous_drag * omega
+    }
+    let raw: f64 = m.stall_torque * (u - omega / m.no_load_omega)
+    md_clamp(raw, -m.stall_torque, m.stall_torque)
+}
+
+pub fn mech_make_spur_stage(teeth_in: u32, teeth_out: u32, efficiency: f64) -> MechGearStage {
+    MechGearStage {
+        kind: MECH_STAGE_SPUR,
+        teeth_in: if teeth_in == 0u32 { 8u32 } else { teeth_in },
+        teeth_out: if teeth_out == 0u32 { 24u32 } else { teeth_out },
+        efficiency: md_clamp(efficiency, 0.1, 1.0),
+        clutch_torque_limit: 0.0,
+        worm_hold_torque: 0.0,
+        last_slip_omega: 0.0,
+        is_slipping: false,
+        is_locked: false,
+    }
+}
+
+pub fn mech_make_worm_stage(teeth_out: u32, forward_eff: f64, hold_torque: f64) -> MechGearStage {
+    MechGearStage {
+        kind: MECH_STAGE_WORM,
+        teeth_in: 1u32,
+        teeth_out: if teeth_out == 0u32 { 24u32 } else { teeth_out },
+        efficiency: md_clamp(forward_eff, 0.1, 1.0),
+        clutch_torque_limit: 0.0,
+        worm_hold_torque: md_max(1.0, hold_torque),
+        last_slip_omega: 0.0,
+        is_slipping: false,
+        is_locked: false,
+    }
+}
+
+pub fn mech_make_clutch_stage(teeth_in: u32, teeth_out: u32, clutch_limit: f64) -> MechGearStage {
+    MechGearStage {
+        kind: MECH_STAGE_CLUTCH,
+        teeth_in: if teeth_in == 0u32 { 24u32 } else { teeth_in },
+        teeth_out: if teeth_out == 0u32 { 24u32 } else { teeth_out },
+        efficiency: 1.0,
+        clutch_torque_limit: md_max(0.01, clutch_limit),
+        worm_hold_torque: 0.0,
+        last_slip_omega: 0.0,
+        is_slipping: false,
+        is_locked: false,
+    }
+}
+
+pub fn mech_make_differential(diff_type: u32) -> MechDifferential {
+    MechDifferential {
+        diff_type,
+        preload_torque: if diff_type == MECH_DIFF_LSD { 6.0 } else { 0.0 },
+        lsd_lock_coeff: if diff_type == MECH_DIFF_LSD { 0.55 } else { 0.0 },
+        lsd_viscous: if diff_type == MECH_DIFF_LSD { 4.0 } else { 0.0 },
+        lsd_max_lock: if diff_type == MECH_DIFF_LSD { 200.0 } else { 0.0 },
+        spider_friction: 0.01,
+        inertia_left: 0.6,
+        inertia_right: 0.6,
+        omega_left: 0.0,
+        omega_right: 0.0,
+        torque_left: 0.0,
+        torque_right: 0.0,
+        last_lock_torque: 0.0,
+    }
+}
+
+pub fn mech_drivetrain_new(motor: MechMotor, output_inertia: f64) -> MechDrivetrain {
+    MechDrivetrain {
+        motor,
+        stages: Vec.with_capacity(6u64),
+        diff: mech_make_differential(MECH_DIFF_OPEN),
+        use_diff: false,
+        output_inertia: md_max(1.0e-3, output_inertia),
+        output_omega: 0.0,
+        output_angle: 0.0,
+        output_torque: 0.0,
+        total_ratio: 1.0,
+        any_clutch_slipping: false,
+        any_worm_locked: false,
+        clutch_heat_power: 0.0,
+    }
+}
+
+pub fn mech_drivetrain_add_stage(mut dt_train: MechDrivetrain, stage: MechGearStage) {
+    let g: f64 = stage.teeth_out.to_f64() / stage.teeth_in.to_f64()
+    dt_train.total_ratio *= g
+    dt_train.stages.push(stage)
+}
+
+/// Step a single-output Technic drivetrain (motor -> arbitrary gear chain -> load torque).
+/// `external_load_torque` is the torque exerted BY the external world ON the output shaft
+/// (e.g. a hanging weight pulling downward applies `-m * g * r_drum`).
+/// Correctly handles:
+///   - Exact `G = prod(teeth_out / teeth_in)` torque multiplication & speed reduction
+///   - Self-locking worm gears (`backdrive_vel == 0.0` under reverse external load!)
+///   - 24T white slip clutch smoothly limiting transmitted axle torque to `<= tau_clutch`!
+pub fn mech_drivetrain_step_single(
+    mut dt_train: MechDrivetrain,
+    external_load_torque: f64,
+    dt: f64,
+) {
+    if dt <= 1.0e-7 { return }
+
+    // Walk stages to compute total ratio, combined efficiency, active worm lock, and minimum clutch cap
+    let ratio_tot: f64 = 1.0
+    let eff_tot: f64 = 1.0
+    let has_worm: bool = false
+    let worm_hold_cap: f64 = 1.0e30
+    let has_clutch: bool = false
+    let clutch_cap_at_out: f64 = 1.0e30
+    let ratio_after_clutch: f64 = 1.0
+
+    for stg in mut dt_train.stages {
+        let g: f64 = stg.teeth_out.to_f64() / stg.teeth_in.to_f64()
+        if has_clutch {
+            ratio_after_clutch *= g
+        }
+        ratio_tot *= g
+        eff_tot *= stg.efficiency
+        stg.is_slipping = false
+        stg.is_locked = false
+        stg.last_slip_omega = 0.0
+        if stg.kind == MECH_STAGE_WORM {
+            has_worm = true
+            let cap_here: f64 = stg.worm_hold_torque
+            if cap_here < worm_hold_cap { worm_hold_cap = cap_here }
+        } else if stg.kind == MECH_STAGE_CLUTCH {
+            has_clutch = true
+            ratio_after_clutch = 1.0
+            let c_cap: f64 = stg.clutch_torque_limit
+            if c_cap < clutch_cap_at_out { clutch_cap_at_out = c_cap }
+        }
+    }
+    if has_clutch {
+        clutch_cap_at_out *= ratio_after_clutch
+    }
+    dt_train.total_ratio = ratio_tot
+    dt_train.any_clutch_slipping = false
+    dt_train.any_worm_locked = false
+    dt_train.clutch_heat_power = 0.0
+
+    // Evaluate motor torque at current rotor speed
+    let tau_m: f64 = mech_motor_torque(dt_train.motor, dt_train.motor.omega)
+    dt_train.motor.last_torque = tau_m
+
+    let tau_drive_out: f64 = tau_m * ratio_tot * eff_tot
+    let reflected_inertia_out: f64 = dt_train.output_inertia + dt_train.motor.rotor_inertia * ratio_tot * ratio_tot
+
+    // Case 1: Self-locking worm gear prevents reverse back-driving!
+    if has_worm {
+        let motor_driving: bool = md_abs(dt_train.motor.throttle) > 1.0e-4
+        let net_tau: f64 = tau_drive_out + external_load_torque
+        let attempting_backdrive: bool = !motor_driving
+            || (md_abs(external_load_torque) > md_abs(tau_drive_out) && md_sign(net_tau) == md_sign(external_load_torque))
+        if attempting_backdrive && md_abs(external_load_torque) <= worm_hold_cap {
+            // Wedge self-lock engages rigidly: output axle CANNOT back-drive!
+            dt_train.output_omega = 0.0
+            dt_train.motor.omega = 0.0
+            dt_train.output_torque = -external_load_torque
+            dt_train.any_worm_locked = true
+            for i in 0u64..dt_train.stages.len() {
+                if dt_train.stages[i].kind == MECH_STAGE_WORM {
+                    dt_train.stages[i].is_locked = true
+                }
+            }
+            return
+        }
+    }
+
+    // Case 2: Technic 24T Slip Clutch limits transmitted torque to <= clutch_cap_at_out!
+    if has_clutch {
+        // Compute what torque would be transmitted across the locked rigid drivetrain
+        let j_in_ref: f64 = dt_train.motor.rotor_inertia * ratio_tot * ratio_tot
+        let j_out: f64 = dt_train.output_inertia
+        let tau_locked: f64 = (j_out * tau_drive_out - j_in_ref * external_load_torque) / (j_in_ref + j_out)
+        let slip_diff: f64 = dt_train.motor.omega / ratio_tot - dt_train.output_omega
+        if md_abs(tau_locked) > clutch_cap_at_out || md_abs(slip_diff) > 1.0e-3 {
+            // Slipping regime: clutch transmits EXACTLY +/- clutch_cap_at_out to protect the axle!
+            let slip_dir: f64 = if md_abs(slip_diff) > 1.0e-4 {
+                md_sign(slip_diff)
+            } else {
+                md_sign(tau_locked)
+            }
+            let tau_trans: f64 = slip_dir * clutch_cap_at_out
+            dt_train.output_torque = tau_trans
+            dt_train.any_clutch_slipping = true
+
+            // Input rotor spins against clutch drag torque; output shaft sees only tau_trans + load
+            let tau_drag_motor: f64 = tau_trans / md_max(1.0e-6, ratio_tot * eff_tot)
+            let alpha_m: f64 = (tau_m - tau_drag_motor) / dt_train.motor.rotor_inertia
+            dt_train.motor.omega += alpha_m * dt
+
+            // If output is held/overloaded by static opposing load, clamp output velocity appropriately
+            let net_out: f64 = tau_trans + external_load_torque
+            let prev_w_out: f64 = dt_train.output_omega
+            let next_w_out: f64 = prev_w_out + (net_out / j_out) * dt
+            // Do not allow resistive friction load alone to reverse output if motor is pushing forward
+            if md_abs(prev_w_out) < 1.0e-5 && md_sign(external_load_torque) == -md_sign(tau_trans) && md_abs(external_load_torque) >= md_abs(tau_trans) {
+                next_w_out = 0.0
+            }
+            dt_train.output_omega = next_w_out
+            dt_train.output_angle += dt_train.output_omega * dt
+
+            let slip_w: f64 = dt_train.motor.omega / ratio_tot - dt_train.output_omega
+            dt_train.clutch_heat_power = md_abs(tau_trans * slip_w)
+            for i in 0u64..dt_train.stages.len() {
+                if dt_train.stages[i].kind == MECH_STAGE_CLUTCH {
+                    dt_train.stages[i].is_slipping = true
+                    dt_train.stages[i].last_slip_omega = slip_w
+                }
+            }
+            return
+        }
+    }
+
+    // Case 3: Locked meshing drivetrain (exact kinematic coupling omega_in = ratio_tot * omega_out)
+    let alpha_out: f64 = (tau_drive_out + external_load_torque) / reflected_inertia_out
+    dt_train.output_omega += alpha_out * dt
+    dt_train.output_angle += dt_train.output_omega * dt
+    dt_train.motor.omega = dt_train.output_omega * ratio_tot
+    dt_train.output_torque = tau_drive_out
+}
+
+/// Step a differential-equipped Technic drivetrain driving independent Left & Right half-shafts.
+/// `resist_left`, `resist_right` are passive resistive torque magnitudes (>= 0) on each wheel
+/// (e.g. ground tire grip vs lifted free wheel in air!).
+/// - `MECH_DIFF_OPEN`: splits input torque 50/50 -> lifted free wheel spins freely while grounded wheel stalls!
+/// - `MECH_DIFF_LSD`: transfers torque across speed difference -> pulls grounded wheel strongly!
+/// - `MECH_DIFF_LOCKED`: rigidly binds omega_left == omega_right -> 100% torque goes to gripping wheel!
+pub fn mech_drivetrain_step_diff(
+    mut dt_train: MechDrivetrain,
+    resist_left: f64,
+    resist_right: f64,
+    viscous_left: f64,
+    viscous_right: f64,
+    dt: f64,
+) {
+    if dt <= 1.0e-7 { return }
+    let ratio_tot: f64 = 1.0
+    let eff_tot: f64 = 1.0
+    for i in 0u64..dt_train.stages.len() {
+        ratio_tot *= dt_train.stages[i].teeth_out.to_f64() / dt_train.stages[i].teeth_in.to_f64()
+        eff_tot *= dt_train.stages[i].efficiency
+    }
+    dt_train.total_ratio = ratio_tot
+
+    // Carrier speed is exact kinematic mean of half-shafts: omega_c = 0.5 * (omega_L + omega_R)
+    let omega_c: f64 = 0.5 * (dt_train.diff.omega_left + dt_train.diff.omega_right)
+    dt_train.motor.omega = omega_c * ratio_tot
+    let tau_m: f64 = mech_motor_torque(dt_train.motor, dt_train.motor.omega)
+    dt_train.motor.last_torque = tau_m
+    let tau_carrier: f64 = tau_m * ratio_tot * eff_tot
+
+    let jl: f64 = md_max(0.05, dt_train.diff.inertia_left)
+    let jr: f64 = md_max(0.05, dt_train.diff.inertia_right)
+    let wl: f64 = dt_train.diff.omega_left
+    let wr: f64 = dt_train.diff.omega_right
+
+    if dt_train.diff.diff_type == MECH_DIFF_LOCKED {
+        // Locked spool: rigid axle omega_L == omega_R == omega_c
+        let j_tot: f64 = jl + jr + dt_train.motor.rotor_inertia * ratio_tot * ratio_tot
+        let res_tot: f64 = md_max(0.0, resist_left) + md_max(0.0, resist_right)
+        let visc_tot: f64 = (viscous_left + viscous_right) * omega_c
+        let tau_net: f64 = tau_carrier - visc_tot
+        let w_next: f64 = if md_abs(omega_c) < 1.0e-4 && md_abs(tau_net) <= res_tot {
+            0.0
+        } else {
+            let dir: f64 = if md_abs(omega_c) > 1.0e-4 { md_sign(omega_c) } else { md_sign(tau_net) }
+            omega_c + ((tau_net - dir * res_tot) / j_tot) * dt
+        }
+        dt_train.diff.omega_left = w_next
+        dt_train.diff.omega_right = w_next
+        dt_train.diff.torque_left = tau_carrier * (md_max(0.0, resist_left) / md_max(1.0e-6, res_tot))
+        dt_train.diff.torque_right = tau_carrier - dt_train.diff.torque_left
+        dt_train.diff.last_lock_torque = md_abs(dt_train.diff.torque_left - 0.5 * tau_carrier)
+        dt_train.output_omega = w_next
+        dt_train.output_torque = tau_carrier
+        return
+    }
+
+    // Open or LSD differential torque split with bias transfer from faster shaft to slower shaft
+    let dw: f64 = wr - wl
+    let lock_tau: f64 = 0.0
+    if dt_train.diff.diff_type == MECH_DIFF_LSD {
+        let cap: f64 = md_min(
+            dt_train.diff.lsd_max_lock,
+            dt_train.diff.preload_torque + dt_train.diff.lsd_lock_coeff * md_abs(tau_carrier) + dt_train.diff.lsd_viscous * md_abs(dw),
+        )
+        // Smooth tanh sign around zero differential slip so torque bias transfers cleanly without chatter
+        let bias_dir: f64 = std.f64.tanh(dw * 4.0)
+        // Even at zero initial speed difference, torque-sensing preload biases toward the loaded side!
+        let static_hint: f64 = if md_abs(dw) < 0.05 && md_abs(resist_left - resist_right) > 0.1 {
+            md_sign(resist_left - resist_right) * md_sign(tau_carrier)
+        } else {
+            bias_dir
+        }
+        lock_tau = cap * static_hint
+    } else {
+        // Open diff: tiny spider gear friction only
+        lock_tau = dt_train.diff.spider_friction * dw
+    }
+
+    let tau_l: f64 = 0.5 * tau_carrier + lock_tau
+    let tau_r: f64 = 0.5 * tau_carrier - lock_tau
+
+    // Step left half-shaft against static/kinetic ground resistance
+    let rl: f64 = md_max(0.0, resist_left)
+    let tau_l_visc: f64 = tau_l - viscous_left * wl
+    let wl_next: f64 = if md_abs(wl) < 1.0e-4 && md_abs(tau_l_visc) <= rl {
+        0.0
+    } else {
+        let dir_l: f64 = if md_abs(wl) > 1.0e-4 { md_sign(wl) } else { md_sign(tau_l_visc) }
+        let cand_l: f64 = wl + ((tau_l_visc - dir_l * rl) / jl) * dt
+        if md_abs(wl) > 1.0e-4 && md_sign(cand_l) != md_sign(wl) && md_abs(tau_l) < rl { 0.0 } else { cand_l }
+    }
+
+    // Step right half-shaft against resistance (tiny if lifted in air!)
+    let rr: f64 = md_max(0.0, resist_right)
+    let tau_r_visc: f64 = tau_r - viscous_right * wr
+    let wr_next: f64 = if md_abs(wr) < 1.0e-4 && md_abs(tau_r_visc) <= rr {
+        0.0
+    } else {
+        let dir_r: f64 = if md_abs(wr) > 1.0e-4 { md_sign(wr) } else { md_sign(tau_r_visc) }
+        let cand_r: f64 = wr + ((tau_r_visc - dir_r * rr) / jr) * dt
+        if md_abs(wr) > 1.0e-4 && md_sign(cand_r) != md_sign(wr) && md_abs(tau_r) < rr { 0.0 } else { cand_r }
+    }
+
+    dt_train.diff.omega_left = wl_next
+    dt_train.diff.omega_right = wr_next
+    dt_train.diff.torque_left = tau_l
+    dt_train.diff.torque_right = tau_r
+    dt_train.diff.last_lock_torque = md_abs(lock_tau)
+    dt_train.output_omega = 0.5 * (wl_next + wr_next)
+    dt_train.output_angle += dt_train.output_omega * dt
+    dt_train.output_torque = tau_carrier
+    dt_train.motor.omega = dt_train.output_omega * ratio_tot
+}
+
+/// Couple a `MechDrivetrain` directly into a `MechVehicle`'s driven left/right wheels.
+pub fn mech_vehicle_couple_drivetrain(
+    mut veh: MechVehicle,
+    mut dt_train: MechDrivetrain,
+    dt: f64,
+) {
+    veh.use_external_drivetrain = true
+    dt_train.motor.throttle = veh.throttle_cmd
+
+    // Measure current driven wheel angular speeds and road reaction loads
+    let wl_sum: f64 = 0.0
+    let wl_cnt: u32 = 0u32
+    let wr_sum: f64 = 0.0
+    let wr_cnt: u32 = 0u32
+    let rl_load: f64 = 0.0
+    let rr_load: f64 = 0.0
+    for i in 0u64..veh.wheels.len() {
+        if !veh.wheels[i].driven { continue }
+        let react_tau: f64 = md_abs(veh.wheels[i].long_force) * veh.wheels[i].wheel_radius
+        if veh.wheels[i].attach_local.x >= 0.0 {
+            wl_sum += veh.wheels[i].spin_omega
+            wl_cnt += 1u32
+            rl_load += react_tau
+        } else {
+            wr_sum += veh.wheels[i].spin_omega
+            wr_cnt += 1u32
+            rr_load += react_tau
+        }
+    }
+    if wl_cnt > 0u32 { dt_train.diff.omega_left = wl_sum / wl_cnt.to_f64() }
+    if wr_cnt > 0u32 { dt_train.diff.omega_right = wr_sum / wr_cnt.to_f64() }
+
+    mech_drivetrain_step_diff(mut dt_train, rl_load, rr_load, 0.05, 0.05, dt)
+
+    for i in 0u64..veh.wheels.len() {
+        if !veh.wheels[i].driven {
+            veh.wheels[i].drive_torque_in = 0.0
+            continue
+        }
+        if veh.wheels[i].attach_local.x >= 0.0 && wl_cnt > 0u32 {
+            veh.wheels[i].drive_torque_in = dt_train.diff.torque_left / wl_cnt.to_f64()
+        } else if wr_cnt > 0u32 {
+            veh.wheels[i].drive_torque_in = dt_train.diff.torque_right / wr_cnt.to_f64()
+        }
+    }
+}
+
+// ============================================================================
+// 4. Projectile Ballistics, Newton's 3rd Law Recoil & Structural Impact Energy
+// ============================================================================
+
+pub struct MechCannon {
+    pub body_idx: i32
+    pub muzzle_local: Vec3
+    pub fire_dir_local: Vec3
+    pub proj_mass: f64
+    pub muzzle_speed: f64
+    pub proj_radius: f64
+    pub drag_coeff: f64
+    pub gravity_scale: f64
+    pub cooldown: f64
+    pub cooldown_timer: f64
+    pub shots_fired: u32
+    pub last_recoil_impulse: Vec3
+    pub last_recoil_torque: Vec3
+}
+
+pub struct MechProjectile {
+    pub id: u32
+    pub active: bool
+    pub shooter_body_idx: i32
+    pub pos: SectorPos
+    pub vel: Vec3
+    pub mass: f64
+    pub radius: f64
+    pub drag_coeff: f64
+    pub gravity_scale: f64
+    pub age: f64
+    pub max_age: f64
+    pub hit: bool
+    pub hit_body_idx: i32
+    pub hit_point: SectorPos
+    pub hit_normal: Vec3
+    pub impact_energy: f64
+    pub impact_impulse: Vec3
+}
+
+/// Ready-to-consume ballistic impact record for `structural_fea.blood` wall penetration & fracture!
+pub struct MechImpactEvent {
+    pub projectile_id: u32
+    pub target_body_idx: i32
+    pub hit_point: SectorPos
+    pub hit_normal: Vec3
+    pub impact_vel: Vec3
+    pub proj_mass: f64
+    pub kinetic_energy: f64
+    pub momentum_impulse: Vec3
+    pub normal_impulse_mag: f64
+    pub energy_density: f64
+}
+
+pub struct MechBallistics {
+    pub projectiles: Vec<MechProjectile>
+    pub impacts: Vec<MechImpactEvent>
+    pub next_proj_id: u32
+    pub wind_world: Vec3
+}
+
+pub fn mech_ballistics_new() -> MechBallistics {
+    MechBallistics {
+        projectiles: Vec.with_capacity(64u64),
+        impacts: Vec.with_capacity(64u64),
+        next_proj_id: 1u32,
+        wind_world: vec3_zero(),
+    }
+}
+
+pub fn mech_make_cannon(
+    body_idx: i32,
+    muzzle_local: Vec3,
+    fire_dir_local: Vec3,
+    proj_mass: f64,
+    muzzle_speed: f64,
+    proj_radius: f64,
+    drag_coeff: f64,
+) -> MechCannon {
+    MechCannon {
+        body_idx,
+        muzzle_local,
+        fire_dir_local: vec3_norm(fire_dir_local),
+        proj_mass: md_max(1.0e-3, proj_mass),
+        muzzle_speed: md_max(0.1, muzzle_speed),
+        proj_radius: md_max(0.05, proj_radius),
+        drag_coeff: md_max(0.0, drag_coeff),
+        gravity_scale: 1.0,
+        cooldown: 0.5,
+        cooldown_timer: 0.0,
+        shots_fired: 0u32,
+        last_recoil_impulse: vec3_zero(),
+        last_recoil_torque: vec3_zero(),
+    }
+}
+
+/// Fire a brick cannon/railgun from a tank, ship, or aircraft:
+///   - Spawns ballistic projectile at exact world muzzle position
+///   - Applies EXACT Newton's 3rd Law recoil impulse `J_recoil = -m_proj * v_exit * dir_w`
+///     plus off-center recoil torque `r_muzzle x J_recoil` directly to the shooter body!
+///   - Guarantees exact momentum conservation `p_shooter + p_proj == p_before` (`< 1e-12`).
+/// Returns the spawned projectile index in `ball.projectiles`, or `-1` if on cooldown / invalid.
+pub fn mech_cannon_fire(
+    mut cannon: MechCannon,
+    mut ball: MechBallistics,
+    mut world: UnifiedWorld,
+) -> i32 {
+    if cannon.cooldown_timer > 1.0e-6 { return -1 }
+
+    let muzzle_pos: SectorPos = sector_pos_local(cannon.muzzle_local.x, cannon.muzzle_local.y, cannon.muzzle_local.z)
+    let dir_w: Vec3 = vec3_norm(cannon.fire_dir_local)
+    let base_vel: Vec3 = vec3_zero()
+    let r_muzzle_w: Vec3 = cannon.muzzle_local
+    let has_body: bool = cannon.body_idx >= 0 && cannon.body_idx.to_u64() < world.bodies.len()
+
+    if has_body {
+        let bi: u64 = cannon.body_idx.to_u64()
+        let q: Quat = world.bodies[bi].quat
+        r_muzzle_w = quat_rotate(q, cannon.muzzle_local)
+        muzzle_pos = sector_add(world.bodies[bi].pos, r_muzzle_w)
+        dir_w = vec3_norm(quat_rotate(q, cannon.fire_dir_local))
+        base_vel = world.bodies[bi].vel
+    }
+
+    let j_shell: Vec3 = vec3_scale(dir_w, cannon.proj_mass * cannon.muzzle_speed)
+    let j_recoil: Vec3 = vec3_scale(j_shell, -1.0)
+    let tau_recoil: Vec3 = vec3_cross(r_muzzle_w, j_recoil)
+
+    // Apply exact equal-and-opposite recoil impulse + off-center torque to shooter rigid body!
+    if has_body {
+        world_apply_impulse_at(mut world, cannon.body_idx, j_recoil, r_muzzle_w)
+    }
+
+    let proj_vel: Vec3 = vec3_add(base_vel, vec3_scale(dir_w, cannon.muzzle_speed))
+    let pid: u32 = ball.next_proj_id
+    ball.next_proj_id += 1u32
+
+    let proj: MechProjectile = MechProjectile {
+        id: pid,
+        active: true,
+        shooter_body_idx: cannon.body_idx,
+        pos: muzzle_pos,
+        vel: proj_vel,
+        mass: cannon.proj_mass,
+        radius: cannon.proj_radius,
+        drag_coeff: cannon.drag_coeff,
+        gravity_scale: cannon.gravity_scale,
+        age: 0.0,
+        max_age: 20.0,
+        hit: false,
+        hit_body_idx: -2,
+        hit_point: muzzle_pos,
+        hit_normal: vec3(0.0, 1.0, 0.0),
+        impact_energy: 0.0,
+        impact_impulse: vec3_zero(),
+    }
+
+    let idx: i32 = ball.projectiles.len().to_i32()
+    ball.projectiles.push(move proj)
+    cannon.cooldown_timer = cannon.cooldown
+    cannon.shots_fired += 1u32
+    cannon.last_recoil_impulse = j_recoil
+    cannon.last_recoil_torque = tau_recoil
+    idx
+}
+
+@inline(always)
+priv fn mech_proj_accel(
+    vel: Vec3,
+    wind: Vec3,
+    mass: f64,
+    drag_area_cd: f64,
+    air_density: f64,
+    gravity: f64,
+    grav_scale: f64,
+) -> Vec3 {
+    let v_rel: Vec3 = vec3_sub(vel, wind)
+    let spd: f64 = vec3_len(v_rel)
+    let k_drag: f64 = 0.5 * air_density * drag_area_cd / md_max(1.0e-6, mass)
+    Vec3 {
+        x: -k_drag * spd * v_rel.x,
+        y: -k_drag * spd * v_rel.y - gravity * grav_scale,
+        z: -k_drag * spd * v_rel.z,
+    }
+}
+
+/// Step all active ballistic projectiles using 4th-order Runge-Kutta (RK4) drag+gravity
+/// integration and swept raycast anti-tunneling collision against `UnifiedWorld`.
+/// Generates `MechImpactEvent` records with exact `E_k = 0.5*m*v^2` and momentum impulses.
+pub fn mech_ballistics_step(
+    mut ball: MechBallistics,
+    mut world: UnifiedWorld,
+    dt: f64,
+) -> u32 {
+    if dt <= 1.0e-7 { return 0u32 }
+    let new_hits: u32 = 0u32
+    let rho: f64 = md_max(0.0, world.air_density)
+    let g: f64 = world.gravity
+    let wind: Vec3 = ball.wind_world
+
+    for i in 0u64..ball.projectiles.len() {
+        if !ball.projectiles[i].active { continue }
+
+        let old_pos: SectorPos = ball.projectiles[i].pos
+        let v0: Vec3 = ball.projectiles[i].vel
+        let m: f64 = ball.projectiles[i].mass
+        let r: f64 = ball.projectiles[i].radius
+        let area: f64 = std.f64.PI * r * r
+        let cda: f64 = ball.projectiles[i].drag_coeff * area
+        let gs: f64 = ball.projectiles[i].gravity_scale
+
+        // Exact RK4 step for quadratic drag + gravity trajectory
+        let a1: Vec3 = mech_proj_accel(v0, wind, m, cda, rho, g, gs)
+        let v1: Vec3 = vec3_add(v0, vec3_scale(a1, 0.5 * dt))
+        let a2: Vec3 = mech_proj_accel(v1, wind, m, cda, rho, g, gs)
+        let v2: Vec3 = vec3_add(v0, vec3_scale(a2, 0.5 * dt))
+        let a3: Vec3 = mech_proj_accel(v2, wind, m, cda, rho, g, gs)
+        let v3: Vec3 = vec3_add(v0, vec3_scale(a3, dt))
+        let a4: Vec3 = mech_proj_accel(v3, wind, m, cda, rho, g, gs)
+
+        let dp: Vec3 = vec3_scale(
+            vec3_add(v0, vec3_add(vec3_scale(v1, 2.0), vec3_add(vec3_scale(v2, 2.0), v3))),
+            dt / 6.0,
+        )
+        let dv: Vec3 = vec3_scale(
+            vec3_add(a1, vec3_add(vec3_scale(a2, 2.0), vec3_add(vec3_scale(a3, 2.0), a4))),
+            dt / 6.0,
+        )
+        let next_vel: Vec3 = vec3_add(v0, dv)
+        let disp_len: f64 = vec3_len(dp)
+
+        // Swept raycast along segment prevents tunneling through thin 1-stud brick walls!
+        if disp_len > 1.0e-9 {
+            let ray_dir: Vec3 = vec3_scale(dp, 1.0 / disp_len)
+            let ignore_id: i32 = if ball.projectiles[i].age < 0.08 {
+                ball.projectiles[i].shooter_body_idx
+            } else {
+                -2
+            }
+            let hit: RaycastHit = world_raycast(world, old_pos, ray_dir, disp_len, ignore_id)
+            if hit.hit {
+                let frac: f64 = md_clamp(hit.dist / disp_len, 0.0, 1.0)
+                let impact_vel: Vec3 = vec3_add(v0, vec3_scale(dv, frac))
+                let v_rel: Vec3 = impact_vel
+
+                if hit.body_idx >= 0 && hit.body_idx.to_u64() < world.bodies.len() {
+                    let ti: u64 = hit.body_idx.to_u64()
+                    let r_hit: Vec3 = sector_delta(world.bodies[ti].pos, hit.point)
+                    let v_tgt: Vec3 = vec3_add(
+                        world.bodies[ti].vel,
+                        vec3_cross(world.bodies[ti].ang_vel, r_hit),
+                    )
+                    v_rel = vec3_sub(impact_vel, v_tgt)
+                }
+
+                let ek: f64 = 0.5 * m * vec3_len_sq(v_rel)
+                let mom_imp: Vec3 = vec3_scale(v_rel, m)
+                let vn_mag: f64 = md_max(0.0, -vec3_dot(v_rel, hit.normal))
+                let norm_imp: f64 = m * vn_mag
+                let e_dens: f64 = ek / md_max(1.0e-6, area)
+
+                // Deliver real momentum impulse + stress to hit brick body in UnifiedWorld
+                if hit.body_idx >= 0 && hit.body_idx.to_u64() < world.bodies.len() {
+                    let ti: u64 = hit.body_idx.to_u64()
+                    if !world.bodies[ti].is_static && !world.bodies[ti].is_kinematic {
+                        let r_hit: Vec3 = sector_delta(world.bodies[ti].pos, hit.point)
+                        world_apply_impulse_at(mut world, hit.body_idx, mom_imp, r_hit)
+                    }
+                    world.bodies[ti].stress += ek / md_max(1.0, world.bodies[ti].fracture_strength)
+                }
+
+                ball.projectiles[i].pos = hit.point
+                ball.projectiles[i].vel = impact_vel
+                ball.projectiles[i].active = false
+                ball.projectiles[i].hit = true
+                ball.projectiles[i].hit_body_idx = hit.body_idx
+                ball.projectiles[i].hit_point = hit.point
+                ball.projectiles[i].hit_normal = hit.normal
+                ball.projectiles[i].impact_energy = ek
+                ball.projectiles[i].impact_impulse = mom_imp
+
+                let ev: MechImpactEvent = MechImpactEvent {
+                    projectile_id: ball.projectiles[i].id,
+                    target_body_idx: hit.body_idx,
+                    hit_point: hit.point,
+                    hit_normal: hit.normal,
+                    impact_vel: v_rel,
+                    proj_mass: m,
+                    kinetic_energy: ek,
+                    momentum_impulse: mom_imp,
+                    normal_impulse_mag: norm_imp,
+                    energy_density: e_dens,
+                }
+                ball.impacts.push(move ev)
+                new_hits += 1u32
+                continue
+            }
+        }
+
+        ball.projectiles[i].pos = sector_add(old_pos, dp)
+        ball.projectiles[i].vel = next_vel
+        ball.projectiles[i].age += dt
+        if ball.projectiles[i].age >= ball.projectiles[i].max_age {
+            ball.projectiles[i].active = false
+        }
+    }
+    new_hits
+}
+
+/// Build a 6-wheel heavy suspended LEGO battle tank + elevated turret cannon in `UnifiedWorld`.
+pub fn mech_make_lego_tank(mut world: UnifiedWorld, pos: SectorPos) -> (MechVehicle, MechCannon) {
+    let body: UnifiedBody = make_rigid_body(BODY_KIND_VEHICLE, pos, 3.0, 1.1, 4.8, 80.0)
+    body.lin_damping = 0.008
+    body.ang_damping = 0.06
+    body.can_sleep = false
+    let bidx: i32 = world_add_body(mut world, move body)
+
+    let g: f64 = world.gravity
+    let nom_load: f64 = 80.0 * g / 6.0
+    let rest_l: f64 = 1.45
+    let wheel_r: f64 = 0.95
+    // Soft-enough torsion-bar suspension so heavy cannon recoil visibly rocks the tank back!
+    let spring_k: f64 = nom_load / 0.58
+    let damp_b: f64 = 2.0 * 0.42 * std.f64.sqrt(spring_k * (80.0 / 6.0))
+    let damp_r: f64 = 2.0 * 0.50 * std.f64.sqrt(spring_k * (80.0 / 6.0))
+
+    let wheels: Vec<MechWheel> = Vec.with_capacity(6u64)
+    let z_offs: [f64; 3] = [3.4, 0.0, -3.4]
+    for k in 0i32..3i32 {
+        let z: f64 = z_offs[k.to_u64()]
+        let wl: MechWheel = mech_make_wheel(vec3(2.8, -0.45, z), rest_l, wheel_r, spring_k, damp_b, damp_r, MECH_WHEEL_DRIVEN, nom_load)
+        wl.pair_wheel_idx = k * 2 + 1
+        wl.drive_share = 1.0 / 6.0
+        wl.pacejka_dx = 1.35
+        wl.pacejka_dy = 1.25
+        let wr: MechWheel = mech_make_wheel(vec3(-2.8, -0.45, z), rest_l, wheel_r, spring_k, damp_b, damp_r, MECH_WHEEL_DRIVEN, nom_load)
+        wr.pair_wheel_idx = k * 2
+        wr.drive_share = 1.0 / 6.0
+        wr.pacejka_dx = 1.35
+        wr.pacejka_dy = 1.25
+        wheels.push(move wl)
+        wheels.push(move wr)
+    }
+
+    let tank: MechVehicle = MechVehicle {
+        body_idx: bidx,
+        wheels: move wheels,
+        wheelbase: 6.8,
+        track_width: 5.6,
+        max_steer_rad: 0.35,
+        engine_max_torque: 1600.0,
+        engine_max_speed: 32.0,
+        drag_area_cd: 0.09,
+        downforce_coeff: 0.0,
+        use_external_drivetrain: false,
+        throttle_cmd: 0.0,
+        brake_cmd: 0.0,
+        steer_cmd: 0.0,
+        handbrake_cmd: 0.0,
+        speed_fwd: 0.0,
+        speed_lat: 0.0,
+        pitch_rad: 0.0,
+        roll_rad: 0.0,
+        yaw_rad: 0.0,
+        wheels_in_contact: 0u32,
+        front_mean_comp: 0.0,
+        rear_mean_comp: 0.0,
+        left_mean_comp: 0.0,
+        right_mean_comp: 0.0,
+        max_skid: 0.0,
+    }
+
+    // Turret cannon mounted 2.2 studs ABOVE chassis COM -> recoil creates strong nose-up rock torque!
+    let cannon: MechCannon = mech_make_cannon(
+        bidx,
+        vec3(0.0, 2.2, 5.2),
+        vec3(0.0, 0.0, 1.0),
+        4.5,
+        68.0,
+        0.40,
+        0.35,
+    )
+
+    (move tank, move cannon)
+}
+
+// ============================================================================
+// 5. Unified MechWorld Orchestrator (Co-Steps Cleanly With UnifiedWorld)
+// ============================================================================
+
+pub struct MechWorld {
+    pub vehicles: Vec<MechVehicle>
+    pub aircraft: Vec<MechAircraft>
+    pub cannons: Vec<MechCannon>
+    pub ballistics: MechBallistics
+    pub step_count: u64
+    pub nan_inf_count: u32
+}
+
+pub fn mech_world_new() -> MechWorld {
+    MechWorld {
+        vehicles: Vec.with_capacity(16u64),
+        aircraft: Vec.with_capacity(8u64),
+        cannons: Vec.with_capacity(16u64),
+        ballistics: mech_ballistics_new(),
+        step_count: 0u64,
+        nan_inf_count: 0u32,
+    }
+}
+
+/// Co-step all vehicles, blade-element aircraft, cannons, ballistic projectiles, AND `UnifiedWorld`
+/// across `substeps` so suspension/aero forces apply cleanly on every physics substep.
+pub fn mech_world_step(
+    mut mech: MechWorld,
+    mut world: UnifiedWorld,
+    raw_dt: f64,
+    substeps: u32,
+) -> StepStats {
+    let subs: u32 = if substeps < 1u32 { 1u32 } else if substeps > 8u32 { 8u32 } else { substeps }
+    let sub_dt: f64 = md_clamp(raw_dt, 1.0e-5, 0.05) / subs.to_f64()
+    let saved_world_subs: u32 = world.substeps
+    world.substeps = 1u32
+
+    let last_st: StepStats = world.last_stats
+    for _s in 0u32..subs {
+        for v in mut mech.vehicles {
+            mech_vehicle_step(mut v, mut world, sub_dt)
+        }
+        for a in mut mech.aircraft {
+            mech_aircraft_step(mut a, mut world, sub_dt)
+        }
+        for c in mut mech.cannons {
+            if c.cooldown_timer > 0.0 {
+                c.cooldown_timer = md_max(0.0, c.cooldown_timer - sub_dt)
+            }
+        }
+        let _hits: u32 = mech_ballistics_step(mut mech.ballistics, mut world, sub_dt)
+        last_st = world_step(mut world, sub_dt)
+        mech.nan_inf_count += last_st.nan_count + last_st.inf_count
+    }
+
+    world.substeps = saved_world_subs
+    mech.step_count += 1u64
+    last_st
+}
+
+// ============================================================================
+// 6. Thin WASM/FFI Exports (Zero i64/u64 Parameters, Calls *_impl / Core Fns)
+// ============================================================================
+
+@export("eb_mech_version")
+pub fn eb_mech_version() -> u32 {
+    MECH_DYNAMICS_VERSION
+}
+
+@export("eb_mech_pacejka")
+pub fn eb_mech_pacejka(slip: f64, b: f64, c: f64, d: f64, e: f64) -> f64 {
+    mech_pacejka_eval(slip, b, c, d, e)
+}
+
+@export("eb_mech_airfoil_cl")
+pub fn eb_mech_airfoil_cl(alpha_rad: f64, cl_zero: f64, cl_slope: f64, stall_aoa_rad: f64) -> f64 {
+    let (cl, _cd, _st) = mech_airfoil_polar(alpha_rad, cl_zero, cl_slope, stall_aoa_rad, 0.028, 7.0, 0.82, 1.0)
+    cl
+}
+
+@export("eb_mech_airfoil_cd")
+pub fn eb_mech_airfoil_cd(alpha_rad: f64, cl_zero: f64, cl_slope: f64, stall_aoa_rad: f64) -> f64 {
+    let (_cl, cd, _st) = mech_airfoil_polar(alpha_rad, cl_zero, cl_slope, stall_aoa_rad, 0.028, 7.0, 0.82, 1.0)
+    cd
+}
+
+// ============================================================================
+// 7. Exhaustive Quantitative Realism Verification Suite (Tests 1 - 4)
+// ============================================================================
+
+pub struct MechTest1Result {
+    pub settled_pitch: f64
+    pub settled_roll: f64
+    pub accel_peak_pitch: f64
+    pub accel_rear_minus_front_comp: f64
+    pub brake_min_pitch: f64
+    pub brake_front_minus_rear_comp: f64
+    pub stop_dist_v20: f64
+    pub stop_dist_v40: f64
+    pub stop_dist_ratio: f64
+    pub corner_peak_roll: f64
+    pub corner_yaw_delta: f64
+    pub corner_outer_minus_inner_comp: f64
+    pub drift_rear_slip_peak: f64
+    pub drift_max_skid: f64
+    pub curb_front_peak_time: f64
+    pub curb_rear_peak_time: f64
+    pub curb_final_y: f64
+    pub curb_y_rise: f64
+    pub nan_inf: u32
+    pub passed: bool
+}
+
+pub struct MechTest2Result {
+    pub takeoff_alt: f64
+    pub climb_max_abs_roll: f64
+    pub aileron_peak_roll: f64
+    pub cl_at_14deg: f64
+    pub cl_at_24deg_stalled: f64
+    pub cd_at_8deg: f64
+    pub cd_at_24deg_stalled: f64
+    pub ground_effect_lift_boost: f64
+    pub wingloss_peak_roll_rate: f64
+    pub wingloss_roll_angle: f64
+    pub touchdown_max_gear_comp: f64
+    pub touchdown_settled_vy: f64
+    pub nan_inf: u32
+    pub passed: bool
+}
+
+pub struct MechTest3Result {
+    pub chain_ratio: f64
+    pub chain_torque_mult: f64
+    pub direct_lifted_9x: bool
+    pub chain_lifted_9x: bool
+    pub chain_lift_height: f64
+    pub chain_speed_ratio_err: f64
+    pub worm_forward_lift: f64
+    pub worm_backdrive_vel: f64
+    pub worm_height_drop: f64
+    pub worm_locked: bool
+    pub clutch_slipping: bool
+    pub clutch_peak_axle_torque: f64
+    pub clutch_limit: f64
+    pub clutch_slip_omega: f64
+    pub open_diff_lifted_omega: f64
+    pub open_diff_ground_omega: f64
+    pub lsd_diff_ground_omega: f64
+    pub lsd_vs_open_torque_ratio: f64
+    pub passed: bool
+}
+
+pub struct MechTest4Result {
+    pub momentum_err_abs: f64
+    pub tank_peak_recoil_pitch: f64
+    pub tank_peak_rear_minus_front: f64
+    pub tank_settled_pitch: f64
+    pub vacuum_range_sim: f64
+    pub vacuum_range_exact: f64
+    pub vacuum_range_rel_err: f64
+    pub drag_range_sim: f64
+    pub wall_hit: bool
+    pub wall_impact_energy: f64
+    pub wall_impact_energy_expected: f64
+    pub wall_impact_energy_rel_err: f64
+    pub wall_impact_impulse_mag: f64
+    pub wall_brick_vel_after: f64
+    pub nan_inf: u32
+    pub passed: bool
+}
+
+/// Helper to measure braking stopping distance cleanly from exact initial speed `v0`.
+priv fn mech_measure_stop_distance(v0: f64) -> (f64, f64, f64, u32) {
+    let w: UnifiedWorld = unified_world_new()
+    w.substeps = 1u32
+    let car: MechVehicle = mech_make_lego_car(mut w, sector_pos_local(0.0, 2.02, 0.0))
+    let dt: f64 = 1.0 / 60.0
+    let nan_cnt: u32 = 0u32
+
+    // Settle on springs first
+    for _s in 0i32..28i32 {
+        mech_vehicle_step(mut car, mut w, dt)
+        let st: StepStats = world_step(mut w, dt)
+        nan_cnt += st.nan_count + st.inf_count
+    }
+
+    // Inject exact initial forward speed + matching wheel spin
+    let bi: u64 = car.body_idx.to_u64()
+    w.bodies[bi].vel = vec3(0.0, 0.0, v0)
+    for wh in mut car.wheels {
+        wh.spin_omega = v0 / wh.wheel_radius
+    }
+    let z0: f64 = w.bodies[bi].pos.lz + w.bodies[bi].pos.sz.to_f64() * UPHYS_SECTOR_SIZE
+
+    car.throttle_cmd = 0.0
+    car.brake_cmd = 1.0
+    let min_pitch: f64 = 0.0
+    let max_f_minus_r: f64 = -10.0
+
+    for _s in 0i32..200i32 {
+        mech_vehicle_step(mut car, mut w, dt)
+        let st: StepStats = world_step(mut w, dt)
+        nan_cnt += st.nan_count + st.inf_count
+        if car.pitch_rad < min_pitch { min_pitch = car.pitch_rad }
+        let f_minus_r: f64 = car.front_mean_comp - car.rear_mean_comp
+        if f_minus_r > max_f_minus_r { max_f_minus_r = f_minus_r }
+        if car.speed_fwd <= 0.15 { break }
+    }
+
+    let z1: f64 = w.bodies[bi].pos.lz + w.bodies[bi].pos.sz.to_f64() * UPHYS_SECTOR_SIZE
+    (z1 - z0, min_pitch, max_f_minus_r, nan_cnt)
+}
+
+/// Test 1: Suspension Weight Transfer (Rear Squat, Nose Dive, Outward Roll),
+/// Pacejka Braking Distance Scaling (~v^2), Cornering Grip & 2-Plate LEGO Curb Climb.
+pub fn mech_verify_test1_vehicle() -> MechTest1Result {
+    let dt: f64 = 1.0 / 60.0
+    let nan_cnt: u32 = 0u32
+
+    // Phase A + B: Settle & hard acceleration (rear squat pitch > 0)
+    let w: UnifiedWorld = unified_world_new()
+    w.substeps = 1u32
+    let car: MechVehicle = mech_make_lego_car(mut w, sector_pos_local(0.0, 2.02, 0.0))
+    for _s in 0i32..32i32 {
+        mech_vehicle_step(mut car, mut w, dt)
+        let st: StepStats = world_step(mut w, dt)
+        nan_cnt += st.nan_count + st.inf_count
+    }
+    let settled_pitch: f64 = car.pitch_rad
+    let settled_roll: f64 = car.roll_rad
+
+    car.throttle_cmd = 1.0
+    car.brake_cmd = 0.0
+    let accel_peak_pitch: f64 = -10.0
+    let accel_r_minus_f: f64 = -10.0
+    for _s in 0i32..45i32 {
+        mech_vehicle_step(mut car, mut w, dt)
+        let st: StepStats = world_step(mut w, dt)
+        nan_cnt += st.nan_count + st.inf_count
+        if car.pitch_rad > accel_peak_pitch { accel_peak_pitch = car.pitch_rad }
+        let r_minus_f: f64 = car.rear_mean_comp - car.front_mean_comp
+        if r_minus_f > accel_r_minus_f { accel_r_minus_f = r_minus_f }
+    }
+
+    // Phase C: Braking distance scaling (v20 vs v40 -> ~4x) & nose-dive pitch < 0
+    let (d20, dive20, fmr20, n20) = mech_measure_stop_distance(20.0)
+    let (d40, dive40, fmr40, n40) = mech_measure_stop_distance(40.0)
+    nan_cnt += n20 + n40
+    let brake_min_pitch: f64 = md_min(dive20, dive40)
+    let brake_f_minus_r: f64 = md_max(fmr20, fmr40)
+    let stop_ratio: f64 = d40 / md_max(0.1, d20)
+
+    // Phase D: Cornering body roll (left turn -> outward right lean, roll > 0, right comp > left comp)
+    let wc: UnifiedWorld = unified_world_new()
+    wc.substeps = 1u32
+    let car_c: MechVehicle = mech_make_lego_car(mut wc, sector_pos_local(0.0, 2.02, 0.0))
+    for _s in 0i32..28i32 {
+        mech_vehicle_step(mut car_c, mut wc, dt)
+        let st: StepStats = world_step(mut wc, dt)
+        nan_cnt += st.nan_count + st.inf_count
+    }
+    let bic: u64 = car_c.body_idx.to_u64()
+    wc.bodies[bic].vel = vec3(0.0, 0.0, 24.0)
+    for wh in mut car_c.wheels {
+        wh.spin_omega = 24.0 / wh.wheel_radius
+    }
+    let yaw0: f64 = car_c.yaw_rad
+    car_c.throttle_cmd = 1.0
+    car_c.steer_cmd = 0.65
+    let corner_peak_roll: f64 = -10.0
+    let corner_outer_minus_inner: f64 = -10.0
+    let drift_rear_slip_peak: f64 = 0.0
+    let drift_max_skid: f64 = 0.0
+    for _s in 0i32..60i32 {
+        mech_vehicle_step(mut car_c, mut wc, dt)
+        let st: StepStats = world_step(mut wc, dt)
+        nan_cnt += st.nan_count + st.inf_count
+        if car_c.roll_rad > corner_peak_roll { corner_peak_roll = car_c.roll_rad }
+        let omi: f64 = car_c.right_mean_comp - car_c.left_mean_comp
+        if omi > corner_outer_minus_inner { corner_outer_minus_inner = omi }
+        let rear_slip: f64 = md_max(md_abs(car_c.wheels[2u64].slip_angle), md_abs(car_c.wheels[3u64].slip_angle))
+        if rear_slip > drift_rear_slip_peak { drift_rear_slip_peak = rear_slip }
+        if car_c.max_skid > drift_max_skid { drift_max_skid = car_c.max_skid }
+    }
+    let corner_yaw_delta: f64 = car_c.yaw_rad - yaw0
+
+    // Phase E: 2-Plate LEGO Brick Curb Climb (height = 2 * PLATE_H = 0.8 studs!)
+    let wcurb: UnifiedWorld = unified_world_new()
+    wcurb.substeps = 1u32
+    let curb_h: f64 = 2.0 * PLATE_H
+    let curb_body: UnifiedBody = make_rigid_body(
+        BODY_KIND_STATIC,
+        sector_pos_local(0.0, curb_h * 0.5, 22.0),
+        12.0,
+        curb_h * 0.5,
+        14.0,
+        0.0,
+    )
+    let _curb_idx: i32 = world_add_body(mut wcurb, move curb_body)
+
+    let car_k: MechVehicle = mech_make_lego_car(mut wcurb, sector_pos_local(0.0, 2.02, 0.0))
+    for _s in 0i32..28i32 {
+        mech_vehicle_step(mut car_k, mut wcurb, dt)
+        let st: StepStats = world_step(mut wcurb, dt)
+        nan_cnt += st.nan_count + st.inf_count
+    }
+    let bik: u64 = car_k.body_idx.to_u64()
+    let y_before_curb: f64 = wcurb.bodies[bik].pos.ly
+    wcurb.bodies[bik].vel = vec3(0.0, 0.0, 12.0)
+    for wh in mut car_k.wheels {
+        wh.spin_omega = 12.0 / wh.wheel_radius
+    }
+    car_k.throttle_cmd = 0.40
+
+    let front_peak_comp: f64 = 0.0
+    let front_peak_t: f64 = 0.0
+    let rear_peak_comp: f64 = 0.0
+    let rear_peak_t: f64 = 0.0
+    for s in 0i32..110i32 {
+        let t_now: f64 = s.to_f64() * dt
+        car_k.throttle_cmd = if car_k.speed_fwd < 11.5 { 0.48 } else { 0.12 }
+        mech_vehicle_step(mut car_k, mut wcurb, dt)
+        let st: StepStats = world_step(mut wcurb, dt)
+        nan_cnt += st.nan_count + st.inf_count
+        if car_k.front_mean_comp > front_peak_comp {
+            front_peak_comp = car_k.front_mean_comp
+            front_peak_t = t_now
+        }
+        if car_k.rear_mean_comp > rear_peak_comp {
+            rear_peak_comp = car_k.rear_mean_comp
+            rear_peak_t = t_now
+        }
+    }
+    // Coast smoothly to settle on top of curb
+    car_k.throttle_cmd = 0.0
+    car_k.brake_cmd = 0.45
+    for _s in 0i32..48i32 {
+        mech_vehicle_step(mut car_k, mut wcurb, dt)
+        let st: StepStats = world_step(mut wcurb, dt)
+        nan_cnt += st.nan_count + st.inf_count
+    }
+    let curb_final_y: f64 = wcurb.bodies[bik].pos.ly
+    let curb_y_rise: f64 = curb_final_y - y_before_curb
+
+    let passed: bool = md_abs(settled_pitch) < 0.015
+        && md_abs(settled_roll) < 0.015
+        && accel_peak_pitch > 0.020
+        && accel_r_minus_f > 0.04
+        && brake_min_pitch < -0.020
+        && brake_f_minus_r > 0.04
+        && d20 > 5.0
+        && stop_ratio > 3.1 && stop_ratio < 4.7
+        && corner_peak_roll > 0.025
+        && corner_yaw_delta > 0.35
+        && corner_outer_minus_inner > 0.05
+        && drift_rear_slip_peak > 0.05
+        && drift_max_skid > 0.50
+        && rear_peak_t > front_peak_t + 0.15
+        && curb_y_rise > 0.62 && curb_y_rise < 1.05
+        && nan_cnt == 0u32
+
+    MechTest1Result {
+        settled_pitch,
+        settled_roll,
+        accel_peak_pitch,
+        accel_rear_minus_front_comp: accel_r_minus_f,
+        brake_min_pitch,
+        brake_front_minus_rear_comp: brake_f_minus_r,
+        stop_dist_v20: d20,
+        stop_dist_v40: d40,
+        stop_dist_ratio: stop_ratio,
+        corner_peak_roll,
+        corner_yaw_delta,
+        corner_outer_minus_inner_comp: corner_outer_minus_inner,
+        drift_rear_slip_peak,
+        drift_max_skid,
+        curb_front_peak_time: front_peak_t,
+        curb_rear_peak_time: rear_peak_t,
+        curb_final_y,
+        curb_y_rise,
+        nan_inf: nan_cnt,
+        passed,
+    }
+}
+
+/// Test 2: 6-DOF Blade-Element Flight: Runway Takeoff, Wings-Level Stability, Clean Aileron Bank,
+/// Nonlinear Stall Polar & Ground Effect, Mid-Flight Right Wing Loss Rolling Spiral, and Landing Gear Shock.
+pub fn mech_verify_test2_aero_wing_loss() -> MechTest2Result {
+    let dt: f64 = 1.0 / 60.0
+    let nan_cnt: u32 = 0u32
+
+    // Polar & ground-effect check directly from blade-element airfoil law
+    let (cl14, _cd14, _st14) = mech_airfoil_polar(14.0 * std.f64.PI / 180.0, 0.28, 4.8, 0.28, 0.028, 7.2, 0.82, 1.0)
+    let (cl24, cd24, st24) = mech_airfoil_polar(24.0 * std.f64.PI / 180.0, 0.28, 4.8, 0.28, 0.028, 7.2, 0.82, 1.0)
+    let (_cl8, cd8, _st8) = mech_airfoil_polar(8.0 * std.f64.PI / 180.0, 0.28, 4.8, 0.28, 0.028, 7.2, 0.82, 1.0)
+    let (cl_free, _cdf, _sf) = mech_airfoil_polar(0.10, 0.28, 4.8, 0.28, 0.028, 7.2, 0.82, 1.0)
+    let (cl_ge, _cdge, _sge) = mech_airfoil_polar(0.10, 0.28, 4.8, 0.28, 0.028, 7.2, 0.82, 0.45)
+    let ge_boost: f64 = cl_ge / md_max(1.0e-6, cl_free)
+
+    // Phase A: Runway takeoff & stable wings-level climb
+    let w: UnifiedWorld = unified_world_new()
+    w.substeps = 1u32
+    let craft: MechAircraft = mech_make_lego_aircraft(mut w, sector_pos_local(0.0, 1.85, 0.0))
+    let bi: u64 = craft.body_idx.to_u64()
+
+    // Settle on tricycle landing gear
+    for _s in 0i32..30i32 {
+        mech_aircraft_step(mut craft, mut w, dt)
+        let st: StepStats = world_step(mut w, dt)
+        nan_cnt += st.nan_count + st.inf_count
+    }
+
+    // Full-throttle takeoff roll -> gentle rotation -> wings-level climb
+    craft.throttle_cmd = 1.0
+    let climb_max_roll: f64 = 0.0
+    for s in 0i32..270i32 {
+        craft.pitch_cmd = if craft.airspeed > 22.0 && craft.pitch_rad < 0.24 { 0.42 } else { 0.05 }
+        craft.roll_cmd = 0.0
+        craft.yaw_cmd = 0.0
+        mech_aircraft_step(mut craft, mut w, dt)
+        let st: StepStats = world_step(mut w, dt)
+        nan_cnt += st.nan_count + st.inf_count
+        if s >= 60i32 {
+            let ar: f64 = md_abs(craft.roll_rad)
+            if ar > climb_max_roll { climb_max_roll = ar }
+        }
+    }
+    let takeoff_alt: f64 = w.bodies[bi].pos.ly + w.bodies[bi].pos.sy.to_f64() * UPHYS_SECTOR_SIZE
+
+    // Phase B: Clean aileron bank in flight
+    craft.gear_deployed = false
+    craft.pitch_cmd = 0.08
+    craft.roll_cmd = 0.60
+    let aileron_peak_roll: f64 = 0.0
+    for _s in 0i32..45i32 {
+        mech_aircraft_step(mut craft, mut w, dt)
+        let st: StepStats = world_step(mut w, dt)
+        nan_cnt += st.nan_count + st.inf_count
+        if craft.roll_rad > aileron_peak_roll { aileron_peak_roll = craft.roll_rad }
+    }
+
+    // Phase C: Mid-flight RIGHT WING DETACHMENT! Start from clean level cruise, snap off right wing (panel 1),
+    // hold controls neutral -> verify real aerodynamic roll torque develops immediately (|roll_rate| > 1.5 rad/s)!
+    let w2: UnifiedWorld = unified_world_new()
+    w2.substeps = 1u32
+    let craft2: MechAircraft = mech_make_lego_aircraft(mut w2, sector_pos_local(0.0, 120.0, 0.0))
+    let bi2: u64 = craft2.body_idx.to_u64()
+    w2.bodies[bi2].vel = vec3(0.0, 0.0, 34.0)
+    craft2.gear_deployed = false
+    craft2.throttle_cmd = 0.80
+    craft2.pitch_cmd = 0.0
+    craft2.roll_cmd = 0.0
+    craft2.yaw_cmd = 0.0
+
+    for _s in 0i32..15i32 {
+        mech_aircraft_step(mut craft2, mut w2, dt)
+        let st: StepStats = world_step(mut w2, dt)
+        nan_cnt += st.nan_count + st.inf_count
+    }
+
+    // SNAP OFF RIGHT WING MID-FLIGHT!
+    let detached_ok: bool = mech_aircraft_detach_panel(mut craft2, 1u64)
+    let wingloss_peak_rr: f64 = 0.0
+    let wingloss_peak_roll: f64 = 0.0
+    for _s in 0i32..70i32 {
+        mech_aircraft_step(mut craft2, mut w2, dt)
+        let st: StepStats = world_step(mut w2, dt)
+        nan_cnt += st.nan_count + st.inf_count
+        if md_abs(craft2.roll_rate_rad) > wingloss_peak_rr {
+            wingloss_peak_rr = md_abs(craft2.roll_rate_rad)
+        }
+        if md_abs(craft2.roll_rad) > wingloss_peak_roll {
+            wingloss_peak_roll = md_abs(craft2.roll_rad)
+        }
+    }
+
+    // Phase D: Landing gear shock absorption on runway touchdown
+    let w3: UnifiedWorld = unified_world_new()
+    w3.substeps = 1u32
+    let craft3: MechAircraft = mech_make_lego_aircraft(mut w3, sector_pos_local(0.0, 2.35, 0.0))
+    let bi3: u64 = craft3.body_idx.to_u64()
+    w3.bodies[bi3].vel = vec3(0.0, -5.5, 10.0)
+    craft3.throttle_cmd = 0.0
+    craft3.brake_cmd = 0.50
+    craft3.gear_deployed = true
+    for _s in 0i32..95i32 {
+        mech_aircraft_step(mut craft3, mut w3, dt)
+        let st: StepStats = world_step(mut w3, dt)
+        nan_cnt += st.nan_count + st.inf_count
+    }
+    let td_comp: f64 = craft3.max_gear_compression
+    let td_vy: f64 = md_abs(w3.bodies[bi3].vel.y)
+
+    let passed: bool = takeoff_alt > 12.0
+        && climb_max_roll < 0.05
+        && aileron_peak_roll > 0.25
+        && st24
+        && cl24 < 0.80 * cl14
+        && cd24 > 2.2 * cd8
+        && ge_boost > 1.08
+        && detached_ok
+        && wingloss_peak_rr > 1.5
+        && wingloss_peak_roll > 0.90
+        && td_comp > 0.25
+        && td_vy < 0.35
+        && nan_cnt == 0u32
+
+    MechTest2Result {
+        takeoff_alt,
+        climb_max_abs_roll: climb_max_roll,
+        aileron_peak_roll,
+        cl_at_14deg: cl14,
+        cl_at_24deg_stalled: cl24,
+        cd_at_8deg: cd8,
+        cd_at_24deg_stalled: cd24,
+        ground_effect_lift_boost: ge_boost,
+        wingloss_peak_roll_rate: wingloss_peak_rr,
+        wingloss_roll_angle: wingloss_peak_roll,
+        touchdown_max_gear_comp: td_comp,
+        touchdown_settled_vy: td_vy,
+        nan_inf: nan_cnt,
+        passed,
+    }
+}
+
+/// Test 3: Technic Powertrain — 8T->24T->8T->24T (9:1) Torque Multiplier,
+/// Self-Locking Worm Gear (backdrive_vel == 0), 24T White Slip Clutch, and Open vs LSD Differential.
+pub fn mech_verify_test3_technic() -> MechTest3Result {
+    let dt: f64 = 1.0 / 120.0
+    let load_9x_torque: f64 = -72.0
+
+    // Part A1: Direct 1:1 drive (tau_stall = 10.0) CANNOT lift a 72.0 N-stud (9x) load
+    let direct: MechDrivetrain = mech_drivetrain_new(mech_make_motor(10.0, 60.0, 0.02), 0.5)
+    direct.motor.throttle = 1.0
+    for _s in 0i32..120i32 {
+        mech_drivetrain_step_single(mut direct, load_9x_torque, dt)
+    }
+    let direct_lifted: bool = direct.output_angle > 0.0
+
+    // Part A2: 8T -> 24T -> 8T -> 24T (exact 9:1 torque multiplier, stall_out = 90.0) lifts 72.0 load!
+    let chain: MechDrivetrain = mech_drivetrain_new(mech_make_motor(10.0, 60.0, 0.02), 0.5)
+    mech_drivetrain_add_stage(mut chain, mech_make_spur_stage(8u32, 24u32, 1.0))
+    mech_drivetrain_add_stage(mut chain, mech_make_spur_stage(8u32, 24u32, 1.0))
+    chain.motor.throttle = 1.0
+    for _s in 0i32..240i32 {
+        mech_drivetrain_step_single(mut chain, load_9x_torque, dt)
+    }
+    let chain_lifted: bool = chain.output_angle > 1.0 && chain.output_omega > 0.5
+    let ratio_err: f64 = md_abs(chain.motor.omega / md_max(1.0e-6, chain.output_omega) - 9.0)
+    let torque_mult: f64 = chain.output_torque / md_max(1.0e-6, chain.motor.last_torque)
+
+    // Part B: Self-locking worm gear (1T -> 24T): forward lifts load, reverse back-driving LOCKS rigidly!
+    let worm: MechDrivetrain = mech_drivetrain_new(mech_make_motor(10.0, 60.0, 0.01), 0.4)
+    mech_drivetrain_add_stage(mut worm, mech_make_worm_stage(24u32, 0.65, 250.0))
+    worm.motor.throttle = 1.0
+    for _s in 0i32..180i32 {
+        mech_drivetrain_step_single(mut worm, -60.0, dt)
+    }
+    let worm_fwd_lift: f64 = worm.output_angle
+    // Now cut motor power completely under heavy -80.0 reverse load -> must lock with backdrive_vel == 0!
+    worm.motor.throttle = 0.0
+    let max_backdrive_vel: f64 = 0.0
+    for _s in 0i32..180i32 {
+        mech_drivetrain_step_single(mut worm, -80.0, dt)
+        if md_abs(worm.output_omega) > max_backdrive_vel {
+            max_backdrive_vel = md_abs(worm.output_omega)
+        }
+    }
+    let worm_drop: f64 = worm_fwd_lift - worm.output_angle
+
+    // Part C: Technic 24T white slip clutch protects axle at tau <= tau_clutch (25.0)
+    let clutch_lim: f64 = 25.0
+    let cl_drive: MechDrivetrain = mech_drivetrain_new(mech_make_motor(12.0, 60.0, 0.01), 0.5)
+    mech_drivetrain_add_stage(mut cl_drive, mech_make_spur_stage(8u32, 24u32, 1.0))
+    mech_drivetrain_add_stage(mut cl_drive, mech_make_spur_stage(8u32, 24u32, 1.0))
+    mech_drivetrain_add_stage(mut cl_drive, mech_make_clutch_stage(24u32, 24u32, clutch_lim))
+    cl_drive.motor.throttle = 1.0
+    let peak_axle_tau: f64 = 0.0
+    let peak_slip_w: f64 = 0.0
+    let slipped: bool = false
+    for _s in 0i32..180i32 {
+        // Jammed axle opposing load of -95.0 (> clutch limit 25.0, < 9:1 motor stall 108.0)
+        mech_drivetrain_step_single(mut cl_drive, -95.0, dt)
+        if md_abs(cl_drive.output_torque) > peak_axle_tau {
+            peak_axle_tau = md_abs(cl_drive.output_torque)
+        }
+        if cl_drive.any_clutch_slipping { slipped = true }
+        let sw: f64 = md_abs(cl_drive.stages[2u64].last_slip_omega)
+        if sw > peak_slip_w { peak_slip_w = sw }
+    }
+
+    // Part D: Open Differential vs Limited-Slip Differential (left wheel grounded, right wheel lifted in air!)
+    let open_dt: MechDrivetrain = mech_drivetrain_new(mech_make_motor(14.0, 60.0, 0.02), 0.5)
+    mech_drivetrain_add_stage(mut open_dt, mech_make_spur_stage(8u32, 24u32, 1.0))
+    open_dt.diff = mech_make_differential(MECH_DIFF_OPEN)
+    open_dt.use_diff = true
+    open_dt.motor.throttle = 1.0
+
+    let lsd_dt: MechDrivetrain = mech_drivetrain_new(mech_make_motor(14.0, 60.0, 0.02), 0.5)
+    mech_drivetrain_add_stage(mut lsd_dt, mech_make_spur_stage(8u32, 24u32, 1.0))
+    lsd_dt.diff = mech_make_differential(MECH_DIFF_LSD)
+    lsd_dt.use_diff = true
+    lsd_dt.motor.throttle = 1.0
+
+    let open_tau_l_peak: f64 = 0.0
+    let lsd_tau_l_peak: f64 = 0.0
+    for _s in 0i32..240i32 {
+        // Left wheel high ground load (22.0), Right wheel lifted in air (0.15)
+        mech_drivetrain_step_diff(mut open_dt, 22.0, 0.15, 0.4, 0.05, dt)
+        mech_drivetrain_step_diff(mut lsd_dt, 22.0, 0.15, 0.4, 0.05, dt)
+        if open_dt.diff.torque_left > open_tau_l_peak { open_tau_l_peak = open_dt.diff.torque_left }
+        if lsd_dt.diff.torque_left > lsd_tau_l_peak { lsd_tau_l_peak = lsd_dt.diff.torque_left }
+    }
+    let lsd_ratio: f64 = lsd_tau_l_peak / md_max(1.0e-6, open_tau_l_peak)
+
+    let passed: bool = md_abs(chain.total_ratio - 9.0) < 1.0e-9
+        && md_abs(torque_mult - 9.0) < 1.0e-6
+        && !direct_lifted
+        && chain_lifted
+        && ratio_err < 1.0e-6
+        && worm_fwd_lift > 0.5
+        && max_backdrive_vel == 0.0
+        && md_abs(worm_drop) < 1.0e-12
+        && worm.any_worm_locked
+        && slipped
+        && peak_axle_tau <= clutch_lim + 1.0e-9
+        && peak_slip_w > 2.0
+        && open_dt.diff.omega_right > 15.0
+        && open_dt.diff.omega_left < 0.25
+        && lsd_dt.diff.omega_left > 3.0
+        && lsd_ratio > 1.5
+
+    MechTest3Result {
+        chain_ratio: chain.total_ratio,
+        chain_torque_mult: torque_mult,
+        direct_lifted_9x: direct_lifted,
+        chain_lifted_9x: chain_lifted,
+        chain_lift_height: chain.output_angle,
+        chain_speed_ratio_err: ratio_err,
+        worm_forward_lift: worm_fwd_lift,
+        worm_backdrive_vel: max_backdrive_vel,
+        worm_height_drop: worm_drop,
+        worm_locked: worm.any_worm_locked,
+        clutch_slipping: slipped,
+        clutch_peak_axle_torque: peak_axle_tau,
+        clutch_limit: clutch_lim,
+        clutch_slip_omega: peak_slip_w,
+        open_diff_lifted_omega: open_dt.diff.omega_right,
+        open_diff_ground_omega: open_dt.diff.omega_left,
+        lsd_diff_ground_omega: lsd_dt.diff.omega_left,
+        lsd_vs_open_torque_ratio: lsd_ratio,
+        passed,
+    }
+}
+
+/// Test 4: Cannon Recoil Rocks Heavy Tank on Its Suspension Springs, Exact Momentum Conservation
+/// (|p_tank + p_shell| < 1e-6), Accurate Drag+Gravity Ballistic Arc & Structural Impact Energy.
+pub fn mech_verify_test4_ballistics() -> MechTest4Result {
+    let dt: f64 = 1.0 / 60.0
+    let nan_cnt: u32 = 0u32
+
+    // Part A: Tank recoil & exact Newton's 3rd Law momentum conservation
+    let w: UnifiedWorld = unified_world_new()
+    w.substeps = 1u32
+    let (tank, cannon) = mech_make_lego_tank(mut w, sector_pos_local(0.0, 2.35, 0.0))
+    let ball: MechBallistics = mech_ballistics_new()
+    let bi: u64 = tank.body_idx.to_u64()
+
+    // Settle tank smoothly on all 6 roadwheels
+    for _s in 0i32..80i32 {
+        mech_vehicle_step(mut tank, mut w, dt)
+        let st: StepStats = world_step(mut w, dt)
+        nan_cnt += st.nan_count + st.inf_count
+    }
+    // Zero micro-drift right before firing for clean momentum check
+    w.bodies[bi].vel = vec3_zero()
+    w.bodies[bi].ang_vel = vec3_zero()
+
+    let pidx: i32 = mech_cannon_fire(mut cannon, mut ball, mut w)
+    let p_tank: Vec3 = vec3_scale(w.bodies[bi].vel, w.bodies[bi].mass)
+    let p_shell: Vec3 = if pidx >= 0 {
+        vec3_scale(ball.projectiles[pidx.to_u64()].vel, ball.projectiles[pidx.to_u64()].mass)
+    } else {
+        vec3(999.0, 0.0, 0.0)
+    }
+    let mom_err: f64 = vec3_len(vec3_add(p_tank, p_shell))
+
+    // Step 3.0 s: tank rocks back on its rear springs (pitch > 0, rear_comp > front_comp) then settles!
+    let peak_pitch: f64 = -10.0
+    let peak_rmf: f64 = -10.0
+    for _s in 0i32..180i32 {
+        mech_vehicle_step(mut tank, mut w, dt)
+        let _h: u32 = mech_ballistics_step(mut ball, mut w, dt)
+        let st: StepStats = world_step(mut w, dt)
+        nan_cnt += st.nan_count + st.inf_count
+        if tank.pitch_rad > peak_pitch { peak_pitch = tank.pitch_rad }
+        let rmf: f64 = tank.rear_mean_comp - tank.front_mean_comp
+        if rmf > peak_rmf { peak_rmf = rmf }
+    }
+    let settled_pitch: f64 = tank.pitch_rad
+
+    // Part B: Exact 45-degree vacuum vs aerodynamic-drag ballistic arc verification
+    let w_arc: UnifiedWorld = unified_world_new()
+    w_arc.substeps = 1u32
+    let ball_arc: MechBallistics = mech_ballistics_new()
+    let v0: f64 = 50.0
+    let s45: f64 = std.f64.sqrt(0.5)
+    let dir45: Vec3 = vec3(0.0, s45, s45)
+
+    // Shot 1: Zero drag -> exact analytical range R = v0^2 / g
+    let c_vac: MechCannon = mech_make_cannon(-1, vec3(0.0, 0.001, 0.0), dir45, 2.0, v0, 0.25, 0.0)
+    let ivac: i32 = mech_cannon_fire(mut c_vac, mut ball_arc, mut w_arc)
+    // Shot 2: Aerodynamic drag (Cd = 0.55) -> measurably shorter range
+    let c_drg: MechCannon = mech_make_cannon(-1, vec3(0.0, 0.001, 0.0), dir45, 2.0, v0, 0.25, 0.55)
+    let idrg: i32 = mech_cannon_fire(mut c_drg, mut ball_arc, mut w_arc)
+
+    for _s in 0i32..300i32 {
+        let _h: u32 = mech_ballistics_step(mut ball_arc, mut w_arc, dt)
+        if !ball_arc.projectiles[ivac.to_u64()].active && !ball_arc.projectiles[idrg.to_u64()].active {
+            break
+        }
+    }
+    let vac_range: f64 = ball_arc.projectiles[ivac.to_u64()].hit_point.lz
+    let drg_range: f64 = ball_arc.projectiles[idrg.to_u64()].hit_point.lz
+    let exact_range: f64 = (v0 * v0) / w_arc.gravity
+    let vac_rel_err: f64 = md_abs(vac_range - exact_range) / exact_range
+
+    // Part C: High-speed cannon shell strikes a movable brick wall -> exact E_k & momentum transfer!
+    let w_wall: UnifiedWorld = unified_world_new()
+    w_wall.substeps = 1u32
+    let brick: UnifiedBody = make_rigid_body(
+        BODY_KIND_BUILDING,
+        sector_pos_local(0.0, 2.0, 24.0),
+        2.0,
+        2.0,
+        0.5,
+        12.0,
+    )
+    let brick_idx: i32 = world_add_body(mut w_wall, move brick)
+    let ball_w: MechBallistics = mech_ballistics_new()
+    let c_wall: MechCannon = mech_make_cannon(-1, vec3(0.0, 2.0, 0.0), vec3(0.0, 0.0, 1.0), 3.0, 80.0, 0.30, 0.25)
+    let _iw: i32 = mech_cannon_fire(mut c_wall, mut ball_w, mut w_wall)
+
+    for _s in 0i32..60i32 {
+        let h: u32 = mech_ballistics_step(mut ball_w, mut w_wall, dt)
+        let st: StepStats = world_step(mut w_wall, dt)
+        nan_cnt += st.nan_count + st.inf_count
+        if h > 0u32 { break }
+    }
+    let wall_hit: bool = !ball_w.impacts.is_empty() && ball_w.impacts[0u64].target_body_idx == brick_idx
+    let wall_ek: f64 = if wall_hit { ball_w.impacts[0u64].kinetic_energy } else { 0.0 }
+    // Analytical drag-decayed impact energy: v(x) = v0 * exp(-k * x) with k = 0.5*rho*Cd*pi*r^2/m, x = 23.5
+    let k_drag_w: f64 = 0.5 * w_wall.air_density * 0.25 * std.f64.PI * 0.30 * 0.30 / 3.0
+    let v_exp: f64 = 80.0 * std.f64.exp(-k_drag_w * 23.5)
+    let wall_ek_expected: f64 = 0.5 * 3.0 * v_exp * v_exp
+    let wall_ek_rel_err: f64 = md_abs(wall_ek - wall_ek_expected) / wall_ek_expected
+    let wall_imp_mag: f64 = if wall_hit { vec3_len(ball_w.impacts[0u64].momentum_impulse) } else { 0.0 }
+    let brick_vel_after: f64 = vec3_len(w_wall.bodies[brick_idx.to_u64()].vel)
+
+    let passed: bool = mom_err < 1.0e-6
+        && peak_pitch > 0.030
+        && peak_rmf > 0.08
+        && md_abs(settled_pitch) < 0.015
+        && vac_rel_err < 0.005
+        && drg_range < vac_range * 0.90
+        && wall_hit
+        && wall_ek > 5000.0
+        && wall_ek_rel_err < 0.025
+        && wall_imp_mag > 175.0
+        && brick_vel_after > 12.0
+        && nan_cnt == 0u32
+
+    MechTest4Result {
+        momentum_err_abs: mom_err,
+        tank_peak_recoil_pitch: peak_pitch,
+        tank_peak_rear_minus_front: peak_rmf,
+        tank_settled_pitch: settled_pitch,
+        vacuum_range_sim: vac_range,
+        vacuum_range_exact: exact_range,
+        vacuum_range_rel_err: vac_rel_err,
+        drag_range_sim: drg_range,
+        wall_hit,
+        wall_impact_energy: wall_ek,
+        wall_impact_energy_expected: wall_ek_expected,
+        wall_impact_energy_rel_err: wall_ek_rel_err,
+        wall_impact_impulse_mag: wall_imp_mag,
+        wall_brick_vel_after: brick_vel_after,
+        nan_inf: nan_cnt,
+        passed,
+    }
+}
+
+// ============================================================================
+// 8. Blood VM & Native Automated Test Cases
+// ============================================================================
+
+test "mech dynamics test 1: 4-wheel suspension weight transfer, Pacejka grip and 2-plate curb climb" {
+    let r: MechTest1Result = mech_verify_test1_vehicle()
+    assert md_abs(r.settled_pitch) < 0.015
+    assert r.accel_peak_pitch > 0.020
+    assert r.brake_min_pitch < -0.020
+    assert r.stop_dist_ratio > 3.1 && r.stop_dist_ratio < 4.7
+    assert r.corner_peak_roll > 0.025
+    assert r.corner_yaw_delta > 0.35
+    assert r.curb_rear_peak_time > r.curb_front_peak_time + 0.15
+    assert r.curb_y_rise > 0.62 && r.curb_y_rise < 1.05
+    assert r.nan_inf == 0u32
+    assert r.passed
+}
+
+test "mech dynamics test 2: 6-DOF blade-element flight and mid-flight asymmetric right-wing loss" {
+    let r: MechTest2Result = mech_verify_test2_aero_wing_loss()
+    assert r.takeoff_alt > 12.0
+    assert r.climb_max_abs_roll < 0.05
+    assert r.aileron_peak_roll > 0.25
+    assert r.cl_at_24deg_stalled < 0.80 * r.cl_at_14deg
+    assert r.ground_effect_lift_boost > 1.08
+    assert r.wingloss_peak_roll_rate > 1.5
+    assert r.wingloss_roll_angle > 0.90
+    assert r.touchdown_max_gear_comp > 0.25
+    assert r.nan_inf == 0u32
+    assert r.passed
+}
+
+test "mech dynamics test 3: Technic 9:1 gearbox, self-locking worm gear, 24T slip clutch and LSD diff" {
+    let r: MechTest3Result = mech_verify_test3_technic()
+    assert !r.direct_lifted_9x
+    assert r.chain_lifted_9x
+    assert r.chain_speed_ratio_err < 1.0e-6
+    assert r.worm_locked
+    assert r.worm_backdrive_vel == 0.0
+    assert r.clutch_slipping
+    assert r.clutch_peak_axle_torque <= r.clutch_limit + 1.0e-9
+    assert r.open_diff_lifted_omega > 15.0
+    assert r.lsd_diff_ground_omega > 3.0
+    assert r.passed
+}
+
+test "mech dynamics test 4: cannon recoil rocks tank suspension, momentum conservation and ballistics" {
+    let r: MechTest4Result = mech_verify_test4_ballistics()
+    assert r.momentum_err_abs < 1.0e-6
+    assert r.tank_peak_recoil_pitch > 0.030
+    assert r.tank_peak_rear_minus_front > 0.08
+    assert r.vacuum_range_rel_err < 0.005
+    assert r.drag_range_sim < r.vacuum_range_sim * 0.90
+    assert r.wall_hit
+    assert r.wall_impact_energy > 5000.0
+    assert r.wall_impact_energy_rel_err < 0.025
+    assert r.nan_inf == 0u32
+    assert r.passed
+}
+
+test "mech dynamics test 5: coupled MechWorld, Technic-to-vehicle drivetrain, locked diff and prop torque" {
+    let dt: f64 = 1.0 / 120.0
+    let w: UnifiedWorld = unified_world_new()
+    let mech: MechWorld = mech_world_new()
+
+    // 1. Vehicle coupled to an external Technic 3:1 LSD drivetrain
+    let car: MechVehicle = mech_make_lego_car(mut w, sector_pos_local(0.0, 2.1, 0.0))
+    let dt_train: MechDrivetrain = mech_drivetrain_new(mech_make_motor(60.0, 90.0, 0.04), 0.5)
+    mech_drivetrain_add_stage(mut dt_train, mech_make_spur_stage(8u32, 24u32, 0.98))
+    dt_train.diff = mech_make_differential(MECH_DIFF_LSD)
+    dt_train.use_diff = true
+    car.throttle_cmd = 1.0
+    for _s in 0i32..140i32 {
+        mech_vehicle_couple_drivetrain(mut car, mut dt_train, dt)
+        mech_vehicle_step(mut car, mut w, dt)
+        let st: StepStats = world_step(mut w, dt)
+        assert st.nan_count == 0u32 && st.inf_count == 0u32
+    }
+    assert car.speed_fwd > 8.0
+
+    // 2. Locked differential rigidly enforces omega_left == omega_right under asymmetric load
+    let lock_dt: MechDrivetrain = mech_drivetrain_new(mech_make_motor(18.0, 60.0, 0.02), 0.5)
+    mech_drivetrain_add_stage(mut lock_dt, mech_make_spur_stage(8u32, 24u32, 1.0))
+    lock_dt.diff = mech_make_differential(MECH_DIFF_LOCKED)
+    lock_dt.use_diff = true
+    lock_dt.motor.throttle = 1.0
+    for _s in 0i32..120i32 {
+        mech_drivetrain_step_diff(mut lock_dt, 25.0, 0.1, 0.3, 0.05, dt)
+    }
+    assert md_abs(lock_dt.diff.omega_left - lock_dt.diff.omega_right) < 1.0e-12
+    assert lock_dt.diff.omega_left > 5.0
+
+    // 3. MechWorld co-stepping with aircraft (with single-prop torque reaction) + tank + cannon
+    let w2: UnifiedWorld = unified_world_new()
+    let craft: MechAircraft = mech_make_lego_aircraft(mut w2, sector_pos_local(0.0, 80.0, 0.0))
+    craft.gear_deployed = false
+    craft.thrusters[0u64].prop_torque_factor = 0.25
+    craft.throttle_cmd = 1.0
+    w2.bodies[craft.body_idx.to_u64()].vel = vec3(0.0, 0.0, 28.0)
+    let (tank, cannon) = mech_make_lego_tank(mut w2, sector_pos_local(30.0, 2.35, 0.0))
+    mech.aircraft.push(move craft)
+    mech.vehicles.push(move tank)
+    mech.cannons.push(move cannon)
+    for _s in 0i32..60i32 {
+        let st: StepStats = mech_world_step(mut mech, mut w2, 1.0 / 60.0, 2u32)
+        assert st.nan_count == 0u32 && st.inf_count == 0u32
+    }
+    // Single-prop reaction torque induces measurable counter-roll rate
+    assert md_abs(mech.aircraft[0u64].roll_rate_rad) > 0.05
+    assert mech.nan_inf_count == 0u32
+
+    // 4. Thin FFI export smoke checks
+    assert eb_mech_version() == 100u32
+    assert eb_mech_pacejka(0.15, 10.5, 1.85, 1.15, 0.95) > 0.85
+    assert eb_mech_airfoil_cl(0.20, 0.28, 4.8, 0.28) > 1.0
+    assert eb_mech_airfoil_cd(0.45, 0.28, 4.8, 0.28) > 0.25
+}

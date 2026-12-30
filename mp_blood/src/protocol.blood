@@ -1,0 +1,588 @@
+namespace everbrick_mp
+
+pub fn is_finite_bounded(v: f64, limit: f64) -> bool {
+    v == v && v >= -limit && v <= limit
+}
+
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if !(v == v) {
+        return 0.0
+    }
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    v
+}
+
+pub fn to_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+pub fn to_upper_byte(b: u8) -> u8 {
+    if b >= 97 && b <= 122 { b - 32 } else { b }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(to_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Sanitize room code to uppercase [A-Z0-9_-], max MAX_ROOM_LEN; defaults to "MAIN".
+pub fn sanitize_room_code(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return DEFAULT_ROOM
+    }
+    let out = std.bytes.Bytes.with_capacity(MAX_ROOM_LEN)
+    for i in 0..trimmed.len() {
+        if out.len() >= MAX_ROOM_LEN {
+            break
+        }
+        let b = to_upper_byte(trimmed.byte(i))
+        let ok = (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 95
+        if ok {
+            out.push_byte(b)
+        }
+    }
+    if out.is_empty() {
+        return DEFAULT_ROOM
+    }
+    out.to_str() catch { std.Malformed { .. } => DEFAULT_ROOM }
+}
+
+/// Sanitize player/rig display text: printable UTF-8, no control chars, bounded length.
+pub fn sanitize_text(raw: str, max_len: u64, fallback: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return fallback.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(max_len)
+    for i in 0..trimmed.len() {
+        if out.len() >= max_len {
+            break
+        }
+        let b = trimmed.byte(i)
+        if b >= 32 && b != 127 {
+            out.push_byte(b)
+        }
+    }
+    if out.is_empty() {
+        return fallback.clone()
+    }
+    // Truncate back to a valid UTF-8 boundary if we cut mid-multibyte char
+    let raw_str = out.to_str() catch {
+        std.Malformed { .. } => {
+            let clean = std.bytes.Bytes.with_capacity(max_len)
+            for j in 0..trimmed.len() {
+                if clean.len() >= max_len {
+                    break
+                }
+                let bj = trimmed.byte(j)
+                if bj >= 32 && bj < 127 {
+                    clean.push_byte(bj)
+                }
+            }
+            clean.to_str() catch { std.Malformed { .. } => fallback.clone() }
+        }
+    }
+    let final_s = raw_str.trim()
+    if final_s.is_empty() { fallback.clone() } else { final_s }
+}
+
+pub fn sanitize_id(raw: str, max_len: u64) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(max_len)
+    for i in 0..trimmed.len() {
+        if out.len() >= max_len {
+            break
+        }
+        let b = trimmed.byte(i)
+        let ok = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 45
+            || b == 95
+            || b == 46
+            || b == 58
+        if ok {
+            out.push_byte(b)
+        }
+    }
+    if out.is_empty() {
+        return ""
+    }
+    out.to_str() catch { std.Malformed { .. } => "id_invalid" }
+}
+
+pub fn sanitize_anim_state(raw: str) -> str {
+    let low = ascii_lower(raw.trim())
+    if low == "idle"
+        || low == "walk"
+        || low == "run"
+        || low == "jump"
+        || low == "sit"
+        || low == "swim"
+        || low == "fly"
+        || low == "climb"
+    {
+        return low
+    }
+    "idle"
+}
+
+pub fn is_valid_event_kind(kind: str) -> bool {
+    kind == "SPAWN_RIG"
+        || kind == "VEHICLE_SYNC"
+        || kind == "VEHICLE_HIJACK"
+        || kind == "EXPLOSION_BLAST"
+        || kind == "DYNAMITE_THROW"
+        || kind == "C4_PLANT"
+        || kind == "C4_DETONATE"
+        || kind == "ASTEROID_IMPACT"
+        || kind == "TSUNAMI_WAVE"
+        || kind == "CHAT_TOAST"
+}
+
+priv fn hex_val_byte(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+pub fn url_decode(s: str, plus_as_space: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if plus_as_space && b == 43 {
+            out.push_byte(32)
+            i += 1
+        } else if b == 37 && i + 2 < s.len() {
+            match (hex_val_byte(s.byte(i + 1)), hex_val_byte(s.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte((hi << 4) | lo)
+                    i += 3
+                },
+                _ => {
+                    out.push_byte(b)
+                    i += 1
+                },
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn split_path_query(raw_target: str) -> (str, str) {
+    let qpos = raw_target.find("?") catch {
+        NotFound { .. } => return (raw_target.clone(), ""),
+    }
+    let path_part = raw_target[0..qpos].clone()
+    let query_part = if qpos + 1 < raw_target.len() {
+        raw_target[(qpos + 1)..raw_target.len()].clone()
+    } else {
+        ""
+    }
+    (path_part, query_part)
+}
+
+pub fn parse_query_param(query: str, key: str) -> str {
+    if query.is_empty() {
+        return ""
+    }
+    let prefix = "$key="
+    for pair in query.split("&") {
+        if pair.starts_with(prefix) {
+            let start = prefix.len()
+            if start <= pair.len() {
+                return url_decode(pair[start..pair.len()].clone(), true)
+            }
+        }
+    }
+    ""
+}
+
+pub fn parse_query_u64(query: str, key: str, fallback: u64) -> u64 {
+    let s = parse_query_param(query, key)
+    if s.is_empty() {
+        return fallback
+    }
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+pub fn strip_mp_prefix(raw_path: str) -> str {
+    if raw_path == "/ce/everbrick/mp" { return "/" }
+    if raw_path.starts_with("/ce/everbrick/mp/") {
+        return raw_path[16..raw_path.len()].clone()
+    }
+    if raw_path == "/everbrick/mp" { return "/" }
+    if raw_path.starts_with("/everbrick/mp/") {
+        return raw_path[13..raw_path.len()].clone()
+    }
+    if raw_path == "/mp" { return "/" }
+    if raw_path.starts_with("/mp/") {
+        return raw_path[3..raw_path.len()].clone()
+    }
+    raw_path.clone()
+}
+
+pub fn extract_header_val(req: str, header_lower: str) -> str {
+    let hdr_end = req.find("\r\n\r\n") catch { NotFound { .. } => req.len() }
+    let header_block = req[0..hdr_end].clone()
+    for line in header_block.split("\r\n") {
+        let colon = line.find(":") catch { NotFound { .. } => continue }
+        let name = ascii_lower(line[0..colon].trim())
+        if name == header_lower {
+            if colon + 1 < line.len() {
+                return line[(colon + 1)..line.len()].trim()
+            }
+            return ""
+        }
+    }
+    ""
+}
+
+pub fn parse_content_length(req: str) -> u64 {
+    let raw = extract_header_val(req, "content-length")
+    if raw.is_empty() {
+        return 0
+    }
+    std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => MAX_FRAME_BYTES + 1,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Tolerant JSON Parsers (std.json.Doc — Zero Panics on Partial/Malformed JSON)
+// -----------------------------------------------------------------------------
+
+priv fn node_str(root: std.json.DocNode, key: str, fallback: str) -> str {
+    match root.get(key) {
+        .Some(n) => match n.as_str() {
+            .Some(s) => s,
+            .None => fallback.clone(),
+        },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn node_u64(root: std.json.DocNode, key: str, fallback: u64) -> u64 {
+    match root.get(key) {
+        .Some(n) => match n.as_u64() {
+            .Some(v) => v,
+            .None => match n.as_i64() {
+                .Some(iv) => if iv >= 0 { iv.to_u64() } else { fallback },
+                .None => fallback,
+            },
+        },
+        .None => fallback,
+    }
+}
+
+priv fn node_i64(root: std.json.DocNode, key: str, fallback: i64) -> i64 {
+    match root.get(key) {
+        .Some(n) => match n.as_i64() {
+            .Some(v) => v,
+            .None => match n.as_f64() {
+                .Some(fv) => if is_finite_bounded(fv, 10000000.0) { fv.to_i64() } else { fallback },
+                .None => fallback,
+            },
+        },
+        .None => fallback,
+    }
+}
+
+priv fn node_f64(root: std.json.DocNode, key: str, fallback: f64) -> f64 {
+    match root.get(key) {
+        .Some(n) => match n.as_f64() {
+            .Some(v) => if v == v { v } else { fallback },
+            .None => match n.as_i64() {
+                .Some(iv) => iv.to_f64(),
+                .None => fallback,
+            },
+        },
+        .None => fallback,
+    }
+}
+
+priv fn node_bool(root: std.json.DocNode, key: str, fallback: bool) -> bool {
+    match root.get(key) {
+        .Some(n) => match n.as_bool() {
+            .Some(b) => b,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn parse_brick_item(elem: std.json.DocNode) -> Option<BrickInput> {
+    if elem.is_object() {
+        let has_x = elem.get("x").is_some()
+        let has_y = elem.get("y").is_some()
+        let has_z = elem.get("z").is_some()
+        if !has_x || !has_y || !has_z {
+            return .None
+        }
+        let x = node_i64(elem, "x", 0)
+        let y = node_i64(elem, "y", 0)
+        let z = node_i64(elem, "z", 0)
+        let id = node_u64(elem, "id", 0)
+        let clock = node_u64(elem, "clock", 0)
+        let owner = node_u64(elem, "owner", 0)
+        return .Some(BrickInput { x: x, y: y, z: z, id: id, clock: clock, owner: owner })
+    }
+    // Also support compact Replica tuple format: [x, y, z, id, clock?, owner?]
+    if elem.is_array() && elem.len() >= 4 {
+        let x = match elem.at(0) { .Some(n) => n.as_i64() ?? 0, .None => return .None }
+        let y = match elem.at(1) { .Some(n) => n.as_i64() ?? 0, .None => return .None }
+        let z = match elem.at(2) { .Some(n) => n.as_i64() ?? 0, .None => return .None }
+        let id = match elem.at(3) { .Some(n) => n.as_u64() ?? 0, .None => return .None }
+        let clock = match elem.at(4) { .Some(n) => n.as_u64() ?? 0, .None => 0 }
+        let owner = match elem.at(5) { .Some(n) => n.as_u64() ?? 0, .None => 0 }
+        return .Some(BrickInput { x: x, y: y, z: z, id: id, clock: clock, owner: owner })
+    }
+    .None
+}
+
+priv fn parse_event_item(elem: std.json.DocNode) -> Option<EventInput> {
+    if !elem.is_object() {
+        return .None
+    }
+    let kind_raw = node_str(elem, "kind", node_str(elem, "type", ""))
+    let kind = sanitize_room_code(kind_raw)
+    if !is_valid_event_kind(kind) {
+        return .None
+    }
+    let x = node_f64(elem, "x", 0.0)
+    let y = node_f64(elem, "y", 0.0)
+    let z = node_f64(elem, "z", 0.0)
+    if !is_finite_bounded(x, MAX_COORD_ABS)
+        || !is_finite_bounded(y, MAX_COORD_ABS)
+        || !is_finite_bounded(z, MAX_COORD_ABS)
+    {
+        return .None
+    }
+    let vx = clamp_f64(node_f64(elem, "vx", 0.0), -MAX_VEL_ABS, MAX_VEL_ABS)
+    let vy = clamp_f64(node_f64(elem, "vy", 0.0), -MAX_VEL_ABS, MAX_VEL_ABS)
+    let vz = clamp_f64(node_f64(elem, "vz", 0.0), -MAX_VEL_ABS, MAX_VEL_ABS)
+    let yaw = clamp_f64(node_f64(elem, "yaw", 0.0), -100.0, 100.0)
+    let pitch = clamp_f64(node_f64(elem, "pitch", 0.0), -10.0, 10.0)
+    let radius = clamp_f64(node_f64(elem, "radius", 4.5), 0.0, 128.0)
+    let power = clamp_f64(node_f64(elem, "power", 35.0), 0.0, 1000.0)
+    let name = sanitize_text(node_str(elem, "name", ""), MAX_NAME_LEN, "")
+    let rig_id = sanitize_id(node_str(elem, "rig_id", ""), MAX_ID_LEN)
+    let payload = sanitize_text(node_str(elem, "payload", ""), MAX_PAYLOAD_LEN, "")
+
+    .Some(EventInput {
+        kind: kind,
+        name: name,
+        rig_id: rig_id,
+        x: x,
+        y: y,
+        z: z,
+        vx: vx,
+        vy: vy,
+        vz: vz,
+        yaw: yaw,
+        pitch: pitch,
+        radius: radius,
+        power: power,
+        payload: payload,
+    })
+}
+
+pub fn parse_join_json(body: str) -> Result<JoinInput, str> {
+    if body.len() > MAX_FRAME_BYTES {
+        return .Err("PayloadTooLarge")
+    }
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return .Ok(default_join_input())
+    }
+    let doc = std.json.Doc.parse(trimmed) catch {
+        std.json.Bad { .. } => return .Err("InvalidJson"),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Err("ExpectedJsonObject")
+    }
+    let out = default_join_input()
+    out.room = sanitize_room_code(node_str(root, "room", DEFAULT_ROOM))
+    out.player_id = sanitize_id(node_str(root, "player_id", ""), MAX_ID_LEN)
+    out.who = node_u64(root, "who", 0)
+    out.name = sanitize_text(node_str(root, "name", "Builder"), MAX_NAME_LEN, "Builder")
+    out.wardrobe_preset = sanitize_id(node_str(root, "wardrobe_preset", "builder"), MAX_ID_LEN)
+    if out.wardrobe_preset.is_empty() {
+        out.wardrobe_preset = "builder"
+    }
+    out.face_id = node_u64(root, "face_id", 0)
+    out.torso_id = node_u64(root, "torso_id", 0)
+    out.hat_id = node_u64(root, "hat_id", 1)
+    out.gear_id = node_u64(root, "gear_id", 2)
+    out.skin_hex = node_u64(root, "skin_hex", 0xf7c92a)
+    out.top_hex = node_u64(root, "top_hex", 0x2358b8)
+    out.low_hex = node_u64(root, "low_hex", 0x1f3c7a)
+    out.hat_hex = node_u64(root, "hat_hex", 0xf6b91c)
+    out.equipped_item_id = sanitize_id(node_str(root, "equipped_item_id", "hammer"), MAX_ID_LEN)
+    if out.equipped_item_id.is_empty() {
+        out.equipped_item_id = "hammer"
+    }
+    .Ok(move out)
+}
+
+pub fn parse_sync_json(body: str) -> Result<SyncInput, str> {
+    if body.len() > MAX_FRAME_BYTES {
+        return .Err("PayloadTooLarge")
+    }
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return .Err("EmptyPayload")
+    }
+    let doc = std.json.Doc.parse(trimmed) catch {
+        std.json.Bad { .. } => return .Err("InvalidJson"),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Err("ExpectedJsonObject")
+    }
+    let out = default_sync_input()
+    out.msg_type = ascii_lower(node_str(root, "type", "sync"))
+    out.room = sanitize_room_code(node_str(root, "room", DEFAULT_ROOM))
+    out.player_id = sanitize_id(node_str(root, "player_id", ""), MAX_ID_LEN)
+    out.who = node_u64(root, "who", 0)
+    out.name = sanitize_text(node_str(root, "name", ""), MAX_NAME_LEN, "")
+    out.since_seq = node_u64(root, "since_seq", 0)
+    out.leave = node_bool(root, "leave", false) || out.msg_type == "leave"
+
+    // Pose can be flat fields (x, y, z, vx, vy, vz, yaw, pitch) OR nested "pose": {...}
+    let pose_node = match root.get("pose") {
+        .Some(pn) => if pn.is_object() { pn } else { root },
+        .None => root,
+    }
+    if pose_node.get("x").is_some() && pose_node.get("y").is_some() && pose_node.get("z").is_some() {
+        let x = node_f64(pose_node, "x", 999999999.0)
+        let y = node_f64(pose_node, "y", 999999999.0)
+        let z = node_f64(pose_node, "z", 999999999.0)
+        if !is_finite_bounded(x, MAX_COORD_ABS)
+            || !is_finite_bounded(y, MAX_COORD_ABS)
+            || !is_finite_bounded(z, MAX_COORD_ABS)
+        {
+            return .Err("OutOfBoundsCoordinates")
+        }
+        out.has_pose = true
+        out.x = x
+        out.y = y
+        out.z = z
+        out.vx = clamp_f64(node_f64(pose_node, "vx", 0.0), -MAX_VEL_ABS, MAX_VEL_ABS)
+        out.vy = clamp_f64(node_f64(pose_node, "vy", 0.0), -MAX_VEL_ABS, MAX_VEL_ABS)
+        out.vz = clamp_f64(node_f64(pose_node, "vz", 0.0), -MAX_VEL_ABS, MAX_VEL_ABS)
+        out.yaw = clamp_f64(node_f64(pose_node, "yaw", 0.0), -100.0, 100.0)
+        out.pitch = clamp_f64(node_f64(pose_node, "pitch", 0.0), -10.0, 10.0)
+        out.anim_state = sanitize_anim_state(node_str(pose_node, "anim_state", node_str(root, "anim_state", "idle")))
+    }
+
+    if root.get("wardrobe_preset").is_some()
+        || root.get("face_id").is_some()
+        || root.get("torso_id").is_some()
+        || root.get("hat_id").is_some()
+        || root.get("skin_hex").is_some()
+        || root.get("top_hex").is_some()
+    {
+        out.has_wardrobe = true
+        out.wardrobe_preset = sanitize_id(node_str(root, "wardrobe_preset", "builder"), MAX_ID_LEN)
+        out.face_id = node_u64(root, "face_id", 0)
+        out.torso_id = node_u64(root, "torso_id", 0)
+        out.hat_id = node_u64(root, "hat_id", 1)
+        out.gear_id = node_u64(root, "gear_id", 2)
+        out.skin_hex = node_u64(root, "skin_hex", 0xf7c92a)
+        out.top_hex = node_u64(root, "top_hex", 0x2358b8)
+        out.low_hex = node_u64(root, "low_hex", 0x1f3c7a)
+        out.hat_hex = node_u64(root, "hat_hex", 0xf6b91c)
+    }
+
+    out.equipped_item_id = sanitize_id(node_str(root, "equipped_item_id", ""), MAX_ID_LEN)
+    out.rig_id = sanitize_id(node_str(root, "rig_id", ""), MAX_ID_LEN)
+
+    // Optional bricks array (or single "brick" object)
+    match root.get("bricks") {
+        .Some(arr) => {
+            if arr.is_array() {
+                if arr.len() > MAX_BRICKS_PER_MSG {
+                    return .Err("TooManyBricksInMessage")
+                }
+                for i in 0..arr.len() {
+                    match arr.at(i) {
+                        .Some(elem) => {
+                            if parse_brick_item(elem) is .Some(b) {
+                                out.bricks.push(move b)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    match root.get("brick") {
+        .Some(elem) => {
+            if out.bricks.len() < MAX_BRICKS_PER_MSG {
+                if parse_brick_item(elem) is .Some(b) {
+                    out.bricks.push(move b)
+                }
+            }
+        },
+        .None => {},
+    }
+
+    // Optional events array (or single "event" object)
+    match root.get("events") {
+        .Some(arr) => {
+            if arr.is_array() {
+                if arr.len() > MAX_EVENTS_PER_MSG {
+                    return .Err("TooManyEventsInMessage")
+                }
+                for i in 0..arr.len() {
+                    match arr.at(i) {
+                        .Some(elem) => {
+                            if parse_event_item(elem) is .Some(ev) {
+                                out.events.push(move ev)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    match root.get("event") {
+        .Some(elem) => {
+            if out.events.len() < MAX_EVENTS_PER_MSG {
+                if parse_event_item(elem) is .Some(ev) {
+                    out.events.push(move ev)
+                }
+            }
+        },
+        .None => {},
+    }
+
+    .Ok(move out)
+}

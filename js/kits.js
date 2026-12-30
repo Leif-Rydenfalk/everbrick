@@ -76,6 +76,21 @@ export const KITS = {
     k.p('plate', -3, 5, 0, [6,1,9], c, 'hull'); for (const z of [0, 3, 6]) k.m('wheel', 3, 0, z, [2,8,3], a, 'wheel');
     k.m('blade', 1, 5, 9, [1,3,5], 9, 'blade').m('slope', 0, 6, 6, [3,3,3], a, 'hull').p('seat', -1, 6, 4, [2,4,2], 11, 'seat').p('orb', -1, 6, 1, [2,5,2], 15, 'power').m('armor', 2, 6, 0, [1,6,6], a, 'armor').m('tube', 1, 9, 4, [1,3,3], 10, 'gun').m('nozzle', 0, 4, -1, [2,3,1], 10, 'engine', 2).m('brick', 1, 6, 2, [1,3,4], b, 'hull'); } },
   // worn builds: small enough for one person's back
+  pocketblaster: { n: 'Pocket Hyper-Blaster', kind: 'gear', tag: '3× Micro Wonder · wearable blaster', make(k, r, [a, b, c]) {
+    // 4-brick Micro / Pocket Wonder showcasing 3x Imagination Resonance + supercharged wearable Micro-Blaster
+    k.p('plate', -1, 0, 0, [2,1,3], c, 'hull').p('tube', 0, 1, 1, [1,3,3], 10, 'gun').p('orb', -1, 1, 0, [1,3,1], 14, 'power').p('gear', -1, 1, 1, [1,3,1], 2, 'power'); } },
+  starship: { n: 'Aegis Capital Starship', kind: 'air', tag: 'Capital Starship · warp, railgun & shield dome', make(k, r, [a, b, c]) {
+    // Capital Starship tier: glowing cyan Warp Core, twin fore-deck Plasma Railguns, wing Rocket Launchers, dorsal Shield Dome & quad Ion Nozzles
+    k.p('plate', -3, 4, 0, [6,1,18], c, 'hull').p('plate', -2, 4, 18, [4,1,4], c, 'hull');
+    k.m('dish', 0, 1, 2, [3,8,1], 14, 'hover', 5).m('dish', 0, 1, 13, [3,8,1], 14, 'hover', 5);
+    k.p('seat', -1, 5, 14, [2,4,2], 11, 'seat').p('glass', -2, 9, 13, [4,5,4], 14, 'canopy').m('tank', 1, 5, 14, [1,3,2], O2(r), 'oxygen');
+    k.p('slope', -2, 5, 18, [4,3,3], a, 'hull').p('cone', -1, 5, 21, [2,5,2], b, 'hull').m('lamp', 1, 5, 21, [1,1,1], 17, 'light');
+    k.m('brick', 2, 5, 4, [1,3,10], a, 'hull').m('armor', 2, 8, 5, [1,3,8], b, 'armor');
+    k.p('orb', -1, 5, 5, [2,5,2], 14, 'power').p('orb', -1, 5, 8, [2,3,2], 16, 'power').m('tank', 1, 5, 7, [1,3,3], FUEL(r), 'fuel');
+    k.p('brick', -2, 5, 0, [4,3,4], a, 'hull').m('nozzle', 0, 5, -2, [2,5,2], 10, 'engine', 2).m('nozzle', 2, 5, -1, [1,3,1], 10, 'engine', 2);
+    k.m('wing', 3, 4, 4, [8,1,5], b, 'wing').m('wing', 3, 4, 11, [4,1,3], b, 'wing');
+    k.m('axle', 1, 8, 17, [1,2,5], 14, 'gun').m('tube', 4, 5, 6, [1,3,3], 15, 'gun');
+    k.p('plate', -2, 11, 5, [4,1,8], c, 'hull').p('orb', -1, 12, 7, [2,5,2], 14, 'shield').p('dish', -1, 12, 10, [2,5,1], 8, 'sensor', 4); } },
   satchel: { n: 'Blast Satchel', kind: 'gear', make(k, r, [a, b, c]) { k.p('brick', -1, 0, 0, [2,3,1], a, 'hull').p('tube', 1, 1, 0, r.chance(.4) ? [1,3,5] : [1,3,3], 10, 'gun'); if (r.chance(.5)) k.p('orb', -1, 3, 0, [1,3,1], 16, 'power'); k.p('tank', -2, 0, 0, [1,3,2], O2(r), 'oxygen', 4); } },
   hopper: { n: 'Hopper Pack', kind: 'gear', make(k, r, [a, b, c]) { k.p('brick', -1, 2, 0, [2,3,1], a, 'hull').m('nozzle', 0, -1, 0, [1,3,1], 10, 'hover', 5).p('tank', -1, 5, 0, [1,3,2], O2(r), 'oxygen', 4).p('tank', 0, 5, 0, [1,3,2], FUEL(r), 'fuel', 4).p('tube', 1, 2, 0, [1,3,3], 10, 'gun'); } },
   digger: { n: 'Pocket Digger', kind: 'gear', make(k, r, [a, b, c]) { k.p('brick', -1, 0, 0, [2,3,1], a, 'hull').p('screw', 1, 0, 0, [2,5,3], 9, 'drill').p('tank', -2, 0, 0, [1,3,2], O2(r), 'oxygen', 4).p('lamp', 0, 3, 0, [1,1,1], 17, 'light').p('crate', -1, 3, 0, [1,2,1], 12, 'cargo'); } },

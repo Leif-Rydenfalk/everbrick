@@ -1,0 +1,1143 @@
+namespace everbrick
+
+// Inter-Brick Compound OBB Collision, Mechanical Joint & Clutch Power Solver,
+// and Auto Connection-Port Matcher in Blood 0.0.23.
+//
+// Zero heap allocations in all hot paths.
+// Uses BODY_STRIDE = 24 from physics.blood:
+//   [0..3]   p.x, p.y, p.z           (world position)
+//   [3..7]   q.x, q.y, q.z, q.w      (unit quaternion)
+//   [7..10]  v.x, v.y, v.z           (linear velocity)
+//   [10..13] w.x, w.y, w.z           (angular velocity)
+//   [13..16] hx, hy, hz              (half extents)
+//   [16]     mass
+//   [17]     rad                     (bounding sphere radius)
+//   [18]     e                       (restitution)
+//   [19]     mu                      (friction)
+//   [20]     flags                   (bit0: asleep, bit1: skip, bit2: can_sleep, bit3: static/kinematic)
+//   [21]     still                   (sleep accumulator)
+
+pub const SUBBOX_STRIDE: u64 = 7u64
+pub const JOINT_STRIDE: u64 = 20u64
+pub const PORT_STRIDE: u64 = 8u64
+pub const MATCH_STRIDE: u64 = 6u64
+
+@inline(always)
+priv fn body_is_static(bodies: [f64], base: u64) -> bool {
+    let m: f64 = bodies[base + 16u64]
+    let fl: i32 = bodies[base + 20u64].to_i32()
+    m <= 0.0 || (fl & 8) != 0
+}
+
+@inline(always)
+priv fn body_inv_mass(bodies: [f64], base: u64) -> f64 {
+    if body_is_static(bodies, base) { return 0.0 }
+    1.0 / bodies[base + 16u64]
+}
+
+@inline(always)
+priv fn joint_eff_mass(
+    bodies: [f64],
+    base: u64,
+    rx: f64, ry: f64, rz: f64,
+    nx: f64, ny: f64, nz: f64,
+) -> f64 {
+    if body_is_static(bodies, base) { return 0.0 }
+    effective_mass_body(bodies, base, rx, ry, rz, nx, ny, nz)
+}
+
+@inline(always)
+priv fn joint_apply_impulse(
+    mut bodies: [f64],
+    base: u64,
+    jx: f64, jy: f64, jz: f64,
+    rx: f64, ry: f64, rz: f64,
+) {
+    if body_is_static(bodies, base) { return }
+    apply_impulse_body(mut bodies, base, jx, jy, jz, rx, ry, rz)
+}
+
+/// Pure rotational inverse effective mass `u^T * I_world^-1 * u` along world axis `u`.
+@inline(always)
+priv fn body_ang_eff_mass(
+    bodies: [f64],
+    base: u64,
+    ux: f64, uy: f64, uz: f64,
+) -> f64 {
+    if body_is_static(bodies, base) { return 0.0 }
+    let m: f64 = bodies[base + 16u64]
+    let hx: f64 = bodies[base + 13u64]
+    let hy: f64 = bodies[base + 14u64]
+    let hz: f64 = bodies[base + 15u64]
+    let k: f64 = 3.0 / m
+    let ii0: f64 = k / (hy * hy + hz * hz + 1.0e-9)
+    let ii1: f64 = k / (hx * hx + hz * hz + 1.0e-9)
+    let ii2: f64 = k / (hx * hx + hy * hy + 1.0e-9)
+
+    let qx: f64 = bodies[base + 3u64]
+    let qy: f64 = bodies[base + 4u64]
+    let qz: f64 = bodies[base + 5u64]
+    let qw: f64 = bodies[base + 6u64]
+
+    let lx: f64 = q_rot_x(-qx, -qy, -qz, qw, ux, uy, uz)
+    let ly: f64 = q_rot_y(-qx, -qy, -qz, qw, ux, uy, uz)
+    let lz: f64 = q_rot_z(-qx, -qy, -qz, qw, ux, uy, uz)
+    lx * lx * ii0 + ly * ly * ii1 + lz * lz * ii2
+}
+
+/// Apply a pure world-space angular impulse `(tx, ty, tz)` to body `base`.
+@inline(always)
+priv fn body_apply_ang_impulse(
+    mut bodies: [f64],
+    base: u64,
+    tx: f64, ty: f64, tz: f64,
+) {
+    if body_is_static(bodies, base) { return }
+    let m: f64 = bodies[base + 16u64]
+    let hx: f64 = bodies[base + 13u64]
+    let hy: f64 = bodies[base + 14u64]
+    let hz: f64 = bodies[base + 15u64]
+    let k: f64 = 3.0 / m
+    let ii0: f64 = k / (hy * hy + hz * hz + 1.0e-9)
+    let ii1: f64 = k / (hx * hx + hz * hz + 1.0e-9)
+    let ii2: f64 = k / (hx * hx + hy * hy + 1.0e-9)
+
+    let qx: f64 = bodies[base + 3u64]
+    let qy: f64 = bodies[base + 4u64]
+    let qz: f64 = bodies[base + 5u64]
+    let qw: f64 = bodies[base + 6u64]
+
+    let lx: f64 = q_rot_x(-qx, -qy, -qz, qw, tx, ty, tz) * ii0
+    let ly: f64 = q_rot_y(-qx, -qy, -qz, qw, tx, ty, tz) * ii1
+    let lz: f64 = q_rot_z(-qx, -qy, -qz, qw, tx, ty, tz) * ii2
+
+    bodies[base + 10u64] += q_rot_x(qx, qy, qz, qw, lx, ly, lz)
+    bodies[base + 11u64] += q_rot_y(qx, qy, qz, qw, lx, ly, lz)
+    bodies[base + 12u64] += q_rot_z(qx, qy, qz, qw, lx, ly, lz)
+
+    // Wake body (clear bit 0 = asleep)
+    let fl: i32 = bodies[base + 20u64].to_i32()
+    bodies[base + 20u64] = (fl & -2).to_f64()
+    bodies[base + 21u64] = 0.0
+}
+
+// ============================================================================
+// 1. Compound Multi-Box OBB Collision Solver
+// ============================================================================
+
+/// Solve collision between two compound rigid bodies composed of local OBB sub-boxes.
+/// `boxes_a` / `boxes_b`: stride 7 f64s per sub-box `[lcx, lcy, lcz, hx, hy, hz, sub_flags]`.
+/// Writes strongest contact `[cx, cy, cz, nx, ny, nz, depth, max_impulse]` into `out_contact[0..8]`.
+/// Returns number of penetrating sub-box contacts resolved (0 if separated).
+pub fn solve_compound_pair_impl(
+    mut bodies: [f64],
+    ia: u32,
+    ib: u32,
+    boxes_a: [f64],
+    count_a: u32,
+    boxes_b: [f64],
+    count_b: u32,
+    mut out_contact: [f64],
+) -> u32 {
+    let has_out: bool = out_contact.len() >= 8u64
+    if has_out {
+        for k in 0u64..8u64 {
+            out_contact[k] = 0.0
+        }
+    }
+    if ia == ib { return 0u32 }
+    let ba: u64 = ia.to_u64() * BODY_STRIDE
+    let bb: u64 = ib.to_u64() * BODY_STRIDE
+    if ba + BODY_STRIDE > bodies.len() || bb + BODY_STRIDE > bodies.len() { return 0u32 }
+
+    let na: u64 = count_a.to_u64()
+    let nb: u64 = count_b.to_u64()
+    if na == 0u64 || nb == 0u64 { return 0u32 }
+    if boxes_a.len() < na * SUBBOX_STRIDE || boxes_b.len() < nb * SUBBOX_STRIDE { return 0u32 }
+
+    let fla: i32 = bodies[ba + 20u64].to_i32()
+    let flb: i32 = bodies[bb + 20u64].to_i32()
+    if (fla & 2) != 0 || (flb & 2) != 0 { return 0u32 }
+
+    let qax: f64 = bodies[ba + 3u64]
+    let qay: f64 = bodies[ba + 4u64]
+    let qaz: f64 = bodies[ba + 5u64]
+    let qaw: f64 = bodies[ba + 6u64]
+
+    let qbx: f64 = bodies[bb + 3u64]
+    let qby: f64 = bodies[bb + 4u64]
+    let qbz: f64 = bodies[bb + 5u64]
+    let qbw: f64 = bodies[bb + 6u64]
+
+    let pair: [f64; 32] = [0.0; 32]
+    write_basis(bodies, ba, mut pair, 9u64)
+    write_basis(bodies, bb, mut pair, 18u64)
+
+    let contacts: u32 = 0u32
+    let best_cx: f64 = 0.0
+    let best_cy: f64 = 0.0
+    let best_cz: f64 = 0.0
+    let best_nx: f64 = 0.0
+    let best_ny: f64 = 0.0
+    let best_nz: f64 = 0.0
+    let best_depth: f64 = 0.0
+    let max_imp: f64 = 0.0
+
+    let ima: f64 = body_inv_mass(bodies, ba)
+    let imb: f64 = body_inv_mass(bodies, bb)
+    let inv_sum: f64 = ima + imb
+    let e_min: f64 = std.f64.min(bodies[ba + 18u64], bodies[bb + 18u64])
+    let mu_prod: f64 = bodies[ba + 19u64] * bodies[bb + 19u64]
+    let mu_comb: f64 = if mu_prod > 0.0 { std.f64.sqrt(mu_prod) } else { 0.0 }
+
+    for sa in 0u64..na {
+        let oa: u64 = sa * SUBBOX_STRIDE
+        let afl: i32 = boxes_a[oa + 6u64].to_i32()
+        let ahx: f64 = boxes_a[oa + 3u64]
+        let ahy: f64 = boxes_a[oa + 4u64]
+        let ahz: f64 = boxes_a[oa + 5u64]
+        if (afl & 128) != 0 || ahx <= 0.0 || ahy <= 0.0 || ahz <= 0.0 { continue }
+
+        let alx: f64 = q_rot_x(qax, qay, qaz, qaw, boxes_a[oa], boxes_a[oa + 1u64], boxes_a[oa + 2u64])
+        let aly: f64 = q_rot_y(qax, qay, qaz, qaw, boxes_a[oa], boxes_a[oa + 1u64], boxes_a[oa + 2u64])
+        let alz: f64 = q_rot_z(qax, qay, qaz, qaw, boxes_a[oa], boxes_a[oa + 1u64], boxes_a[oa + 2u64])
+        let arad: f64 = fast_hypot3(ahx, ahy, ahz)
+
+        for sb in 0u64..nb {
+            let ob: u64 = sb * SUBBOX_STRIDE
+            let bfl: i32 = boxes_b[ob + 6u64].to_i32()
+            let bhx: f64 = boxes_b[ob + 3u64]
+            let bhy: f64 = boxes_b[ob + 4u64]
+            let bhz: f64 = boxes_b[ob + 5u64]
+            if (bfl & 128) != 0 || bhx <= 0.0 || bhy <= 0.0 || bhz <= 0.0 { continue }
+
+            let blx: f64 = q_rot_x(qbx, qby, qbz, qbw, boxes_b[ob], boxes_b[ob + 1u64], boxes_b[ob + 2u64])
+            let bly: f64 = q_rot_y(qbx, qby, qbz, qbw, boxes_b[ob], boxes_b[ob + 1u64], boxes_b[ob + 2u64])
+            let blz: f64 = q_rot_z(qbx, qby, qbz, qbw, boxes_b[ob], boxes_b[ob + 1u64], boxes_b[ob + 2u64])
+
+            let wax: f64 = bodies[ba] + alx
+            let way: f64 = bodies[ba + 1u64] + aly
+            let waz: f64 = bodies[ba + 2u64] + alz
+            let wbx: f64 = bodies[bb] + blx
+            let wby: f64 = bodies[bb + 1u64] + bly
+            let wbz: f64 = bodies[bb + 2u64] + blz
+
+            let dx: f64 = wbx - wax
+            let dy: f64 = wby - way
+            let dz: f64 = wbz - waz
+            let rsum: f64 = arad + fast_hypot3(bhx, bhy, bhz)
+            if dx * dx + dy * dy + dz * dz >= rsum * rsum { continue }
+
+            pair[0] = dx
+            pair[1] = dy
+            pair[2] = dz
+            pair[3] = ahx
+            pair[4] = ahy
+            pair[5] = ahz
+            pair[6] = bhx
+            pair[7] = bhy
+            pair[8] = bhz
+
+            if contact_impl(mut pair) == 0u32 { continue }
+
+            contacts += 1u32
+            let nx: f64 = pair[27]
+            let ny: f64 = pair[28]
+            let nz: f64 = pair[29]
+            let depth: f64 = pair[30]
+
+            // Supporting face contact center for this sub-box pair
+            let rad_a: f64 = extent_impl(
+                pair[9] * nx + pair[10] * ny + pair[11] * nz,
+                pair[12] * nx + pair[13] * ny + pair[14] * nz,
+                pair[15] * nx + pair[16] * ny + pair[17] * nz,
+                ahx, ahy, ahz,
+            )
+            let rad_b: f64 = extent_impl(
+                pair[18] * nx + pair[19] * ny + pair[20] * nz,
+                pair[21] * nx + pair[22] * ny + pair[23] * nz,
+                pair[24] * nx + pair[25] * ny + pair[26] * nz,
+                bhx, bhy, bhz,
+            )
+            let shift: f64 = (rad_a - rad_b) * 0.5
+            let cx: f64 = (wax + wbx) * 0.5 + nx * shift
+            let cy: f64 = (way + wby) * 0.5 + ny * shift
+            let cz: f64 = (waz + wbz) * 0.5 + nz * shift
+
+            let rax: f64 = cx - bodies[ba]
+            let ray: f64 = cy - bodies[ba + 1u64]
+            let raz: f64 = cz - bodies[ba + 2u64]
+            let rbx: f64 = cx - bodies[bb]
+            let rby: f64 = cy - bodies[bb + 1u64]
+            let rbz: f64 = cz - bodies[bb + 2u64]
+
+            let j_cur: f64 = 0.0
+            if inv_sum > 0.0 {
+                // Relative velocity at contact point: (vb + wb x rb) - (va + wa x ra)
+                let rvx: f64 = bodies[bb + 7u64] + (bodies[bb + 11u64] * rbz - bodies[bb + 12u64] * rby)
+                    - bodies[ba + 7u64] - (bodies[ba + 11u64] * raz - bodies[ba + 12u64] * ray)
+                let rvy: f64 = bodies[bb + 8u64] + (bodies[bb + 12u64] * rbx - bodies[bb + 10u64] * rbz)
+                    - bodies[ba + 8u64] - (bodies[ba + 12u64] * rax - bodies[ba + 10u64] * raz)
+                let rvz: f64 = bodies[bb + 9u64] + (bodies[bb + 10u64] * rby - bodies[bb + 11u64] * rbx)
+                    - bodies[ba + 9u64] - (bodies[ba + 10u64] * ray - bodies[ba + 11u64] * rax)
+
+                let vn: f64 = rvx * nx + rvy * ny + rvz * nz
+                if vn < -0.01 {
+                    let kn: f64 = joint_eff_mass(bodies, ba, rax, ray, raz, nx, ny, nz)
+                        + joint_eff_mass(bodies, bb, rbx, rby, rbz, nx, ny, nz)
+                    if kn > 1.0e-12 {
+                        let j: f64 = impulse_impl(vn, kn, e_min, 1.0e8)
+                        j_cur = j
+                        joint_apply_impulse(mut bodies, bb, nx * j, ny * j, nz * j, rbx, rby, rbz)
+                        joint_apply_impulse(mut bodies, ba, -nx * j, -ny * j, -nz * j, rax, ray, raz)
+
+                        // Recompute tangential velocity for Coulomb friction
+                        let rvx2: f64 = bodies[bb + 7u64] + (bodies[bb + 11u64] * rbz - bodies[bb + 12u64] * rby)
+                            - bodies[ba + 7u64] - (bodies[ba + 11u64] * raz - bodies[ba + 12u64] * ray)
+                        let rvy2: f64 = bodies[bb + 8u64] + (bodies[bb + 12u64] * rbx - bodies[bb + 10u64] * rbz)
+                            - bodies[ba + 8u64] - (bodies[ba + 12u64] * rax - bodies[ba + 10u64] * raz)
+                        let rvz2: f64 = bodies[bb + 9u64] + (bodies[bb + 10u64] * rby - bodies[bb + 11u64] * rbx)
+                            - bodies[ba + 9u64] - (bodies[ba + 10u64] * ray - bodies[ba + 11u64] * rax)
+                        let vn2: f64 = rvx2 * nx + rvy2 * ny + rvz2 * nz
+                        let tx: f64 = rvx2 - nx * vn2
+                        let ty: f64 = rvy2 - ny * vn2
+                        let tz: f64 = rvz2 - nz * vn2
+                        let sp: f64 = fast_hypot3(tx, ty, tz)
+                        if sp > 1.0e-6 {
+                            let tux: f64 = tx / sp
+                            let tuy: f64 = ty / sp
+                            let tuz: f64 = tz / sp
+                            let kt: f64 = joint_eff_mass(bodies, ba, rax, ray, raz, tux, tuy, tuz)
+                                + joint_eff_mass(bodies, bb, rbx, rby, rbz, tux, tuy, tuz)
+                            if kt > 1.0e-12 {
+                                let jt: f64 = -impulse_impl(-sp, kt, 0.0, j * mu_comb)
+                                joint_apply_impulse(mut bodies, bb, tux * jt, tuy * jt, tuz * jt, rbx, rby, rbz)
+                                joint_apply_impulse(mut bodies, ba, -tux * jt, -tuy * jt, -tuz * jt, rax, ray, raz)
+                            }
+                        }
+                    }
+                }
+
+                // Baumgarte positional correction proportional to inverse mass
+                if depth > 0.003 {
+                    let corr: f64 = (depth - 0.003) * 0.65 / inv_sum
+                    bodies[ba] -= nx * corr * ima
+                    bodies[ba + 1u64] -= ny * corr * ima
+                    bodies[ba + 2u64] -= nz * corr * ima
+                    bodies[bb] += nx * corr * imb
+                    bodies[bb + 1u64] += ny * corr * imb
+                    bodies[bb + 2u64] += nz * corr * imb
+                }
+            }
+
+            if j_cur > max_imp { max_imp = j_cur }
+            if contacts == 1u32 || depth > best_depth {
+                best_cx = cx
+                best_cy = cy
+                best_cz = cz
+                best_nx = nx
+                best_ny = ny
+                best_nz = nz
+                best_depth = depth
+            }
+        }
+    }
+
+    if has_out && contacts > 0u32 {
+        out_contact[0] = best_cx
+        out_contact[1] = best_cy
+        out_contact[2] = best_cz
+        out_contact[3] = best_nx
+        out_contact[4] = best_ny
+        out_contact[5] = best_nz
+        out_contact[6] = best_depth
+        out_contact[7] = max_imp
+    }
+    contacts
+}
+
+@export("eb_solve_compound_pair")
+pub fn eb_solve_compound_pair(
+    mut bodies: [f64],
+    ia: u32,
+    ib: u32,
+    boxes_a: [f64],
+    count_a: u32,
+    boxes_b: [f64],
+    count_b: u32,
+    mut out_contact: [f64],
+) -> u32 {
+    solve_compound_pair_impl(mut bodies, ia, ib, boxes_a, count_a, boxes_b, count_b, mut out_contact)
+}
+
+// ============================================================================
+// 2. Inter-Brick Mechanical Joint & Clutch Power Solver
+// ============================================================================
+
+/// Solve a single 1D linear constraint along world unit axis `(ux, uy, uz)` between
+/// body A (lever `ra`) and body B (lever `rb`, or world-fixed when `world_b`).
+/// Returns the applied signed impulse scalar `j`.
+@inline(always)
+priv fn solve_lin_axis_1d(
+    mut bodies: [f64],
+    ba: u64,
+    bb: u64,
+    world_b: bool,
+    rax: f64, ray: f64, raz: f64,
+    rbx: f64, rby: f64, rbz: f64,
+    ux: f64, uy: f64, uz: f64,
+    bias: f64,
+) -> f64 {
+    let vax: f64 = bodies[ba + 7u64] + (bodies[ba + 11u64] * raz - bodies[ba + 12u64] * ray)
+    let vay: f64 = bodies[ba + 8u64] + (bodies[ba + 12u64] * rax - bodies[ba + 10u64] * raz)
+    let vaz: f64 = bodies[ba + 9u64] + (bodies[ba + 10u64] * ray - bodies[ba + 11u64] * rax)
+
+    let vbx: f64 = if world_b { 0.0 } else { bodies[bb + 7u64] + (bodies[bb + 11u64] * rbz - bodies[bb + 12u64] * rby) }
+    let vby: f64 = if world_b { 0.0 } else { bodies[bb + 8u64] + (bodies[bb + 12u64] * rbx - bodies[bb + 10u64] * rbz) }
+    let vbz: f64 = if world_b { 0.0 } else { bodies[bb + 9u64] + (bodies[bb + 10u64] * rby - bodies[bb + 11u64] * rbx) }
+
+    let rv: f64 = (vbx - vax) * ux + (vby - vay) * uy + (vbz - vaz) * uz
+    let ka: f64 = joint_eff_mass(bodies, ba, rax, ray, raz, ux, uy, uz)
+    let kb: f64 = if world_b { 0.0 } else { joint_eff_mass(bodies, bb, rbx, rby, rbz, ux, uy, uz) }
+    let k: f64 = ka + kb
+    if k <= 1.0e-12 { return 0.0 }
+
+    let j: f64 = -(rv + bias) / k
+    if !world_b {
+        joint_apply_impulse(mut bodies, bb, ux * j, uy * j, uz * j, rbx, rby, rbz)
+    }
+    joint_apply_impulse(mut bodies, ba, -ux * j, -uy * j, -uz * j, rax, ray, raz)
+    j
+}
+
+/// Solve a single 1D angular constraint `(w_b - w_a) . u + bias = 0` along world unit axis `u`,
+/// with optional accumulated impulse clamping `[lo, hi]`. Returns delta impulse applied.
+@inline(always)
+priv fn solve_ang_axis_1d(
+    mut bodies: [f64],
+    ba: u64,
+    bb: u64,
+    world_b: bool,
+    ux: f64, uy: f64, uz: f64,
+    bias: f64,
+    old_acc: f64,
+    lo: f64,
+    hi: f64,
+) -> f64 {
+    let wau: f64 = bodies[ba + 10u64] * ux + bodies[ba + 11u64] * uy + bodies[ba + 12u64] * uz
+    let wbu: f64 = if world_b { 0.0 } else { bodies[bb + 10u64] * ux + bodies[bb + 11u64] * uy + bodies[bb + 12u64] * uz }
+    let ka: f64 = body_ang_eff_mass(bodies, ba, ux, uy, uz)
+    let kb: f64 = if world_b { 0.0 } else { body_ang_eff_mass(bodies, bb, ux, uy, uz) }
+    let k: f64 = ka + kb
+    if k <= 1.0e-12 { return 0.0 }
+
+    let dj: f64 = -((wbu - wau) + bias) / k
+    let new_acc: f64 = clamp_f64(old_acc + dj, lo, hi)
+    let applied: f64 = new_acc - old_acc
+    if std.f64.abs(applied) <= 1.0e-15 { return 0.0 }
+
+    if !world_b {
+        body_apply_ang_impulse(mut bodies, bb, ux * applied, uy * applied, uz * applied)
+    }
+    body_apply_ang_impulse(mut bodies, ba, -ux * applied, -uy * applied, -uz * applied)
+    applied
+}
+
+/// Projected Gauss-Seidel (PGS) solver for all 7 LEGO mechanical joint types:
+///   0 = Stud-Tube Clutch Lock (3D pos + 3D rot; breaks if impulse > param0 or torque > param1)
+///   1 = Technic Free Pin / Axle Bearing (3D pos + 2D axis align; free spin)
+///   2 = Technic Friction Pin (like Free Pin + Coulomb rotational friction torque param0)
+///   3 = Revolute Hinge (3D pos + 2D axis align + angular limits [param0, param1])
+///   4 = Ball-and-Socket Joint (3D pos + cone swing angle limit param0)
+///   5 = Technic Gear Mesh (rotational velocity coupling: dot(wa,ua)*ra + dot(wb,ub)*rb = 0)
+///   6 = Motorized Axle / Turntable Hub (revolute bearing + motor toward param0 rad/s, max torque param1)
+/// Writes broken joint indices to `out_broken`, `[active_count, broken_count, impulses_applied]` to `out_stats[0..3]`.
+pub fn solve_joints_batch_impl(
+    mut bodies: [f64],
+    body_count: u32,
+    mut joints: [f64],
+    joint_count: u32,
+    dt: f64,
+    iterations: u32,
+    mut out_broken: [u32],
+    mut out_stats: [u32],
+) -> u32 {
+    if out_stats.len() < 3u64 { return 0u32 }
+    let bc: u64 = body_count.to_u64()
+    let jc: u64 = joint_count.to_u64()
+    if bc == 0u64 || jc == 0u64 || bodies.len() < bc * BODY_STRIDE || joints.len() < jc * JOINT_STRIDE {
+        out_stats[0] = 0u32
+        out_stats[1] = 0u32
+        out_stats[2] = 0u32
+        return 1u32
+    }
+
+    let safe_dt: f64 = if dt > 1.0e-5 && std.f64.is_finite(dt) { dt } else { 1.0 / 60.0 }
+    let inv_dt: f64 = 1.0 / safe_dt
+    let iters: u32 = if iterations < 1u32 { 1u32 } else if iterations > 16u32 { 16u32 } else { iterations }
+    let beta: f64 = 0.25
+
+    // Per-joint impulse accumulators (zero heap alloc, supports up to 1024 exact cached joints)
+    let acc_jx: [f64; 1024] = [0.0; 1024]
+    let acc_jy: [f64; 1024] = [0.0; 1024]
+    let acc_jz: [f64; 1024] = [0.0; 1024]
+    let acc_tx: [f64; 1024] = [0.0; 1024]
+    let acc_ty: [f64; 1024] = [0.0; 1024]
+    let acc_tz: [f64; 1024] = [0.0; 1024]
+    let acc_spin: [f64; 1024] = [0.0; 1024]
+
+    // Pre-pass: clear broken_this_step (bit 1) and reset last_impulse
+    for j in 0u64..jc {
+        let jb: u64 = j * JOINT_STRIDE
+        let fl: i32 = joints[jb + 17u64].to_i32()
+        joints[jb + 17u64] = (fl & -3).to_f64()
+        joints[jb + 18u64] = 0.0
+    }
+
+    let broken_cnt: u32 = 0u32
+    let impulses_applied: u32 = 0u32
+    let max_broken: u64 = out_broken.len()
+
+    // PGS velocity + Baumgarte stabilization iterations
+    for _iter in 0u32..iters {
+        for j in 0u64..jc {
+            let jb: u64 = j * JOINT_STRIDE
+            let fl: i32 = joints[jb + 17u64].to_i32()
+            if (fl & 1) == 0 { continue }
+
+            let ia_i: i64 = joints[jb].to_i64()
+            let ib_i: i64 = joints[jb + 1u64].to_i64()
+            if ia_i < 0i64 || ia_i.to_u64() >= bc { continue }
+            let world_b: bool = ib_i < 0i64
+            if !world_b && ib_i.to_u64() >= bc { continue }
+
+            let ba: u64 = ia_i.to_u64() * BODY_STRIDE
+            let bb: u64 = if world_b { 0u64 } else { ib_i.to_u64() * BODY_STRIDE }
+            let static_a: bool = body_is_static(bodies, ba)
+            let static_b: bool = if world_b { true } else { body_is_static(bodies, bb) }
+            if static_a && static_b { continue }
+
+            let jtype: i32 = joints[jb + 14u64].to_i32()
+            let param0: f64 = joints[jb + 15u64]
+            let param1: f64 = joints[jb + 16u64]
+            let cached: bool = j < 1024u64
+
+            let qax: f64 = bodies[ba + 3u64]
+            let qay: f64 = bodies[ba + 4u64]
+            let qaz: f64 = bodies[ba + 5u64]
+            let qaw: f64 = bodies[ba + 6u64]
+
+            // World axis A (normalized)
+            let raw_wax: f64 = q_rot_x(qax, qay, qaz, qaw, joints[jb + 8u64], joints[jb + 9u64], joints[jb + 10u64])
+            let raw_way: f64 = q_rot_y(qax, qay, qaz, qaw, joints[jb + 8u64], joints[jb + 9u64], joints[jb + 10u64])
+            let raw_waz: f64 = q_rot_z(qax, qay, qaz, qaw, joints[jb + 8u64], joints[jb + 9u64], joints[jb + 10u64])
+            let wal: f64 = fast_hypot3(raw_wax, raw_way, raw_waz)
+            let wax: f64 = if wal > 1.0e-9 { raw_wax / wal } else { 0.0 }
+            let way: f64 = if wal > 1.0e-9 { raw_way / wal } else { 1.0 }
+            let waz: f64 = if wal > 1.0e-9 { raw_waz / wal } else { 0.0 }
+
+            // World axis B (normalized)
+            let raw_wbx: f64 = if world_b {
+                joints[jb + 11u64]
+            } else {
+                q_rot_x(bodies[bb + 3u64], bodies[bb + 4u64], bodies[bb + 5u64], bodies[bb + 6u64], joints[jb + 11u64], joints[jb + 12u64], joints[jb + 13u64])
+            }
+            let raw_wby: f64 = if world_b {
+                joints[jb + 12u64]
+            } else {
+                q_rot_y(bodies[bb + 3u64], bodies[bb + 4u64], bodies[bb + 5u64], bodies[bb + 6u64], joints[jb + 11u64], joints[jb + 12u64], joints[jb + 13u64])
+            }
+            let raw_wbz: f64 = if world_b {
+                joints[jb + 13u64]
+            } else {
+                q_rot_z(bodies[bb + 3u64], bodies[bb + 4u64], bodies[bb + 5u64], bodies[bb + 6u64], joints[jb + 11u64], joints[jb + 12u64], joints[jb + 13u64])
+            }
+            let wbl: f64 = fast_hypot3(raw_wbx, raw_wby, raw_wbz)
+            let wbx: f64 = if wbl > 1.0e-9 { raw_wbx / wbl } else { 0.0 }
+            let wby: f64 = if wbl > 1.0e-9 { raw_wby / wbl } else { 1.0 }
+            let wbz: f64 = if wbl > 1.0e-9 { raw_wbz / wbl } else { 0.0 }
+
+            // ---- Type 5: Technic Gear Mesh (pure rotational velocity coupling) ----
+            if jtype == 5 {
+                let ra_teeth: f64 = if param0 > 0.0 { param0 } else { 1.0 }
+                let rb_teeth: f64 = if param1 > 0.0 { param1 } else { 1.0 }
+                let wau: f64 = bodies[ba + 10u64] * wax + bodies[ba + 11u64] * way + bodies[ba + 12u64] * waz
+                let wbu: f64 = if world_b { 0.0 } else { bodies[bb + 10u64] * wbx + bodies[bb + 11u64] * wby + bodies[bb + 12u64] * wbz }
+                let cdot: f64 = wau * ra_teeth + wbu * rb_teeth
+                let ka: f64 = body_ang_eff_mass(bodies, ba, wax, way, waz)
+                let kb: f64 = if world_b { 0.0 } else { body_ang_eff_mass(bodies, bb, wbx, wby, wbz) }
+                let k_gear: f64 = ra_teeth * ra_teeth * ka + rb_teeth * rb_teeth * kb
+                if k_gear > 1.0e-12 {
+                    let lam: f64 = -cdot / k_gear
+                    if std.f64.abs(lam) > 1.0e-14 {
+                        let tau_a: f64 = ra_teeth * lam
+                        let tau_b: f64 = rb_teeth * lam
+                        body_apply_ang_impulse(mut bodies, ba, wax * tau_a, way * tau_a, waz * tau_a)
+                        if !world_b {
+                            body_apply_ang_impulse(mut bodies, bb, wbx * tau_b, wby * tau_b, wbz * tau_b)
+                        }
+                        impulses_applied += 1u32
+                        if cached {
+                            acc_spin[j] += lam
+                            let peak_tau: f64 = std.f64.max(std.f64.abs(ra_teeth * acc_spin[j]), std.f64.abs(rb_teeth * acc_spin[j]))
+                            if peak_tau > joints[jb + 18u64] { joints[jb + 18u64] = peak_tau }
+                        } else {
+                            let peak_tau: f64 = std.f64.max(std.f64.abs(tau_a), std.f64.abs(tau_b))
+                            if peak_tau > joints[jb + 18u64] { joints[jb + 18u64] = peak_tau }
+                        }
+                    }
+                }
+                continue
+            }
+
+            // ---- Types 0, 1, 2, 3, 4, 6: 3D Positional Anchor Constraint ----
+            let rax: f64 = q_rot_x(qax, qay, qaz, qaw, joints[jb + 2u64], joints[jb + 3u64], joints[jb + 4u64])
+            let ray: f64 = q_rot_y(qax, qay, qaz, qaw, joints[jb + 2u64], joints[jb + 3u64], joints[jb + 4u64])
+            let raz: f64 = q_rot_z(qax, qay, qaz, qaw, joints[jb + 2u64], joints[jb + 3u64], joints[jb + 4u64])
+            let pax: f64 = bodies[ba] + rax
+            let pay: f64 = bodies[ba + 1u64] + ray
+            let paz: f64 = bodies[ba + 2u64] + raz
+
+            let rbx: f64 = if world_b {
+                0.0
+            } else {
+                q_rot_x(bodies[bb + 3u64], bodies[bb + 4u64], bodies[bb + 5u64], bodies[bb + 6u64], joints[jb + 5u64], joints[jb + 6u64], joints[jb + 7u64])
+            }
+            let rby: f64 = if world_b {
+                0.0
+            } else {
+                q_rot_y(bodies[bb + 3u64], bodies[bb + 4u64], bodies[bb + 5u64], bodies[bb + 6u64], joints[jb + 5u64], joints[jb + 6u64], joints[jb + 7u64])
+            }
+            let rbz: f64 = if world_b {
+                0.0
+            } else {
+                q_rot_z(bodies[bb + 3u64], bodies[bb + 4u64], bodies[bb + 5u64], bodies[bb + 6u64], joints[jb + 5u64], joints[jb + 6u64], joints[jb + 7u64])
+            }
+            let pbx: f64 = if world_b { joints[jb + 5u64] } else { bodies[bb] + rbx }
+            let pby: f64 = if world_b { joints[jb + 6u64] } else { bodies[bb + 1u64] + rby }
+            let pbz: f64 = if world_b { joints[jb + 7u64] } else { bodies[bb + 2u64] + rbz }
+
+            let ex: f64 = pbx - pax
+            let ey: f64 = pby - pay
+            let ez: f64 = pbz - paz
+
+            let bx_bias: f64 = clamp_f64(beta * inv_dt * ex, -25.0, 25.0)
+            let by_bias: f64 = clamp_f64(beta * inv_dt * ey, -25.0, 25.0)
+            let bz_bias: f64 = clamp_f64(beta * inv_dt * ez, -25.0, 25.0)
+
+            let djx: f64 = solve_lin_axis_1d(mut bodies, ba, bb, world_b, rax, ray, raz, rbx, rby, rbz, 1.0, 0.0, 0.0, bx_bias)
+            let djy: f64 = solve_lin_axis_1d(mut bodies, ba, bb, world_b, rax, ray, raz, rbx, rby, rbz, 0.0, 1.0, 0.0, by_bias)
+            let djz: f64 = solve_lin_axis_1d(mut bodies, ba, bb, world_b, rax, ray, raz, rbx, rby, rbz, 0.0, 0.0, 1.0, bz_bias)
+
+            let lin_step_mag: f64 = fast_hypot3(djx, djy, djz)
+            if lin_step_mag > 1.0e-12 { impulses_applied += 1u32 }
+
+            let tot_jx: f64 = if cached { acc_jx[j] + djx } else { djx }
+            let tot_jy: f64 = if cached { acc_jy[j] + djy } else { djy }
+            let tot_jz: f64 = if cached { acc_jz[j] + djz } else { djz }
+            let lin_mag: f64 = fast_hypot3(tot_jx, tot_jy, tot_jz)
+
+            // Type 0 clutch linear break check
+            if jtype == 0 && param0 > 0.0 && lin_mag > param0 {
+                // Undo excess above clutch limit so the joint breaks cleanly at param0
+                let undo_s: f64 = (param0 / lin_mag) - 1.0
+                let ux: f64 = tot_jx * undo_s
+                let uy: f64 = tot_jy * undo_s
+                let uz: f64 = tot_jz * undo_s
+                if !world_b {
+                    joint_apply_impulse(mut bodies, bb, ux, uy, uz, rbx, rby, rbz)
+                }
+                joint_apply_impulse(mut bodies, ba, -ux, -uy, -uz, rax, ray, raz)
+                if lin_mag > joints[jb + 18u64] { joints[jb + 18u64] = lin_mag }
+                joints[jb + 17u64] = ((fl & -2) | 2).to_f64()
+                if broken_cnt.to_u64() < max_broken {
+                    out_broken[broken_cnt.to_u64()] = j.to_u32()
+                }
+                broken_cnt += 1u32
+                continue
+            }
+
+            if cached {
+                acc_jx[j] = tot_jx
+                acc_jy[j] = tot_jy
+                acc_jz[j] = tot_jz
+            }
+            if lin_mag > joints[jb + 18u64] { joints[jb + 18u64] = lin_mag }
+
+            // ---- Type 4: Ball-and-Socket Joint (3D pos + cone swing angle limit) ----
+            if jtype == 4 {
+                let cx: f64 = way * wbz - waz * wby
+                let cy: f64 = waz * wbx - wax * wbz
+                let cz: f64 = wax * wby - way * wbx
+                let sin_a: f64 = fast_hypot3(cx, cy, cz)
+                let cos_a: f64 = clamp_f64(wax * wbx + way * wby + waz * wbz, -1.0, 1.0)
+                let swing: f64 = std.f64.atan2(sin_a, cos_a)
+                joints[jb + 19u64] = swing
+                if param0 > 0.0 && swing > param0 && sin_a > 1.0e-7 {
+                    let sux: f64 = cx / sin_a
+                    let suy: f64 = cy / sin_a
+                    let suz: f64 = cz / sin_a
+                    let cbias: f64 = clamp_f64(beta * inv_dt * (swing - param0), 0.0, 20.0)
+                    let old_s: f64 = if cached { acc_spin[j] } else { 0.0 }
+                    let dj_cone: f64 = solve_ang_axis_1d(mut bodies, ba, bb, world_b, sux, suy, suz, cbias, old_s, -1.0e8, 0.0)
+                    if cached { acc_spin[j] = old_s + dj_cone }
+                    if std.f64.abs(dj_cone) > 1.0e-12 { impulses_applied += 1u32 }
+                    let cmag: f64 = std.f64.abs(if cached { acc_spin[j] } else { dj_cone })
+                    if cmag > joints[jb + 18u64] { joints[jb + 18u64] = cmag }
+                }
+                continue
+            }
+
+            // ---- Types 0, 1, 2, 3, 6: 2D Axis Alignment Lock ----
+            // Build orthonormal tangent frame (t1, t2) perpendicular to world axis A
+            let hx: f64 = if std.f64.abs(wax) < 0.9 { 1.0 } else { 0.0 }
+            let hy: f64 = if std.f64.abs(wax) < 0.9 { 0.0 } else { 1.0 }
+            let raw_t1x: f64 = way * 0.0 - waz * hy
+            let raw_t1y: f64 = waz * hx - wax * 0.0
+            let raw_t1z: f64 = wax * hy - way * hx
+            let t1l: f64 = fast_hypot3(raw_t1x, raw_t1y, raw_t1z)
+            let t1x: f64 = if t1l > 1.0e-9 { raw_t1x / t1l } else { 1.0 }
+            let t1y: f64 = if t1l > 1.0e-9 { raw_t1y / t1l } else { 0.0 }
+            let t1z: f64 = if t1l > 1.0e-9 { raw_t1z / t1l } else { 0.0 }
+            let t2x: f64 = way * t1z - waz * t1y
+            let t2y: f64 = waz * t1x - wax * t1z
+            let t2z: f64 = wax * t1y - way * t1x
+
+            // Axis alignment error vector (wa x wb scaled to exact angle)
+            let acx: f64 = way * wbz - waz * wby
+            let acy: f64 = waz * wbx - wax * wbz
+            let acz: f64 = wax * wby - way * wbx
+            let sin_al: f64 = fast_hypot3(acx, acy, acz)
+            let cos_al: f64 = clamp_f64(wax * wbx + way * wby + waz * wbz, -1.0, 1.0)
+            let ang_al: f64 = std.f64.atan2(sin_al, cos_al)
+            let ascale: f64 = if sin_al > 1.0e-7 { ang_al / sin_al } else { 0.0 }
+            let aex: f64 = acx * ascale
+            let aey: f64 = acy * ascale
+            let aez: f64 = acz * ascale
+
+            let e_t1: f64 = aex * t1x + aey * t1y + aez * t1z
+            let e_t2: f64 = aex * t2x + aey * t2y + aez * t2z
+            let b_t1: f64 = clamp_f64(beta * inv_dt * e_t1, -20.0, 20.0)
+            let b_t2: f64 = clamp_f64(beta * inv_dt * e_t2, -20.0, 20.0)
+
+            let dj_t1: f64 = solve_ang_axis_1d(mut bodies, ba, bb, world_b, t1x, t1y, t1z, b_t1, 0.0, -1.0e8, 1.0e8)
+            let dj_t2: f64 = solve_ang_axis_1d(mut bodies, ba, bb, world_b, t2x, t2y, t2z, b_t2, 0.0, -1.0e8, 1.0e8)
+
+            let dtx: f64 = t1x * dj_t1 + t2x * dj_t2
+            let dty: f64 = t1y * dj_t1 + t2y * dj_t2
+            let dtz: f64 = t1z * dj_t1 + t2z * dj_t2
+
+            if jtype == 0 {
+                // Type 0: also lock the 3rd rotational DOF (twist around axis A)
+                let twist_err: f64 = joints[jb + 19u64]
+                let b_tw: f64 = clamp_f64(beta * inv_dt * twist_err, -20.0, 20.0)
+                let dj_tw: f64 = solve_ang_axis_1d(mut bodies, ba, bb, world_b, wax, way, waz, b_tw, 0.0, -1.0e8, 1.0e8)
+                dtx += wax * dj_tw
+                dty += way * dj_tw
+                dtz += waz * dj_tw
+
+                let ang_step_mag: f64 = fast_hypot3(dtx, dty, dtz)
+                if ang_step_mag > 1.0e-12 { impulses_applied += 1u32 }
+
+                let tot_tx: f64 = if cached { acc_tx[j] + dtx } else { dtx }
+                let tot_ty: f64 = if cached { acc_ty[j] + dty } else { dty }
+                let tot_tz: f64 = if cached { acc_tz[j] + dtz } else { dtz }
+                let ang_mag: f64 = fast_hypot3(tot_tx, tot_ty, tot_tz)
+
+                // Type 0 clutch torque break check
+                if param1 > 0.0 && ang_mag > param1 {
+                    let undo_s: f64 = (param1 / ang_mag) - 1.0
+                    let utx: f64 = tot_tx * undo_s
+                    let uty: f64 = tot_ty * undo_s
+                    let utz: f64 = tot_tz * undo_s
+                    if !world_b {
+                        body_apply_ang_impulse(mut bodies, bb, utx, uty, utz)
+                    }
+                    body_apply_ang_impulse(mut bodies, ba, -utx, -uty, -utz)
+                    if ang_mag > joints[jb + 18u64] { joints[jb + 18u64] = ang_mag }
+                    joints[jb + 17u64] = ((fl & -2) | 2).to_f64()
+                    if broken_cnt.to_u64() < max_broken {
+                        out_broken[broken_cnt.to_u64()] = j.to_u32()
+                    }
+                    broken_cnt += 1u32
+                    continue
+                }
+
+                if cached {
+                    acc_tx[j] = tot_tx
+                    acc_ty[j] = tot_ty
+                    acc_tz[j] = tot_tz
+                }
+                if ang_mag > joints[jb + 18u64] { joints[jb + 18u64] = ang_mag }
+            } else {
+                let ang_step_mag: f64 = fast_hypot3(dtx, dty, dtz)
+                if ang_step_mag > 1.0e-12 { impulses_applied += 1u32 }
+                if cached {
+                    acc_tx[j] += dtx
+                    acc_ty[j] += dty
+                    acc_tz[j] += dtz
+                    let amag: f64 = fast_hypot3(acc_tx[j], acc_ty[j], acc_tz[j])
+                    if amag > joints[jb + 18u64] { joints[jb + 18u64] = amag }
+                } else {
+                    if ang_step_mag > joints[jb + 18u64] { joints[jb + 18u64] = ang_step_mag }
+                }
+
+                if jtype == 2 && param0 > 0.0 {
+                    // Type 2: Technic Friction Pin (Coulomb rotational friction torque = param0)
+                    let max_fj: f64 = param0 * safe_dt
+                    let old_s: f64 = if cached { acc_spin[j] } else { 0.0 }
+                    let dj_f: f64 = solve_ang_axis_1d(mut bodies, ba, bb, world_b, wax, way, waz, 0.0, old_s, -max_fj, max_fj)
+                    if cached { acc_spin[j] = old_s + dj_f }
+                    if std.f64.abs(dj_f) > 1.0e-12 { impulses_applied += 1u32 }
+                    let fmag: f64 = std.f64.abs(if cached { acc_spin[j] } else { dj_f })
+                    if fmag > joints[jb + 18u64] { joints[jb + 18u64] = fmag }
+                } else if jtype == 3 {
+                    // Type 3: Revolute Hinge angular stop limits [param0, param1]
+                    let has_lim: bool = (param0 < param1) || (param0 == param1 && param0 != 0.0)
+                    if has_lim {
+                        let cur_ang: f64 = joints[jb + 19u64]
+                        let old_s: f64 = if cached { acc_spin[j] } else { 0.0 }
+                        if cur_ang < param0 {
+                            let lbias: f64 = clamp_f64(beta * inv_dt * (cur_ang - param0), -20.0, 0.0)
+                            let dj_l: f64 = solve_ang_axis_1d(mut bodies, ba, bb, world_b, wax, way, waz, lbias, old_s, 0.0, 1.0e8)
+                            if cached { acc_spin[j] = old_s + dj_l }
+                            if std.f64.abs(dj_l) > 1.0e-12 { impulses_applied += 1u32 }
+                            let lmag: f64 = std.f64.abs(if cached { acc_spin[j] } else { dj_l })
+                            if lmag > joints[jb + 18u64] { joints[jb + 18u64] = lmag }
+                        } else if cur_ang > param1 {
+                            let hbias: f64 = clamp_f64(beta * inv_dt * (cur_ang - param1), 0.0, 20.0)
+                            let dj_h: f64 = solve_ang_axis_1d(mut bodies, ba, bb, world_b, wax, way, waz, hbias, old_s, -1.0e8, 0.0)
+                            if cached { acc_spin[j] = old_s + dj_h }
+                            if std.f64.abs(dj_h) > 1.0e-12 { impulses_applied += 1u32 }
+                            let hmag: f64 = std.f64.abs(if cached { acc_spin[j] } else { dj_h })
+                            if hmag > joints[jb + 18u64] { joints[jb + 18u64] = hmag }
+                        }
+                    }
+                } else if jtype == 6 && param1 > 0.0 {
+                    // Type 6: Motorized Axle / Turntable Hub (target_omega = param0, max_torque = param1)
+                    // Relative spin convention: wa - wb = param0 (when world_b=true, wa = +param0).
+                    let max_mj: f64 = param1 * safe_dt
+                    let old_s: f64 = if cached { acc_spin[j] } else { 0.0 }
+                    let dj_m: f64 = solve_ang_axis_1d(mut bodies, ba, bb, world_b, wax, way, waz, param0, old_s, -max_mj, max_mj)
+                    if cached { acc_spin[j] = old_s + dj_m }
+                    if std.f64.abs(dj_m) > 1.0e-12 { impulses_applied += 1u32 }
+                    let mmag: f64 = std.f64.abs(if cached { acc_spin[j] } else { dj_m })
+                    if mmag > joints[jb + 18u64] { joints[jb + 18u64] = mmag }
+                }
+            }
+        }
+    }
+
+    // Post-pass: count active joints & update tracked relative axis angles
+    let active_cnt: u32 = 0u32
+    for j in 0u64..jc {
+        let jb: u64 = j * JOINT_STRIDE
+        let fl: i32 = joints[jb + 17u64].to_i32()
+        if (fl & 1) == 0 { continue }
+
+        let ia_i: i64 = joints[jb].to_i64()
+        let ib_i: i64 = joints[jb + 1u64].to_i64()
+        if ia_i < 0i64 || ia_i.to_u64() >= bc { continue }
+        let world_b: bool = ib_i < 0i64
+        if !world_b && ib_i.to_u64() >= bc { continue }
+
+        active_cnt += 1u32
+        let jtype: i32 = joints[jb + 14u64].to_i32()
+        if jtype == 4 { continue }
+
+        let ba: u64 = ia_i.to_u64() * BODY_STRIDE
+        let bb: u64 = if world_b { 0u64 } else { ib_i.to_u64() * BODY_STRIDE }
+        let qax: f64 = bodies[ba + 3u64]
+        let qay: f64 = bodies[ba + 4u64]
+        let qaz: f64 = bodies[ba + 5u64]
+        let qaw: f64 = bodies[ba + 6u64]
+        let raw_wax: f64 = q_rot_x(qax, qay, qaz, qaw, joints[jb + 8u64], joints[jb + 9u64], joints[jb + 10u64])
+        let raw_way: f64 = q_rot_y(qax, qay, qaz, qaw, joints[jb + 8u64], joints[jb + 9u64], joints[jb + 10u64])
+        let raw_waz: f64 = q_rot_z(qax, qay, qaz, qaw, joints[jb + 8u64], joints[jb + 9u64], joints[jb + 10u64])
+        let wal: f64 = fast_hypot3(raw_wax, raw_way, raw_waz)
+        let wax: f64 = if wal > 1.0e-9 { raw_wax / wal } else { 0.0 }
+        let way: f64 = if wal > 1.0e-9 { raw_way / wal } else { 1.0 }
+        let waz: f64 = if wal > 1.0e-9 { raw_waz / wal } else { 0.0 }
+
+        let wau: f64 = bodies[ba + 10u64] * wax + bodies[ba + 11u64] * way + bodies[ba + 12u64] * waz
+        let wbu: f64 = if world_b { 0.0 } else { bodies[bb + 10u64] * wax + bodies[bb + 11u64] * way + bodies[bb + 12u64] * waz }
+        if jtype == 5 {
+            joints[jb + 19u64] += wau * safe_dt
+        } else {
+            joints[jb + 19u64] += (wbu - wau) * safe_dt
+        }
+    }
+
+    out_stats[0] = active_cnt
+    out_stats[1] = broken_cnt
+    out_stats[2] = impulses_applied
+    1u32
+}
+
+@export("eb_solve_joints_batch")
+pub fn eb_solve_joints_batch(
+    mut bodies: [f64],
+    body_count: u32,
+    mut joints: [f64],
+    joint_count: u32,
+    dt: f64,
+    iterations: u32,
+    mut out_broken: [u32],
+    mut out_stats: [u32],
+) -> u32 {
+    solve_joints_batch_impl(mut bodies, body_count, mut joints, joint_count, dt, iterations, mut out_broken, mut out_stats)
+}
+
+// ============================================================================
+// 3. Auto Connection-Port Matcher
+// ============================================================================
+
+/// Match compatible LEGO connection ports between two posed bricks.
+/// `pose_a` / `pose_b`: `[px, py, pz, qx, qy, qz, qw]` (7 f64s).
+/// `ports_a` / `ports_b`: stride 8 f64s `[lx, ly, lz, dx, dy, dz, port_type, param]`.
+/// Writes each match as 6 f64s into `out_matches`: `[port_idx_a, port_idx_b, joint_type, param0, param1, dist]`.
+/// Returns number of matched connections.
+pub fn match_ports_impl(
+    pose_a: [f64],
+    ports_a: [f64],
+    count_a: u32,
+    pose_b: [f64],
+    ports_b: [f64],
+    count_b: u32,
+    tol: f64,
+    mut out_matches: [f64],
+) -> u32 {
+    if pose_a.len() < 7u64 || pose_b.len() < 7u64 || tol <= 0.0 { return 0u32 }
+    let na: u64 = count_a.to_u64()
+    let nb: u64 = count_b.to_u64()
+    if na == 0u64 || nb == 0u64 { return 0u32 }
+    if ports_a.len() < na * PORT_STRIDE || ports_b.len() < nb * PORT_STRIDE { return 0u32 }
+
+    let max_out: u64 = out_matches.len() / MATCH_STRIDE
+    if max_out == 0u64 { return 0u32 }
+
+    let pax: f64 = pose_a[0]
+    let pay: f64 = pose_a[1]
+    let paz: f64 = pose_a[2]
+    let qax: f64 = pose_a[3]
+    let qay: f64 = pose_a[4]
+    let qaz: f64 = pose_a[5]
+    let qaw: f64 = pose_a[6]
+
+    let pbx: f64 = pose_b[0]
+    let pby: f64 = pose_b[1]
+    let pbz: f64 = pose_b[2]
+    let qbx: f64 = pose_b[3]
+    let qby: f64 = pose_b[4]
+    let qbz: f64 = pose_b[5]
+    let qbw: f64 = pose_b[6]
+
+    let matched: u64 = 0u64
+
+    for ia in 0u64..na {
+        let oa: u64 = ia * PORT_STRIDE
+        let ta: i32 = ports_a[oa + 6u64].to_i32()
+        let param_a: f64 = ports_a[oa + 7u64]
+
+        let wax: f64 = pax + q_rot_x(qax, qay, qaz, qaw, ports_a[oa], ports_a[oa + 1u64], ports_a[oa + 2u64])
+        let way: f64 = pay + q_rot_y(qax, qay, qaz, qaw, ports_a[oa], ports_a[oa + 1u64], ports_a[oa + 2u64])
+        let waz: f64 = paz + q_rot_z(qax, qay, qaz, qaw, ports_a[oa], ports_a[oa + 1u64], ports_a[oa + 2u64])
+
+        let rdax: f64 = q_rot_x(qax, qay, qaz, qaw, ports_a[oa + 3u64], ports_a[oa + 4u64], ports_a[oa + 5u64])
+        let rday: f64 = q_rot_y(qax, qay, qaz, qaw, ports_a[oa + 3u64], ports_a[oa + 4u64], ports_a[oa + 5u64])
+        let rdaz: f64 = q_rot_z(qax, qay, qaz, qaw, ports_a[oa + 3u64], ports_a[oa + 4u64], ports_a[oa + 5u64])
+        let dal: f64 = fast_hypot3(rdax, rday, rdaz)
+        let dax: f64 = if dal > 1.0e-9 { rdax / dal } else { 0.0 }
+        let day: f64 = if dal > 1.0e-9 { rday / dal } else { 1.0 }
+        let daz: f64 = if dal > 1.0e-9 { rdaz / dal } else { 0.0 }
+
+        for ib in 0u64..nb {
+            if matched >= max_out { return matched.to_u32() }
+            let ob: u64 = ib * PORT_STRIDE
+            let tb: i32 = ports_b[ob + 6u64].to_i32()
+            let param_b: f64 = ports_b[ob + 7u64]
+
+            let wbx: f64 = pbx + q_rot_x(qbx, qby, qbz, qbw, ports_b[ob], ports_b[ob + 1u64], ports_b[ob + 2u64])
+            let wby: f64 = pby + q_rot_y(qbx, qby, qbz, qbw, ports_b[ob], ports_b[ob + 1u64], ports_b[ob + 2u64])
+            let wbz: f64 = pbz + q_rot_z(qbx, qby, qbz, qbw, ports_b[ob], ports_b[ob + 1u64], ports_b[ob + 2u64])
+
+            let rdbx: f64 = q_rot_x(qbx, qby, qbz, qbw, ports_b[ob + 3u64], ports_b[ob + 4u64], ports_b[ob + 5u64])
+            let rdby: f64 = q_rot_y(qbx, qby, qbz, qbw, ports_b[ob + 3u64], ports_b[ob + 4u64], ports_b[ob + 5u64])
+            let rdbz: f64 = q_rot_z(qbx, qby, qbz, qbw, ports_b[ob + 3u64], ports_b[ob + 4u64], ports_b[ob + 5u64])
+            let dbl: f64 = fast_hypot3(rdbx, rdby, rdbz)
+            let dbx: f64 = if dbl > 1.0e-9 { rdbx / dbl } else { 0.0 }
+            let dby: f64 = if dbl > 1.0e-9 { rdby / dbl } else { 1.0 }
+            let dbz: f64 = if dbl > 1.0e-9 { rdbz / dbl } else { 0.0 }
+
+            let vx: f64 = wbx - wax
+            let vy: f64 = wby - way
+            let vz: f64 = wbz - waz
+            let dist: f64 = fast_hypot3(vx, vy, vz)
+            let dot_d: f64 = dax * dbx + day * dby + daz * dbz
+            let abs_dot: f64 = std.f64.abs(dot_d)
+
+            let ok: bool = false
+            let out_jt: f64 = 0.0
+            let out_p0: f64 = 0.0
+            let out_p1: f64 = 0.0
+            let out_dist: f64 = dist
+
+            if ((ta == 0 && tb == 1) || (ta == 1 && tb == 0)
+                || (ta == 2 && tb == 1) || (ta == 1 && tb == 2))
+            {
+                // Stud (0) or SnotStud (2) <-> AntiStud (1): opposing directions, within tol
+                if dot_d < -0.85 && dist < tol {
+                    ok = true
+                    out_jt = 0.0
+                    let clutch: f64 = if param_a > 0.0 && param_b > 0.0 {
+                        (param_a + param_b) * 0.5
+                    } else if param_a > 0.0 {
+                        param_a
+                    } else if param_b > 0.0 {
+                        param_b
+                    } else {
+                        18.0
+                    }
+                    out_p0 = clutch
+                    out_p1 = clutch * 0.65
+                }
+            } else if (ta == 3 && tb == 4) || (ta == 4 && tb == 3) {
+                // PinHole (3) <-> PinPeg (4): aligned or opposing, within tol
+                if abs_dot > 0.85 && dist < tol {
+                    ok = true
+                    let fric: f64 = std.f64.max(param_a, param_b)
+                    if fric > 0.0 {
+                        out_jt = 2.0
+                        out_p0 = fric
+                        out_p1 = 0.0
+                    } else {
+                        out_jt = 1.0
+                        out_p0 = 0.0
+                        out_p1 = 0.0
+                    }
+                }
+            } else if (ta == 5 && tb == 5) || (ta == 5 && tb == 3) || (ta == 3 && tb == 5) {
+                // Axle (5) <-> Axle (5) or Axle (5) <-> PinHole (3): coaxial, within tol
+                if abs_dot > 0.85 && dist < tol {
+                    ok = true
+                    out_jt = 1.0
+                    out_p0 = 0.0
+                    out_p1 = 0.0
+                }
+            } else if ta == 6 && tb == 6 {
+                // GearMesh (6) <-> GearMesh (6): supports BOTH rim-to-rim opposing tooth ports
+                // (dot < -0.85, dist < tol) AND center-mounted parallel spin-axis ports (perp_dist ~= pitch_sum).
+                if param_a > 0.0 && param_b > 0.0 {
+                    if dot_d < -0.85 && dist < tol {
+                        ok = true
+                        out_jt = 5.0
+                        out_p0 = param_a
+                        out_p1 = param_b
+                        out_dist = dist
+                    } else if abs_dot > 0.9 {
+                        let axial: f64 = vx * dax + vy * day + vz * daz
+                        let px: f64 = vx - dax * axial
+                        let py: f64 = vy - day * axial
+                        let pz: f64 = vz - daz * axial
+                        let perp_dist: f64 = fast_hypot3(px, py, pz)
+                        let pitch_sum: f64 = (param_a + param_b) * 0.0625
+                        let err: f64 = std.f64.abs(perp_dist - pitch_sum)
+                        if err < tol && std.f64.abs(axial) < tol {
+                            ok = true
+                            out_jt = 5.0
+                            out_p0 = param_a
+                            out_p1 = param_b
+                            out_dist = err
+                        }
+                    }
+                }
+            } else if ta == 7 && tb == 7 {
+                // HingeAxis (7) <-> HingeAxis (7): collinear, within tol
+                if abs_dot > 0.85 && dist < tol {
+                    ok = true
+                    out_jt = 3.0
+                    let lim: f64 = if param_a > 0.0 && param_b > 0.0 {
+                        std.f64.min(param_a, param_b)
+                    } else if param_a > 0.0 {
+                        param_a
+                    } else if param_b > 0.0 {
+                        param_b
+                    } else {
+                        std.f64.HALF_PI
+                    }
+                    out_p0 = -lim
+                    out_p1 = lim
+                }
+            } else if ta == 8 && tb == 8 {
+                // BallSocket (8) <-> BallSocket (8): within tol
+                if dist < tol {
+                    ok = true
+                    out_jt = 4.0
+                    let cone: f64 = if param_a > 0.0 && param_b > 0.0 {
+                        std.f64.min(param_a, param_b)
+                    } else if param_a > 0.0 {
+                        param_a
+                    } else if param_b > 0.0 {
+                        param_b
+                    } else {
+                        0.7853981633974483
+                    }
+                    out_p0 = cone
+                    out_p1 = 0.0
+                }
+            } else if ta == 9 && tb == 9 {
+                // Turntable (9) <-> Turntable (9): aligned, within tol
+                if abs_dot > 0.85 && dist < tol {
+                    ok = true
+                    out_jt = 6.0
+                    out_p0 = if param_a != 0.0 { param_a } else { param_b }
+                    out_p1 = 25.0
+                }
+            } else if ta == 10 && tb == 10 {
+                // BarClip (10) <-> BarClip (10): within tol
+                if dist < tol {
+                    ok = true
+                    out_jt = 3.0
+                    let lim: f64 = if param_a > 0.0 && param_b > 0.0 {
+                        std.f64.min(param_a, param_b)
+                    } else if param_a > 0.0 {
+                        param_a
+                    } else if param_b > 0.0 {
+                        param_b
+                    } else {
+                        2.356194490192345
+                    }
+                    out_p0 = -lim
+                    out_p1 = lim
+                }
+            }
+
+            if ok {
+                let mo: u64 = matched * MATCH_STRIDE
+                out_matches[mo] = ia.to_f64()
+                out_matches[mo + 1u64] = ib.to_f64()
+                out_matches[mo + 2u64] = out_jt
+                out_matches[mo + 3u64] = out_p0
+                out_matches[mo + 4u64] = out_p1
+                out_matches[mo + 5u64] = out_dist
+                matched += 1u64
+            }
+        }
+    }
+
+    matched.to_u32()
+}
+
+@export("eb_match_ports")
+pub fn eb_match_ports(
+    pose_a: [f64],
+    ports_a: [f64],
+    count_a: u32,
+    pose_b: [f64],
+    ports_b: [f64],
+    count_b: u32,
+    tol: f64,
+    mut out_matches: [f64],
+) -> u32 {
+    match_ports_impl(pose_a, ports_a, count_a, pose_b, ports_b, count_b, tol, mut out_matches)
+}

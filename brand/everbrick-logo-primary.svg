@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 200" width="760" height="200" role="img" aria-labelledby="ebPrimaryTitle ebPrimaryDesc">
+  <title id="ebPrimaryTitle">EVERBRICK Primary Logo Lockup</title>
+  <desc id="ebPrimaryDesc">Full horizontal EVERBRICK logo lockup for light backgrounds with isometric studded brick emblem, bold geometric wordmark, four-color brick spectrum bar, and Build Break Fly tagline.</desc>
+  <defs>
+    <linearGradient id="ebpTop" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#FFE885"/>
+      <stop offset="55%" stop-color="#F7C92A"/>
+      <stop offset="100%" stop-color="#EAB308"/>
+    </linearGradient>
+    <linearGradient id="ebpLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F2BD1A"/>
+      <stop offset="100%" stop-color="#CE9206"/>
+    </linearGradient>
+    <linearGradient id="ebpRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#DF9E0A"/>
+      <stop offset="100%" stop-color="#B57804"/>
+    </linearGradient>
+    <linearGradient id="ebpStudSide" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#D99808"/>
+      <stop offset="35%" stop-color="#FFE47A"/>
+      <stop offset="100%" stop-color="#BA7E05"/>
+    </linearGradient>
+    <linearGradient id="ebpStudTop" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#FFF5B8"/>
+      <stop offset="100%" stop-color="#EAB308"/>
+    </linearGradient>
+    <linearGradient id="ebpOrbit" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1D63ED"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#189A5B"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Isometric Emblem (scaled cleanly into left slot) -->
+  <g transform="translate(8, 10) scale(0.70)">
+    <g transform="rotate(-17 128 134)">
+      <path d="M 22 134 A 106 34 0 0 1 234 134" fill="none" stroke="#1D63ED" stroke-width="8" stroke-linecap="round" opacity="0.45"/>
+    </g>
+    <g stroke="#091124" stroke-width="3.2" stroke-linejoin="round">
+      <polygon points="64,170 128,207 128,220 64,183" fill="#1D63ED"/>
+      <polygon points="128,207 192,170 192,183 128,220" fill="#163E9E"/>
+      <polygon points="64,108 128,145 128,207 64,170" fill="url(#ebpLeft)"/>
+      <polygon points="128,145 192,108 192,170 128,207" fill="url(#ebpRight)"/>
+      <polygon points="128,71 192,108 128,145 64,108" fill="url(#ebpTop)"/>
+    </g>
+    <polyline points="67,108 128,73.5 189,108" fill="none" stroke="#FFF9D6" stroke-width="2.4" stroke-linecap="round"/>
+    <!-- 4 Studs -->
+    <g stroke="#091124" stroke-width="2.6" stroke-linejoin="round">
+      <path d="M 112.5 78 L 112.5 90 A 15.5 9 0 0 0 143.5 90 L 143.5 78 Z" fill="url(#ebpStudSide)"/>
+      <ellipse cx="128" cy="78" rx="15.5" ry="9" fill="url(#ebpStudTop)"/>
+      <path d="M 80.5 96 L 80.5 108 A 15.5 9 0 0 0 111.5 108 L 111.5 96 Z" fill="url(#ebpStudSide)"/>
+      <ellipse cx="96" cy="96" rx="15.5" ry="9" fill="url(#ebpStudTop)"/>
+      <path d="M 144.5 96 L 144.5 108 A 15.5 9 0 0 0 175.5 108 L 175.5 96 Z" fill="url(#ebpStudSide)"/>
+      <ellipse cx="160" cy="96" rx="15.5" ry="9" fill="url(#ebpStudTop)"/>
+      <path d="M 112.5 114 L 112.5 126 A 15.5 9 0 0 0 143.5 126 L 143.5 114 Z" fill="url(#ebpStudSide)"/>
+      <ellipse cx="128" cy="114" rx="15.5" ry="9" fill="url(#ebpStudTop)"/>
+    </g>
+    <g transform="rotate(-17 128 134)">
+      <path d="M 234 134 A 106 34 0 0 1 22 134" fill="none" stroke="#091124" stroke-width="13" stroke-linecap="round"/>
+      <path d="M 234 134 A 106 34 0 0 1 22 134" fill="none" stroke="url(#ebpOrbit)" stroke-width="8" stroke-linecap="round"/>
+      <circle cx="215" cy="146" r="9.5" fill="#E32929" stroke="#091124" stroke-width="2.8"/>
+      <circle cx="44" cy="115" r="5.5" fill="#189A5B" stroke="#091124" stroke-width="2.2"/>
+    </g>
+  </g>
+
+  <!-- Wordmark + Spectrum Bar + Submark -->
+  <g transform="translate(206, 0)">
+    <text x="0" y="110" font-family="'Space Grotesk', 'Outfit', 'Avenir Next', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="82" font-weight="800" letter-spacing="-2.5" fill="#091124">EVER<tspan fill="#1D63ED">BRICK</tspan></text>
+
+    <!-- Tactile 4-brick spectrum bar -->
+    <rect x="2" y="124" width="112" height="7" rx="3.5" fill="#F7C92A"/>
+    <rect x="120" y="124" width="76" height="7" rx="3.5" fill="#1D63ED"/>
+    <rect x="202" y="124" width="52" height="7" rx="3.5" fill="#E32929"/>
+    <rect x="260" y="124" width="44" height="7" rx="3.5" fill="#189A5B"/>
+
+    <!-- Submark -->
+    <text x="3" y="158" font-family="'Space Grotesk', 'Outfit', 'Avenir Next', system-ui, sans-serif" font-size="18.5" font-weight="700" letter-spacing="6.2" fill="#334155">BUILD · BREAK · FLY</text>
+  </g>
+</svg>

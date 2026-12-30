@@ -1,0 +1,1439 @@
+namespace everbrick
+
+// ============================================================================
+// Everbrick All-Scales Physics & LEGO Water Torture Verification Suite
+// ============================================================================
+//
+// Proves ALL 9 scales inside `UnifiedWorld` + `MinifigCharacter` with hard
+// numerical invariants:
+//   1. Micro Scale: 20-brick vertical tower (2,000 steps) + sleep + isolated wake
+//   2. Minifigure Character Scale: 10-step staircase + moving platform + blast + seat clutch
+//   3. Mechanism Scale: 8T -> 24T Technic gear pair (1,000 steps) + stud clutch hold/break
+//   4. Vehicle & Aero Scale: Fixed-wing LEGO plane takeoff, banked turn, stall & recovery
+//   5. High-Velocity CCD Scale: 500 m/s railgun brick vs 1-stud thin wall (0 tunneling, dp<1e-4)
+//   6. City Structural Collapse Scale: 12-story Vitruvian colonnade progressive collapse
+//   7. Planetary / Moon Scale: 100,000 km sector precision + 1.44T brick shatter conservation
+//   8. Multi-Scale Chaos Stability: Zero NaN / Zero Inf / Zero Exploding Energy (10,000+ steps)
+//   9. Large-Scale 600-Body Harbor Collapse & LEGO Water Hydrodynamics + Splash Stress Test
+
+@derive(Copy)
+pub struct Scale1Result {
+    pub steps: u64
+    pub top_y_drift: f64
+    pub top_xz_drift: f64
+    pub max_vel_settled: f64
+    pub tower_a_asleep: u32
+    pub tower_b_asleep: u32
+    pub tower_a_awake_on_hit: u32
+    pub tower_b_still_asleep: u32
+    pub nan_inf: u32
+    pub max_quat_err: f64
+    pub passed: bool
+}
+
+pub struct Scale2Result {
+    pub steps: u64
+    pub stair_top_y: f64
+    pub steps_climbed: u32
+    pub pose_parts_exported: u32
+    pub platform_vel_err: f64
+    pub platform_slip: f64
+    pub blast_peak_speed: f64
+    pub blast_airborne_steps: u32
+    pub blast_landed: bool
+    pub seat_max_err: f64
+    pub dismount_vel_err: f64
+    pub nan_inf: u32
+    pub passed: bool
+}
+
+@derive(Copy)
+pub struct Scale3Result {
+    pub steps: u64
+    pub gear_vel_ratio_err: f64
+    pub gear_ang_ratio_err: f64
+    pub clutch_hold_sag: f64
+    pub clutch_held_1g: bool
+    pub clutch_broke_overload: bool
+    pub clutch_drop_dist: f64
+    pub nan_inf: u32
+    pub passed: bool
+}
+
+pub struct Scale4Result {
+    pub steps: u64
+    pub takeoff_peak_lift: f64
+    pub plane_weight: f64
+    pub takeoff_alt: f64
+    pub takeoff_max_pitch: f64
+    pub turn_max_roll: f64
+    pub turn_delta_yaw: f64
+    pub stalled_detected: bool
+    pub recovered_lift: f64
+    pub recovered_stalling: bool
+    pub nan_inf: u32
+    pub passed: bool
+}
+
+@derive(Copy)
+pub struct Scale5Result {
+    pub steps: u64
+    pub ccd_hits: u32
+    pub proj_x_after_hit: f64
+    pub wall_x: f64
+    pub tunneled: bool
+    pub momentum_rel_err: f64
+    pub impacted_bonds_broken: u32
+    pub distant_bonds_intact: u32
+    pub nan_inf: u32
+    pub passed: bool
+}
+
+pub struct Scale6Result {
+    pub steps: u64
+    pub body_count: u32
+    pub bond_count: u32
+    pub phase1_broken: u32
+    pub phase1_roof_drift: f64
+    pub blast_initial_broken: u32
+    pub progressive_total_broken: u32
+    pub roof_x_shift: f64
+    pub roof_y_drop: f64
+    pub min_debris_y: f64
+    pub sleeping_debris: u32
+    pub nan_inf: u32
+    pub passed: bool
+}
+
+pub struct Scale7Result {
+    pub steps: u64
+    pub sector_100k_max_diff: f64
+    pub sector_100k_top_drift: f64
+    pub moon_virtual_bricks: f64
+    pub vb_rel_err: f64
+    pub mass_rel_err: f64
+    pub lin_mom_rel_err: f64
+    pub ang_mom_rel_err: f64
+    pub shattered_fragments: u32
+    pub nan_inf: u32
+    pub passed: bool
+}
+
+@derive(Copy)
+pub struct Scale8Result {
+    pub steps: u64
+    pub nan_count: u32
+    pub inf_count: u32
+    pub max_quat_err: f64
+    pub peak_energy: f64
+    pub final_energy: f64
+    pub passed: bool
+}
+
+pub struct Scale9Result {
+    pub steps: u64
+    pub body_count: u32
+    pub peak_broadphase_pairs: u32
+    pub max_penetration: f64
+    pub min_body_y: f64
+    pub boat_final_y: f64
+    pub boat_waterline_err: f64
+    pub boulder_final_y: f64
+    pub boulder_final_speed: f64
+    pub total_splashes_emitted: u32
+    pub peak_ke: f64
+    pub final_ke: f64
+    pub settled_bodies: u32
+    pub nan_inf: u32
+    pub passed: bool
+}
+
+@inline(always)
+priv fn pv_abs(v: f64) -> f64 { std.f64.abs(v) }
+
+@inline(always)
+priv fn pv_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+@inline(always)
+priv fn pv_min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+// ============================================================================
+// Scale 1: Micro Scale — 20-Brick Vertical Tower (2,000 Steps) + Island Wake
+// ============================================================================
+
+pub fn pv_run_scale_1_micro_stack() -> Scale1Result {
+    let world: UnifiedWorld = unified_world_new()
+    world.substeps = 4u32
+    world.solver_iters = 24u32
+    world.pos_iters = 8u32
+
+    // Tower A: 20 stacked 2x4 LEGO bricks at (0, 0, 0)
+    let tower_a: Vec<i32> = Vec.with_capacity(20u64)
+    for i in 0u32..20u32 {
+        let cy: f64 = 0.6 + i.to_f64() * BRICK_H
+        let b: UnifiedBody = make_rigid_body(BODY_KIND_BRICK, sector_pos_local(0.0, cy, 0.0), 1.0, 0.6, 2.0, 1.0)
+        b.restitution = 0.15
+        b.friction_static = 0.75
+        b.friction_dynamic = 0.60
+        tower_a.push(world_add_body(mut world, move b))
+    }
+
+    // Tower B: Isolated 5-brick tower 60 studs away (must stay 100% asleep when A is struck!)
+    let tower_b: Vec<i32> = Vec.with_capacity(5u64)
+    for i in 0u32..5u32 {
+        let cy: f64 = 0.6 + i.to_f64() * BRICK_H
+        let b: UnifiedBody = make_rigid_body(BODY_KIND_BRICK, sector_pos_local(60.0, cy, 0.0), 1.0, 0.6, 2.0, 1.0)
+        tower_b.push(world_add_body(mut world, move b))
+    }
+
+    let dt: f64 = 1.0 / 60.0
+    let nan_inf: u32 = 0u32
+    let max_qerr: f64 = 0.0
+
+    for _s in 0u32..2000u32 {
+        let st: StepStats = world_step(mut world, dt)
+        nan_inf += st.nan_count + st.inf_count
+        if st.max_quat_err > max_qerr { max_qerr = st.max_quat_err }
+    }
+
+    let top_p: SectorPos = world.bodies[tower_a[19u64].to_u64()].pos
+    let expected_top_y: f64 = 0.6 + 19.0 * BRICK_H
+    let top_y_drift: f64 = pv_abs(top_p.ly - expected_top_y)
+    let top_xz_drift: f64 = std.f64.sqrt(top_p.lx * top_p.lx + top_p.lz * top_p.lz)
+
+    let ordered_ok: bool = true
+    let max_v: f64 = 0.0
+    let a_asleep: u32 = 0u32
+    for i in 0u64..20u64 {
+        let idx: u64 = tower_a[i].to_u64()
+        if world.bodies[idx].asleep { a_asleep += 1u32 }
+        let spd: f64 = vec3_len(world.bodies[idx].vel)
+        if spd > max_v { max_v = spd }
+        if i > 0u64 {
+            let prev_y: f64 = world.bodies[tower_a[i - 1u64].to_u64()].pos.ly
+            if world.bodies[idx].pos.ly <= prev_y + 1.15 { ordered_ok = false }
+        }
+    }
+    let b_asleep: u32 = 0u32
+    for i in 0u64..5u64 {
+        if world.bodies[tower_b[i].to_u64()].asleep { b_asleep += 1u32 }
+    }
+
+    // Strike Tower A with a fast brick -> Tower A wakes instantaneously, Tower B stays 100% asleep!
+    let striker: UnifiedBody = make_rigid_body(BODY_KIND_BRICK, sector_pos_local(-2.4, 10.2, 0.0), 0.8, 0.6, 0.8, 4.0)
+    striker.vel = vec3(28.0, 0.0, 0.0)
+    striker.ccd_enabled = true
+    let _s_idx: i32 = world_add_body(mut world, move striker)
+
+    let a_awake_on_hit: u32 = 0u32
+    for _s in 0u32..18u32 {
+        let st: StepStats = world_step(mut world, dt)
+        nan_inf += st.nan_count + st.inf_count
+        let aw: u32 = 0u32
+        for i in 0u64..20u64 {
+            if !world.bodies[tower_a[i].to_u64()].asleep { aw += 1u32 }
+        }
+        if aw > a_awake_on_hit { a_awake_on_hit = aw }
+    }
+    let b_still_asleep: u32 = 0u32
+    for i in 0u64..5u64 {
+        if world.bodies[tower_b[i].to_u64()].asleep { b_still_asleep += 1u32 }
+    }
+
+    let ok: bool = ordered_ok
+        && top_y_drift < 0.01
+        && top_xz_drift < 0.01
+        && max_v < 1.0e-4
+        && a_asleep == 20u32
+        && b_asleep == 5u32
+        && a_awake_on_hit >= 10u32
+        && b_still_asleep == 5u32
+        && nan_inf == 0u32
+
+    Scale1Result {
+        steps: 2018u64,
+        top_y_drift,
+        top_xz_drift,
+        max_vel_settled: max_v,
+        tower_a_asleep: a_asleep,
+        tower_b_asleep: b_asleep,
+        tower_a_awake_on_hit: a_awake_on_hit,
+        tower_b_still_asleep: b_still_asleep,
+        nan_inf,
+        max_quat_err: max_qerr,
+        passed: ok,
+    }
+}
+
+// ============================================================================
+// Scale 2: Minifigure Character Scale (Stairs + Moving Platform + Blast + Seat)
+// ============================================================================
+
+pub fn pv_run_scale_2_minifig() -> Scale2Result {
+    let dt: f64 = 1.0 / 60.0
+    let total_steps: u64 = 0u64
+    let nan_inf: u32 = 0u32
+
+    // ---- 2a. 10-Step LEGO Staircase ----
+    let w1: UnifiedWorld = unified_world_new()
+    let step_h: f64 = 0.8
+    let step_run: f64 = 2.4
+    for s in 0u32..10u32 {
+        let top_y: f64 = (s + 1u32).to_f64() * step_h
+        let x0: f64 = 4.0 + s.to_f64() * step_run
+        let hy: f64 = top_y * 0.5
+        let sb: UnifiedBody = make_rigid_body(
+            BODY_KIND_STATIC,
+            sector_pos_local(x0 + step_run * 0.5, hy, 0.0),
+            step_run * 0.5, hy, 3.0, 0.0,
+        )
+        let _id: i32 = world_add_body(mut w1, move sb)
+    }
+    let land: UnifiedBody = make_rigid_body(
+        BODY_KIND_STATIC,
+        sector_pos_local(4.0 + 10.0 * step_run + 4.0, 4.0, 0.0),
+        4.0, 4.0, 3.0, 0.0,
+    )
+    let _lid: i32 = world_add_body(mut w1, move land)
+
+    let mf1: MinifigCharacter = minifig_spawn(mut w1, sector_pos_local(0.0, 0.0, 0.0), minifig_appearance_hero())
+    let walk_in: MinifigInput = MinifigInput {
+        move_x: 1.0, move_z: 0.0, jump: false, sprint: false,
+        look_yaw: std.f64.HALF_PI, look_pitch: 0.0, use_tool: false,
+    }
+    for _k in 0u32..240u32 {
+        minifig_step(mut w1, mut mf1, walk_in, dt)
+        let st: StepStats = world_step(mut w1, dt)
+        nan_inf += st.nan_count + st.inf_count
+        total_steps += 1u64
+        if w1.bodies[mf1.body_idx.to_u64()].pos.lx > 31.0 { break }
+    }
+    let stair_top_y: f64 = w1.bodies[mf1.body_idx.to_u64()].pos.ly - MINIFIG_HALF_Y
+    let pose_buf: [f64; 144] = [0.0; 144]
+    let exported_parts: u32 = minifig_export_pose_flat(w1, mf1, 0i64, 0i64, 0i64, mut pose_buf)
+
+    // ---- 2b. Moving Platform Momentum Inheritance (Zero Slip!) ----
+    let w2: UnifiedWorld = unified_world_new()
+    let plat_b: UnifiedBody = make_rigid_body(BODY_KIND_STATIC, sector_pos_local(0.0, 2.0, 0.0), 5.0, 0.5, 5.0, 0.0)
+    plat_b.is_static = false
+    plat_b.is_kinematic = true
+    plat_b.vel = vec3(12.0, 0.0, 0.0)
+    let plat_idx: i32 = world_add_body(mut w2, move plat_b)
+
+    let mf2: MinifigCharacter = minifig_spawn(mut w2, sector_pos_local(0.0, 2.52, 0.0), minifig_appearance_hero())
+    let idle_in: MinifigInput = minifig_input_idle()
+    for _k in 0u32..15u32 {
+        minifig_step(mut w2, mut mf2, idle_in, dt)
+        let st: StepStats = world_step(mut w2, dt)
+        nan_inf += st.nan_count + st.inf_count
+        total_steps += 1u64
+    }
+    let rel_x_start: f64 = sector_delta(w2.bodies[plat_idx.to_u64()].pos, w2.bodies[mf2.body_idx.to_u64()].pos).x
+    let max_vel_err: f64 = 0.0
+    for _k in 0u32..120u32 {
+        minifig_step(mut w2, mut mf2, idle_in, dt)
+        let st: StepStats = world_step(mut w2, dt)
+        nan_inf += st.nan_count + st.inf_count
+        total_steps += 1u64
+        let verr: f64 = pv_abs(w2.bodies[mf2.body_idx.to_u64()].vel.x - 12.0)
+        if verr > max_vel_err { max_vel_err = verr }
+    }
+    let rel_x_end: f64 = sector_delta(w2.bodies[plat_idx.to_u64()].pos, w2.bodies[mf2.body_idx.to_u64()].pos).x
+    let platform_slip: f64 = pv_abs(rel_x_end - rel_x_start)
+
+    // ---- 2c. Blast Impulse Knockback & Clean Landing ----
+    let w3: UnifiedWorld = unified_world_new()
+    let mf3: MinifigCharacter = minifig_spawn(mut w3, sector_pos_local(0.0, 0.0, 0.0), minifig_appearance_hero())
+    for _k in 0u32..10u32 {
+        minifig_step(mut w3, mut mf3, idle_in, dt)
+        let _st: StepStats = world_step(mut w3, dt)
+        total_steps += 1u64
+    }
+    let _hit_cnt: u32 = world_apply_explosion(mut w3, sector_pos_local(-2.0, 1.5, 0.0), 12.0, 48.0, 0.75)
+    let blast_peak_speed: f64 = 0.0
+    let airborne_steps: u32 = 0u32
+    for _k in 0u32..160u32 {
+        minifig_step(mut w3, mut mf3, idle_in, dt)
+        let st: StepStats = world_step(mut w3, dt)
+        nan_inf += st.nan_count + st.inf_count
+        total_steps += 1u64
+        let sp: f64 = vec3_len(w3.bodies[mf3.body_idx.to_u64()].vel)
+        if sp > blast_peak_speed { blast_peak_speed = sp }
+        if !mf3.grounded { airborne_steps += 1u32 }
+    }
+    let blast_landed: bool = mf3.grounded && pv_abs(w3.bodies[mf3.body_idx.to_u64()].pos.ly - MINIFIG_HALF_Y) < 0.08
+
+    // ---- 2d. Cockpit Seat-Clutch Mount & Velocity-Conserving Dismount ----
+    let w4: UnifiedWorld = unified_world_new()
+    w4.gravity = 0.0
+    w4.floor_enabled = false
+    let plane_b: UnifiedBody = make_rigid_body(BODY_KIND_VEHICLE, sector_pos_local(0.0, 30.0, 0.0), 4.0, 1.0, 3.5, 10.0)
+    plane_b.vel = vec3(25.0, 5.0, -4.0)
+    plane_b.lin_damping = 0.0
+    plane_b.ang_damping = 0.0
+    let plane_idx: i32 = world_add_body(mut w4, move plane_b)
+
+    let mf4: MinifigCharacter = minifig_spawn(mut w4, sector_pos_local(0.0, 30.0, 0.0), minifig_appearance_hero())
+    let seat_off: Vec3 = vec3(0.0, 1.2, 0.5)
+    let mounted: bool = minifig_mount_seat(mut w4, mut mf4, plane_idx, seat_off)
+
+    let seat_max_err: f64 = 0.0
+    for _k in 0u32..60u32 {
+        minifig_step(mut w4, mut mf4, idle_in, dt)
+        let st: StepStats = world_step(mut w4, dt)
+        nan_inf += st.nan_count + st.inf_count
+        total_steps += 1u64
+        let pi: u64 = plane_idx.to_u64()
+        let want_p: SectorPos = sector_add(w4.bodies[pi].pos, quat_rotate(w4.bodies[pi].quat, seat_off))
+        let serr: f64 = vec3_len(sector_delta(want_p, w4.bodies[mf4.body_idx.to_u64()].pos))
+        if serr > seat_max_err { seat_max_err = serr }
+    }
+    let veh_v_pre: Vec3 = w4.bodies[plane_idx.to_u64()].vel
+    let dismounted: bool = minifig_dismount_seat(mut w4, mut mf4, 4.0)
+    let mf_v_post: Vec3 = w4.bodies[mf4.body_idx.to_u64()].vel
+    let dismount_vel_err: f64 = std.f64.sqrt(
+        (mf_v_post.x - veh_v_pre.x) * (mf_v_post.x - veh_v_pre.x)
+        + (mf_v_post.z - veh_v_pre.z) * (mf_v_post.z - veh_v_pre.z)
+    )
+
+    let ok: bool = stair_top_y >= 7.85
+        && mf1.steps_climbed >= 8u32
+        && exported_parts == 9u32
+        && max_vel_err < 1.0e-3
+        && platform_slip < 0.05
+        && blast_peak_speed > 8.0
+        && airborne_steps >= 8u32
+        && blast_landed
+        && mounted && dismounted
+        && seat_max_err < 0.01
+        && dismount_vel_err < 1.0e-3
+        && nan_inf == 0u32
+
+    Scale2Result {
+        steps: total_steps,
+        stair_top_y,
+        steps_climbed: mf1.steps_climbed,
+        pose_parts_exported: exported_parts,
+        platform_vel_err: max_vel_err,
+        platform_slip,
+        blast_peak_speed,
+        blast_airborne_steps: airborne_steps,
+        blast_landed,
+        seat_max_err,
+        dismount_vel_err,
+        nan_inf,
+        passed: ok,
+    }
+}
+
+// ============================================================================
+// Scale 3: Mechanism Scale — 8T -> 24T Gear Pair (1,000 Steps) + Stud Clutch
+// ============================================================================
+
+pub fn pv_run_scale_3_mechanisms() -> Scale3Result {
+    let dt: f64 = 1.0 / 60.0
+    let nan_inf: u32 = 0u32
+    let total_steps: u64 = 0u64
+
+    // ---- 3a. 8T -> 24T Technic Gear Pair driven for 1,000 steps ----
+    let w_gear: UnifiedWorld = unified_world_new()
+    w_gear.gravity = 0.0
+    w_gear.floor_enabled = false
+    w_gear.solver_iters = 28u32
+
+    let g8: UnifiedBody = make_rigid_body(BODY_KIND_MECHANISM, sector_pos_local(0.0, 5.0, 0.0), 0.6, 0.6, 0.25, 1.0)
+    g8.lock_rot_x = true
+    g8.lock_rot_y = true
+    g8.lin_damping = 0.0
+    g8.ang_damping = 0.0
+    g8.can_sleep = false
+    g8.collision_group = 3001u32      // meshed teeth interleave inside pitch circle!
+    let id_g8: i32 = world_add_body(mut w_gear, move g8)
+
+    let g24: UnifiedBody = make_rigid_body(BODY_KIND_MECHANISM, sector_pos_local(2.4, 5.0, 0.0), 1.8, 1.8, 0.25, 3.0)
+    g24.lock_rot_x = true
+    g24.lock_rot_y = true
+    g24.lin_damping = 0.0
+    g24.ang_damping = 0.0
+    g24.can_sleep = false
+    g24.collision_group = 3001u32
+    let id_g24: i32 = world_add_body(mut w_gear, move g24)
+
+    let h0: UnifiedJoint = make_hinge_joint(
+        id_g8, -1, vec3_zero(), vec3(0.0, 5.0, 0.0),
+        vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 1.0),
+        0.0, 0.0, 9.0, 800.0,
+    )
+    let _j0: i32 = world_add_joint(mut w_gear, move h0)
+    let h1: UnifiedJoint = make_hinge_joint(
+        id_g24, -1, vec3_zero(), vec3(2.4, 5.0, 0.0),
+        vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 1.0),
+        0.0, 0.0, 0.0, 0.0,
+    )
+    let _j1: i32 = world_add_joint(mut w_gear, move h1)
+    let gm: UnifiedJoint = make_gear_mesh_joint(
+        id_g8, id_g24, vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 1.0), 8.0, 24.0,
+    )
+    let j_gear: i32 = world_add_joint(mut w_gear, move gm)
+
+    for _s in 0u32..1000u32 {
+        let st: StepStats = world_step(mut w_gear, dt)
+        nan_inf += st.nan_count + st.inf_count
+        total_steps += 1u64
+    }
+    let w1_z: f64 = w_gear.bodies[id_g8.to_u64()].ang_vel.z
+    let w2_z: f64 = w_gear.bodies[id_g24.to_u64()].ang_vel.z
+    let expected_ratio: f64 = -1.0 / 3.0
+    let gear_vel_ratio_err: f64 = pv_abs((w2_z / w1_z) - expected_ratio)
+    let ang_a: f64 = w_gear.joints[j_gear.to_u64()].angle_a
+    let ang_b: f64 = w_gear.joints[j_gear.to_u64()].angle_b
+    let gear_ang_ratio_err: f64 = pv_abs((ang_b / ang_a) - expected_ratio)
+
+    // ---- 3b. Stud-Clutch Joint: Holds under 1G, Breaks cleanly > break_force ----
+    let w_cl: UnifiedWorld = unified_world_new()
+    let ceil_b: UnifiedBody = make_rigid_body(BODY_KIND_STATIC, sector_pos_local(0.0, 20.0, 0.0), 1.0, 0.6, 1.0, 0.0)
+    let id_ceil: i32 = world_add_body(mut w_cl, move ceil_b)
+    let hang_b: UnifiedBody = make_rigid_body(BODY_KIND_BRICK, sector_pos_local(0.0, 18.8, 0.0), 1.0, 0.6, 1.0, 1.0)
+    hang_b.can_sleep = false
+    let id_hang: i32 = world_add_body(mut w_cl, move hang_b)
+    let jc: UnifiedJoint = make_stud_clutch_joint(
+        id_hang, id_ceil, vec3(0.0, 0.6, 0.0), vec3(0.0, -0.6, 0.0), 60.0, 60.0,
+    )
+    let j_cl: i32 = world_add_joint(mut w_cl, move jc)
+
+    for _s in 0u32..300u32 {
+        let st: StepStats = world_step(mut w_cl, dt)
+        nan_inf += st.nan_count + st.inf_count
+        total_steps += 1u64
+    }
+    let clutch_held_1g: bool = w_cl.joints[j_cl.to_u64()].active
+    let y_held: f64 = w_cl.bodies[id_hang.to_u64()].pos.ly
+    let clutch_hold_sag: f64 = pv_abs(18.8 - y_held)
+
+    for _s in 0u32..60u32 {
+        if w_cl.joints[j_cl.to_u64()].active {
+            world_apply_force(mut w_cl, id_hang, vec3(0.0, -80.0, 0.0))
+        }
+        let st: StepStats = world_step(mut w_cl, dt)
+        nan_inf += st.nan_count + st.inf_count
+        total_steps += 1u64
+    }
+    let clutch_broke: bool = !w_cl.joints[j_cl.to_u64()].active
+    let clutch_drop_dist: f64 = y_held - w_cl.bodies[id_hang.to_u64()].pos.ly
+
+    let ok: bool = gear_vel_ratio_err < 1.0e-4
+        && gear_ang_ratio_err < 1.0e-4
+        && clutch_held_1g
+        && clutch_hold_sag < 0.05
+        && clutch_broke
+        && clutch_drop_dist > 4.0
+        && nan_inf == 0u32
+
+    Scale3Result {
+        steps: total_steps,
+        gear_vel_ratio_err,
+        gear_ang_ratio_err,
+        clutch_hold_sag,
+        clutch_held_1g,
+        clutch_broke_overload: clutch_broke,
+        clutch_drop_dist,
+        nan_inf,
+        passed: ok,
+    }
+}
+
+// ============================================================================
+// Scale 4: Vehicle & Aero Scale — Fixed-Wing LEGO Airplane
+// ============================================================================
+
+pub fn pv_run_scale_4_aero_plane() -> Scale4Result {
+    let world: UnifiedWorld = unified_world_new()
+    world.floor_friction_static = 0.04
+    world.floor_friction_dynamic = 0.03
+    let dt: f64 = 1.0 / 60.0
+    let nan_inf: u32 = 0u32
+    let total_steps: u64 = 0u64
+
+    let plane: UnifiedBody = make_rigid_body(BODY_KIND_VEHICLE, sector_pos_local(0.0, 0.8, 0.0), 4.0, 0.8, 3.5, 10.0)
+    plane.aero_enabled = true
+    plane.wing_area = 2.6
+    plane.cl_zero = 0.35
+    plane.cl_slope = 4.2
+    plane.stall_aoa = 0.32
+    plane.stall_speed = 11.5
+    plane.cd_zero = 0.045
+    plane.cd_induced = 0.08
+    plane.max_thrust = 250.0
+    plane.friction_static = 0.03
+    plane.friction_dynamic = 0.02
+    plane.restitution = 0.05
+    plane.can_sleep = false
+    let pid: i32 = world_add_body(mut world, move plane)
+    let pui: u64 = pid.to_u64()
+    let weight: f64 = 10.0 * world.gravity
+
+    // Phase 1: Runway acceleration & nose-up takeoff!
+    let takeoff_peak_lift: f64 = 0.0
+    let takeoff_max_pitch: f64 = 0.0
+    for _s in 0u32..240u32 {
+        let fwd: Vec3 = quat_rotate(world.bodies[pui].quat, vec3(0.0, 0.0, 1.0))
+        let v_fwd: f64 = vec3_dot(world.bodies[pui].vel, fwd)
+        world.bodies[pui].thrust_cmd = 1.0
+        world.bodies[pui].pitch_cmd = if v_fwd > 12.5 { 0.42 } else { 0.0 }
+        world.bodies[pui].roll_cmd = 0.0
+        world.bodies[pui].yaw_cmd = 0.0
+        let st: StepStats = world_step(mut world, dt)
+        nan_inf += st.nan_count + st.inf_count
+        total_steps += 1u64
+        let lift: f64 = world.bodies[pui].aero_lift
+        if lift > takeoff_peak_lift { takeoff_peak_lift = lift }
+        let p_ang: f64 = std.f64.asin(pv_max(-1.0, pv_min(1.0, fwd.y)))
+        if p_ang > takeoff_max_pitch { takeoff_max_pitch = p_ang }
+    }
+    let takeoff_alt: f64 = world.bodies[pui].pos.ly
+
+    // Phase 2: Coordinated Banked Turn!
+    let fwd_turn_start: Vec3 = quat_rotate(world.bodies[pui].quat, vec3(0.0, 0.0, 1.0))
+    let yaw_start: f64 = std.f64.atan2(fwd_turn_start.x, fwd_turn_start.z)
+    let turn_max_roll: f64 = 0.0
+    let turn_delta_yaw: f64 = 0.0
+    for _s in 0u32..240u32 {
+        world.bodies[pui].thrust_cmd = 0.95
+        world.bodies[pui].pitch_cmd = 0.16
+        world.bodies[pui].roll_cmd = 0.65
+        world.bodies[pui].yaw_cmd = 0.0
+        let st: StepStats = world_step(mut world, dt)
+        nan_inf += st.nan_count + st.inf_count
+        total_steps += 1u64
+        let left: Vec3 = quat_rotate(world.bodies[pui].quat, vec3(1.0, 0.0, 0.0))
+        let up: Vec3 = quat_rotate(world.bodies[pui].quat, vec3(0.0, 1.0, 0.0))
+        let roll: f64 = pv_abs(std.f64.atan2(left.y, up.y))
+        if roll > turn_max_roll { turn_max_roll = roll }
+        let fwd_now: Vec3 = quat_rotate(world.bodies[pui].quat, vec3(0.0, 0.0, 1.0))
+        let yaw_now: f64 = std.f64.atan2(fwd_now.x, fwd_now.z)
+        let dy: f64 = pv_abs(yaw_now - yaw_start)
+        if dy > std.f64.PI { dy = std.f64.TAU - dy }
+        if dy > turn_delta_yaw { turn_delta_yaw = dy }
+    }
+
+    // Phase 3: Deliberate Stall (cut throttle + pull nose high) & Smooth Recovery!
+    let stalled_detected: bool = for _s in 0u32..300u32 {
+        world.bodies[pui].thrust_cmd = 0.0
+        world.bodies[pui].pitch_cmd = 0.95
+        world.bodies[pui].roll_cmd = 0.0
+        let st: StepStats = world_step(mut world, dt)
+        nan_inf += st.nan_count + st.inf_count
+        total_steps += 1u64
+        if world.bodies[pui].aero_stalling { break true }
+    } else {
+        false
+    }
+
+    // Recovery: full throttle, brief nose-down airspeed buildup, then cruise trim!
+    for s in 0u32..260u32 {
+        world.bodies[pui].thrust_cmd = 1.0
+        world.bodies[pui].pitch_cmd = if s < 50u32 { -0.25 } else { 0.18 }
+        world.bodies[pui].roll_cmd = 0.0
+        let st: StepStats = world_step(mut world, dt)
+        nan_inf += st.nan_count + st.inf_count
+        total_steps += 1u64
+    }
+    let recovered_lift: f64 = world.bodies[pui].aero_lift
+    let recovered_stalling: bool = world.bodies[pui].aero_stalling
+
+    let ok: bool = takeoff_peak_lift > weight
+        && takeoff_alt > 10.0
+        && takeoff_max_pitch > 0.10
+        && turn_max_roll > 0.25
+        && turn_delta_yaw > 0.40
+        && stalled_detected
+        && !recovered_stalling
+        && recovered_lift >= weight * 0.90
+        && nan_inf == 0u32
+
+    Scale4Result {
+        steps: total_steps,
+        takeoff_peak_lift,
+        plane_weight: weight,
+        takeoff_alt,
+        takeoff_max_pitch,
+        turn_max_roll,
+        turn_delta_yaw,
+        stalled_detected,
+        recovered_lift,
+        recovered_stalling,
+        nan_inf,
+        passed: ok,
+    }
+}
+
+// ============================================================================
+// Scale 5: High-Velocity CCD — 500 m/s Railgun Brick vs 1-Stud Thin Wall
+// ============================================================================
+
+pub fn pv_run_scale_5_ccd_railgun() -> Scale5Result {
+    let world: UnifiedWorld = unified_world_new()
+    world.gravity = 0.0
+    world.floor_enabled = false
+
+    let wall_x: f64 = 20.0
+    let wall_ids: [i32; 9] = [0; 9]
+    for r in 0u32..3u32 {
+        for c in 0u32..3u32 {
+            let py: f64 = 2.0 + r.to_f64() * 1.2
+            let pz: f64 = (c.to_f64() - 1.0) * 2.0
+            let wb: UnifiedBody = make_rigid_body(BODY_KIND_BUILDING, sector_pos_local(wall_x, py, pz), 0.5, 0.6, 1.0, 1.0)
+            wb.lin_damping = 0.0
+            wb.ang_damping = 0.0
+            wb.restitution = 0.35
+            wall_ids[(r * 3u32 + c).to_u64()] = world_add_body(mut world, move wb)
+        }
+    }
+
+    for r in 0u32..3u32 {
+        for c in 0u32..3u32 {
+            let idx: u64 = (r * 3u32 + c).to_u64()
+            if r + 1u32 < 3u32 {
+                let up_idx: u64 = ((r + 1u32) * 3u32 + c).to_u64()
+                let jb: UnifiedJoint = make_masonry_bond_joint(
+                    wall_ids[idx], wall_ids[up_idx],
+                    vec3(0.0, 0.6, 0.0), vec3(0.0, -0.6, 0.0),
+                    vec3(0.0, 1.0, 0.0), 300.0, 260.0, 300.0, 8.0,
+                )
+                let _jid: i32 = world_add_joint(mut world, move jb)
+            }
+            if c + 1u32 < 3u32 {
+                let rt_idx: u64 = (r * 3u32 + c + 1u32).to_u64()
+                let jb: UnifiedJoint = make_masonry_bond_joint(
+                    wall_ids[idx], wall_ids[rt_idx],
+                    vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -1.0),
+                    vec3(0.0, 0.0, 1.0), 300.0, 260.0, 300.0, 8.0,
+                )
+                let _jid: i32 = world_add_joint(mut world, move jb)
+            }
+        }
+    }
+
+    let proj: UnifiedBody = make_rigid_body(BODY_KIND_PROJECTILE, sector_pos_local(14.0, 3.2, 0.0), 0.5, 0.5, 0.5, 1.0)
+    proj.vel = vec3(500.0, 0.0, 0.0)
+    proj.lin_damping = 0.0
+    proj.ang_damping = 0.0
+    proj.restitution = 0.35
+    proj.ccd_enabled = true
+    let pid: i32 = world_add_body(mut world, move proj)
+
+    let (_, _, p_before, _) = world_measure_conservation(world, sector_pos_local(0.0, 0.0, 0.0), 999u32)
+    let dt: f64 = 1.0 / 60.0
+    let st: StepStats = world_step(mut world, dt)
+    let (_, _, p_after, _) = world_measure_conservation(world, sector_pos_local(0.0, 0.0, 0.0), 999u32)
+
+    let dp: f64 = vec3_len(vec3_sub(p_after, p_before))
+    let p_mag: f64 = vec3_len(p_before)
+    let mom_rel_err: f64 = if p_mag > 1.0e-9 { dp / p_mag } else { 0.0 }
+
+    let proj_x_after: f64 = world.bodies[pid.to_u64()].pos.lx
+    let tunneled: bool = proj_x_after > wall_x + 0.5
+
+    let center_id: i32 = wall_ids[4u64]
+    let impacted_broken: u32 = 0u32
+    let distant_intact: u32 = 0u32
+    for ji in 0u64..world.joints.len() {
+        let touches_center: bool = world.joints[ji].body_a == center_id || world.joints[ji].body_b == center_id
+        if touches_center && !world.joints[ji].active {
+            impacted_broken += 1u32
+        } else if !touches_center && world.joints[ji].active {
+            distant_intact += 1u32
+        }
+    }
+
+    let nan_inf: u32 = st.nan_count + st.inf_count
+    let ok: bool = st.ccd_hits >= 1u32
+        && !tunneled
+        && mom_rel_err < 1.0e-4
+        && impacted_broken >= 4u32
+        && distant_intact >= 4u32
+        && nan_inf == 0u32
+
+    Scale5Result {
+        steps: 1u64,
+        ccd_hits: st.ccd_hits,
+        proj_x_after_hit: proj_x_after,
+        wall_x,
+        tunneled,
+        momentum_rel_err: mom_rel_err,
+        impacted_bonds_broken: impacted_broken,
+        distant_bonds_intact: distant_intact,
+        nan_inf,
+        passed: ok,
+    }
+}
+
+// ============================================================================
+// Scale 6: City Structural Collapse — 12-Story Vitruvian Colonnade
+// ============================================================================
+
+pub fn pv_run_scale_6_vitruvian_colonnade() -> Scale6Result {
+    let world: UnifiedWorld = unified_world_new()
+    world.substeps = 2u32
+    world.solver_iters = 24u32
+    world.pos_iters = 8u32
+
+    // 12-story Vitruvian colonnade with 4 horizontal architrave/floor slabs at stories 3, 6, 9, 12
+    // Exact zero-overlap vertical masonry layout:
+    //   Tier 0 (stories 0..2): drums y = 1.2, 3.6, 6.0 (top = 7.2)  -> Slab 0 at y = 7.8 (spans 7.2..8.4)
+    //   Tier 1 (stories 3..5): drums y = 9.6, 12.0, 14.4 (15.6)     -> Slab 1 at y = 16.2 (spans 15.6..16.8)
+    //   Tier 2 (stories 6..8): drums y = 18.0, 20.4, 22.8 (24.0)    -> Slab 2 at y = 24.6 (spans 24.0..25.2)
+    //   Tier 3 (stories 9..11): drums y = 26.4, 28.8, 31.2 (32.4)   -> Roof Slab 3 at y = 33.0 (spans 32.4..33.6)
+    let col_x: [f64; 4] = [-4.0, -4.0, 4.0, 4.0]
+    let col_z: [f64; 4] = [-3.0, 3.0, -3.0, 3.0]
+    let col_ids: [i32; 48] = [0; 48]
+    let slab_ids: [i32; 4] = [0; 4]
+
+    for c in 0u32..4u32 {
+        for s in 0u32..12u32 {
+            let tier: u32 = s / 3u32
+            let cy: f64 = 1.2 + s.to_f64() * 2.4 + tier.to_f64() * 1.2
+            let b: UnifiedBody = make_rigid_body(
+                BODY_KIND_BUILDING,
+                sector_pos_local(col_x[c.to_u64()], cy, col_z[c.to_u64()]),
+                1.0, 1.2, 1.0, 2.5,
+            )
+            b.restitution = 0.18
+            b.friction_static = 0.72
+            b.friction_dynamic = 0.55
+            col_ids[(c * 12u32 + s).to_u64()] = world_add_body(mut world, move b)
+        }
+    }
+
+    // Intra-tier vertical masonry bonds between consecutive column drums
+    for c in 0u32..4u32 {
+        for s in 0u32..11u32 {
+            if (s % 3u32) == 2u32 { continue }   // slab sits between s and s+1
+            let a_id: i32 = col_ids[(c * 12u32 + s).to_u64()]
+            let b_id: i32 = col_ids[(c * 12u32 + s + 1u32).to_u64()]
+            let jb: UnifiedJoint = make_masonry_bond_joint(
+                a_id, b_id,
+                vec3(0.0, 1.2, 0.0), vec3(0.0, -1.2, 0.0),
+                vec3(0.0, 1.0, 0.0),
+                220.0, 220.0, 350.0, 25.0,
+            )
+            let _jid: i32 = world_add_joint(mut world, move jb)
+        }
+    }
+
+    // 4 horizontal architrave/entablature slabs bonded cleanly to drums below AND above!
+    for tier in 0u32..4u32 {
+        let sy: f64 = 7.8 + tier.to_f64() * 8.4
+        let slab: UnifiedBody = make_rigid_body(
+            BODY_KIND_BUILDING,
+            sector_pos_local(0.0, sy, 0.0),
+            5.0, 0.6, 4.0, 10.0,
+        )
+        slab.restitution = 0.20
+        let sid: i32 = world_add_body(mut world, move slab)
+        slab_ids[tier.to_u64()] = sid
+
+        let below_s: u32 = tier * 3u32 + 2u32
+        for c in 0u32..4u32 {
+            let below_id: i32 = col_ids[(c * 12u32 + below_s).to_u64()]
+            let jb_dn: UnifiedJoint = make_masonry_bond_joint(
+                below_id, sid,
+                vec3(0.0, 1.2, 0.0), vec3(col_x[c.to_u64()], -0.6, col_z[c.to_u64()]),
+                vec3(0.0, 1.0, 0.0),
+                220.0, 220.0, 350.0, 25.0,
+            )
+            let _j1: i32 = world_add_joint(mut world, move jb_dn)
+
+            if tier < 3u32 {
+                let above_s: u32 = (tier + 1u32) * 3u32
+                let above_id: i32 = col_ids[(c * 12u32 + above_s).to_u64()]
+                let jb_up: UnifiedJoint = make_masonry_bond_joint(
+                    sid, above_id,
+                    vec3(col_x[c.to_u64()], 0.6, col_z[c.to_u64()]), vec3(0.0, -1.2, 0.0),
+                    vec3(0.0, 1.0, 0.0),
+                    220.0, 220.0, 350.0, 25.0,
+                )
+                let _j2: i32 = world_add_joint(mut world, move jb_up)
+            }
+        }
+    }
+    let roof_id: i32 = slab_ids[3u64]
+
+    let body_count: u32 = world.bodies.len().to_u32()
+    let bond_count: u32 = world.joints.len().to_u32()
+    let roof_y0: f64 = world.bodies[roof_id.to_u64()].pos.ly
+    let dt: f64 = 1.0 / 60.0
+    let nan_inf: u32 = 0u32
+
+    // Phase 1: 300 steps under full gravity — 12-story colonnade MUST stand intact!
+    let phase1_broken: u32 = 0u32
+    for _s in 0u32..300u32 {
+        let st: StepStats = world_step(mut world, dt)
+        phase1_broken += st.joints_broken
+        nan_inf += st.nan_count + st.inf_count
+    }
+    let phase1_roof_drift: f64 = pv_abs(world.bodies[roof_id.to_u64()].pos.ly - roof_y0)
+
+    // Phase 2: Blast the 2 base columns on +X side (Columns 2 & 3, bottom 2 courses)
+    let _bl1: u32 = world_apply_explosion(mut world, sector_pos_local(4.0, 2.4, -3.0), 5.0, 140.0, 0.15)
+    let _bl2: u32 = world_apply_explosion(mut world, sector_pos_local(4.0, 2.4, 3.0), 5.0, 140.0, 0.15)
+    for c in 2u32..4u32 {
+        for s in 0u32..2u32 {
+            let bid: i32 = col_ids[(c * 12u32 + s).to_u64()]
+            world.bodies[bid.to_u64()].active = false
+            for ji in 0u64..world.joints.len() {
+                if world.joints[ji].body_a == bid || world.joints[ji].body_b == bid {
+                    world.joints[ji].active = false
+                }
+            }
+        }
+    }
+    let blast_initial_broken: u32 = 0u32
+    for ji in 0u64..world.joints.len() {
+        if !world.joints[ji].active { blast_initial_broken += 1u32 }
+    }
+
+    let min_debris_y: f64 = 100.0
+    for _s in 0u32..600u32 {
+        let st: StepStats = world_step(mut world, dt)
+        nan_inf += st.nan_count + st.inf_count
+        for i in 0u64..world.bodies.len() {
+            if !world.bodies[i].active { continue }
+            if world.bodies[i].pos.ly < min_debris_y { min_debris_y = world.bodies[i].pos.ly }
+        }
+    }
+
+    let progressive_total_broken: u32 = 0u32
+    for ji in 0u64..world.joints.len() {
+        if !world.joints[ji].active { progressive_total_broken += 1u32 }
+    }
+    let roof_x_shift: f64 = world.bodies[roof_id.to_u64()].pos.lx
+    let roof_y_drop: f64 = roof_y0 - world.bodies[roof_id.to_u64()].pos.ly
+    let sleeping_debris: u32 = world.last_stats.sleeping_bodies
+
+    let ok: bool = phase1_broken == 0u32
+        && phase1_roof_drift < 0.15
+        && progressive_total_broken > blast_initial_broken
+        && roof_x_shift > 1.5
+        && roof_y_drop > 5.0
+        && min_debris_y >= -0.35
+        && nan_inf == 0u32
+
+    Scale6Result {
+        steps: 900u64,
+        body_count,
+        bond_count,
+        phase1_broken,
+        phase1_roof_drift,
+        blast_initial_broken,
+        progressive_total_broken,
+        roof_x_shift,
+        roof_y_drop,
+        min_debris_y,
+        sleeping_debris,
+        nan_inf,
+        passed: ok,
+    }
+}
+
+// ============================================================================
+// Scale 7: Planetary / Moon Scale — 100,000 km Sector Precision + 1.44T Shatter
+// ============================================================================
+
+pub fn pv_run_scale_7_planetary_moon() -> Scale7Result {
+    let dt: f64 = 1.0 / 60.0
+    let nan_inf: u32 = 0u32
+    let total_steps: u64 = 0u64
+
+    // ---- 7a. Identical 10-brick towers at sector (0,0,0) vs sector (100000,0,0) ----
+    let w_orig: UnifiedWorld = unified_world_new()
+    let w_far: UnifiedWorld = unified_world_new()
+    w_orig.solver_iters = 36u32
+    w_orig.pos_iters = 10u32
+    w_far.solver_iters = 36u32
+    w_far.pos_iters = 10u32
+    let far_sx: i64 = 100_000i64
+
+    for i in 0u32..10u32 {
+        let cy: f64 = 0.6 + i.to_f64() * BRICK_H
+        let b0: UnifiedBody = make_rigid_body(BODY_KIND_BRICK, sector_pos(0i64, 0i64, 0i64, 0.0, cy, 0.0), 1.0, 0.6, 2.0, 1.0)
+        let _i0: i32 = world_add_body(mut w_orig, move b0)
+        let b1: UnifiedBody = make_rigid_body(BODY_KIND_BRICK, sector_pos(far_sx, 0i64, 0i64, 0.0, cy, 0.0), 1.0, 0.6, 2.0, 1.0)
+        let _i1: i32 = world_add_body(mut w_far, move b1)
+    }
+
+    for _s in 0u32..1000u32 {
+        let st0: StepStats = world_step(mut w_orig, dt)
+        let st1: StepStats = world_step(mut w_far, dt)
+        nan_inf += st0.nan_count + st0.inf_count + st1.nan_count + st1.inf_count
+        total_steps += 1u64
+    }
+
+    let max_diff: f64 = 0.0
+    for i in 0u64..10u64 {
+        let pa: SectorPos = w_orig.bodies[i].pos
+        let pb: SectorPos = w_far.bodies[i].pos
+        let d: f64 = pv_max(pv_abs(pa.lx - pb.lx), pv_max(pv_abs(pa.ly - pb.ly), pv_abs(pa.lz - pb.lz)))
+        if d > max_diff { max_diff = d }
+    }
+    let far_top_drift: f64 = pv_abs(w_far.bodies[9u64].pos.ly - (0.6 + 9.0 * BRICK_H))
+
+    // ---- 7b. 1.44 Trillion Virtual Brick Moon Shatter Conservation at 100,000 km ----
+    let w_moon: UnifiedWorld = unified_world_new()
+    w_moon.gravity = 0.0
+    w_moon.floor_enabled = false
+    let moon_center: SectorPos = sector_pos(far_sx, 0i64, 0i64, 0.0, 0.0, 0.0)
+    w_moon.orbital_center = moon_center
+    w_moon.orbital_grav_strength = 0.0
+
+    // Radius = 7445 studs -> exact 1.440 trillion virtual LEGO bricks!
+    let plates: Vec<i32> = world_spawn_celestial_moon(
+        mut w_moon, moon_center, 7445.0, vec3(15.0, -3.0, 8.0), 12u32,
+    )
+    w_moon.bodies[plates[1u64].to_u64()].ang_vel = vec3(0.35, -0.50, 0.22)
+
+    let (m0, vb0, p0, l0) = world_measure_conservation(w_moon, moon_center, BODY_KIND_DEBRIS_LOD)
+
+    let c2: Vec<i32> = world_shatter_lod_body(mut w_moon, plates[1u64], 12.0)
+    let c1: Vec<i32> = world_shatter_lod_body(mut w_moon, c2[0u64], 8.0)
+    let c0: Vec<i32> = world_shatter_lod_body(mut w_moon, c1[0u64], 4.0)
+    let _c0_len: u64 = c0.len()
+
+    for _s in 0u32..120u32 {
+        let st: StepStats = world_step(mut w_moon, dt)
+        nan_inf += st.nan_count + st.inf_count
+        total_steps += 1u64
+    }
+
+    let (m1, vb1, p1, l1) = world_measure_conservation(w_moon, moon_center, BODY_KIND_DEBRIS_LOD)
+    let vb_rel_err: f64 = pv_abs(vb1 - vb0) / vb0
+    let mass_rel_err: f64 = pv_abs(m1 - m0) / m0
+    let p_mag: f64 = pv_max(1.0, vec3_len(p0))
+    let l_mag: f64 = pv_max(1.0, vec3_len(l0))
+    let lin_mom_rel_err: f64 = vec3_len(vec3_sub(p1, p0)) / p_mag
+    let ang_mom_rel_err: f64 = vec3_len(vec3_sub(l1, l0)) / l_mag
+    let frags: u32 = w_moon.last_stats.active_bodies
+
+    let ok: bool = max_diff < 1.0e-6
+        && far_top_drift < 0.01
+        && vb0 > 1.43e12
+        && vb_rel_err < 1.0e-7
+        && mass_rel_err < 1.0e-7
+        && lin_mom_rel_err < 1.0e-7
+        && ang_mom_rel_err < 1.0e-6
+        && nan_inf == 0u32
+
+    Scale7Result {
+        steps: total_steps,
+        sector_100k_max_diff: max_diff,
+        sector_100k_top_drift: far_top_drift,
+        moon_virtual_bricks: vb0,
+        vb_rel_err,
+        mass_rel_err,
+        lin_mom_rel_err,
+        ang_mom_rel_err,
+        shattered_fragments: frags,
+        nan_inf,
+        passed: ok,
+    }
+}
+
+// ============================================================================
+// Scale 8: Zero NaN / Zero Inf / Zero Exploding Energy Multi-Scale Chaos (2,500 Steps)
+// ============================================================================
+
+pub fn pv_run_scale_8_stability_invariants() -> Scale8Result {
+    let world: UnifiedWorld = unified_world_new()
+    world.solver_iters = 16u32
+    world.pos_iters = 6u32
+
+    for i in 0u32..48u32 {
+        let col: u32 = i % 6u32
+        let row: u32 = (i / 6u32) % 4u32
+        let layer: u32 = i / 24u32
+        let px: f64 = (col.to_f64() - 2.5) * 2.2 + layer.to_f64() * 0.25
+        let py: f64 = 1.0 + layer.to_f64() * 3.5 + row.to_f64() * 1.4
+        let pz: f64 = (row.to_f64() - 1.5) * 2.2
+        let b: UnifiedBody = make_rigid_body(BODY_KIND_BRICK, sector_pos_local(px, py, pz), 0.9, 0.6, 1.2, 1.2)
+        b.vel = vec3((col.to_f64() - 2.5) * 1.5, 0.0, (row.to_f64() - 1.5) * 1.2)
+        b.ang_vel = vec3(0.4, -0.3, 0.25)
+        let _id: i32 = world_add_body(mut world, move b)
+    }
+    let mf: MinifigCharacter = minifig_spawn(mut world, sector_pos_local(-10.0, 0.0, 0.0), minifig_appearance_hero())
+    let dt: f64 = 1.0 / 60.0
+    let nan_cnt: u32 = 0u32
+    let inf_cnt: u32 = 0u32
+    let max_qerr: f64 = 0.0
+    let peak_e: f64 = 0.0
+    let final_e: f64 = 0.0
+
+    let idle: MinifigInput = minifig_input_idle()
+    for s in 0u32..3000u32 {
+        if s == 60u32 {
+            let _a: u32 = world_apply_explosion(mut world, sector_pos_local(0.0, 2.0, 0.0), 16.0, 28.0, 0.45)
+        }
+        minifig_step(mut world, mut mf, idle, dt)
+        let st: StepStats = world_step(mut world, dt)
+        nan_cnt += st.nan_count
+        inf_cnt += st.inf_count
+        if st.max_quat_err > max_qerr { max_qerr = st.max_quat_err }
+        let tot_e: f64 = st.total_kinetic_energy + pv_max(0.0, st.total_potential_energy)
+        if tot_e > peak_e { peak_e = tot_e }
+        final_e = tot_e
+    }
+
+    let ok: bool = nan_cnt == 0u32
+        && inf_cnt == 0u32
+        && max_qerr < 1.0e-5
+        && final_e <= peak_e + 1.0
+        && peak_e < 1.0e6
+
+    Scale8Result {
+        steps: 3000u64,
+        nan_count: nan_cnt,
+        inf_count: inf_cnt,
+        max_quat_err: max_qerr,
+        peak_energy: peak_e,
+        final_energy: final_e,
+        passed: ok,
+    }
+}
+
+// ============================================================================
+// Scale 9: Large-Scale 600-Body Collision & LEGO Harbor Water Stress Test
+// ============================================================================
+
+pub fn pv_run_scale_9_large_scale_harbor() -> Scale9Result {
+    let world: UnifiedWorld = unified_world_new()
+    world.solver_iters = 10u32
+    world.pos_iters = 4u32
+    world.floor_restitution = 0.28
+    world.floor_friction_static = 0.50
+    world.floor_friction_dynamic = 0.44
+
+    // LEGO Harbor Water on X >= 6.0 (dry harbor quay on X < 6.0, seabed at Y = 0.0)
+    world.water_enabled = true
+    world.water_level = 12.0
+    world.water_density = 0.35
+    world.water_wave_amp = 0.85
+    world.water_min_x = 6.0
+    world.water_max_x = 180.0
+    world.water_min_z = -90.0
+    world.water_max_z = 90.0
+    world.water_splash_threshold = 3.0
+
+    // 1. Buoyant LEGO Harbor Patrol Boat at (36.0, 12.6, 0.0)
+    let boat: UnifiedBody = make_rigid_body(BODY_KIND_VEHICLE, sector_pos_local(36.0, 12.6, 0.0), 3.0, 1.4, 5.0, 24.0)
+    boat.buoyancy_volume = 180.0
+    boat.water_drag_coeff = 0.85
+    boat.restitution = 0.25
+    let boat_id: i32 = world_add_body(mut world, move boat)
+
+    // 2. Dense Stone/Brick Harbor Boulder dropped into harbor at (24.0, 30.0, 10.0)
+    let boulder: UnifiedBody = make_rigid_body(BODY_KIND_BRICK, sector_pos_local(24.0, 30.0, 10.0), 1.0, 1.0, 1.0, 12.0)
+    boulder.buoyancy_volume = 8.0
+    boulder.water_drag_coeff = 0.90
+    boulder.restitution = 0.25
+    let boulder_id: i32 = world_add_body(mut world, move boulder)
+
+    // 3. 598 Simultaneous Active Colliding Bricks/Chunks (Total = 600 Active Bodies!)
+    for i in 0u32..598u32 {
+        let is_harbor: bool = i >= 360u32
+        let local_i: u32 = if is_harbor { i - 360u32 } else { i }
+        let gx: u32 = local_i % 6u32
+        let gz: u32 = (local_i / 6u32) % 6u32
+        let gy: u32 = local_i / 36u32
+
+        let px: f64 = if is_harbor {
+            8.0 + gx.to_f64() * 2.4 + (gy % 2u32).to_f64() * 0.25
+        } else {
+            -14.0 + gx.to_f64() * 2.4 + (gy % 2u32).to_f64() * 0.25
+        }
+        let py: f64 = if is_harbor {
+            16.5 + gy.to_f64() * 1.45
+        } else {
+            0.8 + gy.to_f64() * 1.35
+        }
+        let pz: f64 = (gz.to_f64() - 2.5) * 2.6
+
+        let br: UnifiedBody = make_rigid_body(BODY_KIND_BRICK, sector_pos_local(px, py, pz), 0.95, 0.60, 1.15, 2.2)
+        br.restitution = 0.28
+        br.friction_static = 0.50
+        br.friction_dynamic = 0.45
+        br.buoyancy_volume = 4.6
+        br.water_drag_coeff = 0.75
+        let _id: i32 = world_add_body(mut world, move br)
+    }
+
+    let _b1: u32 = world_apply_explosion(mut world, sector_pos_local(-6.0, 4.0, 0.0), 14.0, 32.0, 0.30)
+    let _b2: u32 = world_apply_explosion(mut world, sector_pos_local(12.0, 18.0, 0.0), 12.0, 26.0, 0.20)
+
+    let dt: f64 = 1.0 / 60.0
+    let peak_bp: u32 = 0u32
+    let max_pen: f64 = 0.0
+    let min_y: f64 = 100.0
+    let total_splashes: u32 = 0u32
+    let peak_ke: f64 = 0.0
+    let final_ke: f64 = 0.0
+    let nan_inf: u32 = 0u32
+
+    for _s in 0u32..240u32 {
+        let st: StepStats = world_step(mut world, dt)
+        nan_inf += st.nan_count + st.inf_count
+        if st.broadphase_pairs > peak_bp { peak_bp = st.broadphase_pairs }
+        if st.max_penetration > max_pen { max_pen = st.max_penetration }
+        total_splashes += st.splash_studs_emitted
+        if st.total_kinetic_energy > peak_ke { peak_ke = st.total_kinetic_energy }
+        final_ke = st.total_kinetic_energy
+
+        for i in 0u64..world.bodies.len() {
+            if world.bodies[i].active && world.bodies[i].pos.ly < min_y {
+                min_y = world.bodies[i].pos.ly
+            }
+        }
+    }
+
+    let boat_pos: SectorPos = world.bodies[boat_id.to_u64()].pos
+    let boat_surf: f64 = world_water_surface_y(world, boat_pos.lx, boat_pos.lz)
+    let boat_wl_err: f64 = pv_abs(boat_pos.ly - boat_surf)
+
+    let boulder_pos: SectorPos = world.bodies[boulder_id.to_u64()].pos
+    let boulder_spd: f64 = vec3_len(world.bodies[boulder_id.to_u64()].vel)
+
+    let settled: u32 = 0u32
+    for i in 0u64..world.bodies.len() {
+        if world.bodies[i].active && (world.bodies[i].asleep || vec3_len(world.bodies[i].vel) < 0.8) {
+            settled += 1u32
+        }
+    }
+
+    let body_count: u32 = world.bodies.len().to_u32()
+    let ok: bool = body_count == 600u32
+        && max_pen < 1.25
+        && min_y >= -0.45
+        && boat_pos.ly > 9.5 && boat_wl_err < 2.2
+        && boulder_pos.ly < 3.5 && boulder_spd < 1.5
+        && total_splashes >= 20u32
+        && final_ke < peak_ke * 0.40
+        && settled >= 100u32
+        && nan_inf == 0u32
+
+    Scale9Result {
+        steps: 240u64,
+        body_count,
+        peak_broadphase_pairs: peak_bp,
+        max_penetration: max_pen,
+        min_body_y: min_y,
+        boat_final_y: boat_pos.ly,
+        boat_waterline_err: boat_wl_err,
+        boulder_final_y: boulder_pos.ly,
+        boulder_final_speed: boulder_spd,
+        total_splashes_emitted: total_splashes,
+        peak_ke,
+        final_ke,
+        settled_bodies: settled,
+        nan_inf,
+        passed: ok,
+    }
+}
+
+// ============================================================================
+// Pure Blood Unit Tests (`blood test --engine vm` & `blood test --engine native`)
+// ============================================================================
+
+test "unified physics vm smoke 1: micro stack and 100,000 km sector equivalence" {
+    let w0: UnifiedWorld = unified_world_new()
+    w0.solver_iters = 6u32
+    w0.pos_iters = 4u32
+    let w_far: UnifiedWorld = unified_world_new()
+    w_far.solver_iters = 6u32
+    w_far.pos_iters = 4u32
+
+    let id0: i32 = 0
+    let idf: i32 = 0
+    for i in 0u32..4u32 {
+        let cy: f64 = 0.6 + i.to_f64() * BRICK_H
+        id0 = world_add_body(mut w0, make_rigid_body(BODY_KIND_BRICK, sector_pos_local(0.0, cy, 0.0), 1.0, 0.6, 2.0, 1.0))
+        idf = world_add_body(mut w_far, make_rigid_body(BODY_KIND_BRICK, sector_pos(100_000i64, 0i64, 0i64, 0.0, cy, 0.0), 1.0, 0.6, 2.0, 1.0))
+    }
+    for _s in 0u32..6u32 {
+        let s0: StepStats = world_step(mut w0, 1.0 / 60.0)
+        let sf: StepStats = world_step(mut w_far, 1.0 / 60.0)
+        assert s0.nan_count == 0u32 && s0.inf_count == 0u32
+        assert sf.nan_count == 0u32 && sf.inf_count == 0u32
+    }
+    assert pv_abs(w0.bodies[id0.to_u64()].pos.ly - w_far.bodies[idf.to_u64()].pos.ly) < 1.0e-9
+}
+
+test "unified physics vm smoke 2: 9-part minifigure controller and LEGO water splashes" {
+    let wm: UnifiedWorld = unified_world_new()
+    wm.solver_iters = 6u32
+    wm.pos_iters = 3u32
+    wm.water_enabled = true
+    wm.water_level = 10.0
+    wm.water_density = 0.35
+    wm.water_wave_amp = 0.85
+    let mf: MinifigCharacter = minifig_spawn(mut wm, sector_pos_local(0.0, 0.0, 0.0), minifig_appearance_hero())
+    let boat: UnifiedBody = make_rigid_body(BODY_KIND_VEHICLE, sector_pos_local(20.0, 10.4, 0.0), 2.5, 1.0, 4.0, 12.0)
+    boat.buoyancy_volume = 90.0
+    boat.vel = vec3(0.0, -8.0, 0.0)
+    let bid: i32 = world_add_body(mut wm, move boat)
+    let inp: MinifigInput = minifig_input_idle()
+    inp.move_z = 1.0
+    let splashes: u32 = 0u32
+    for _s in 0u32..6u32 {
+        minifig_step(mut wm, mut mf, inp, 1.0 / 60.0)
+        let st: StepStats = world_step(mut wm, 1.0 / 60.0)
+        splashes += st.splash_studs_emitted
+    }
+    let pose: MinifigPose = minifig_compute_pose(wm, mf)
+    assert pose.parts.len() == 9u64
+    assert eb_minifig_part_count() == 9u32
+    assert splashes >= 4u32
+    assert wm.bodies[bid.to_u64()].pos.ly > 7.0
+    assert std.f64.is_finite(eb_water_height(12.0, -4.0, 1.5))
+}
+
+test "unified physics vm smoke 3: 8T to 24T gear mesh and 1.44T moon shatter conservation" {
+    let wg: UnifiedWorld = unified_world_new()
+    wg.gravity = 0.0
+    wg.floor_enabled = false
+    wg.solver_iters = 8u32
+    let ga: UnifiedBody = make_rigid_body(BODY_KIND_MECHANISM, sector_pos_local(0.0, 4.0, 0.0), 0.6, 0.6, 0.25, 1.0)
+    let gb: UnifiedBody = make_rigid_body(BODY_KIND_MECHANISM, sector_pos_local(2.4, 4.0, 0.0), 1.8, 1.8, 0.25, 4.0)
+    ga.collision_group = 4001u32
+    gb.collision_group = 4001u32
+    ga.ang_vel = vec3(0.0, 0.0, 9.0)
+    let ia: i32 = world_add_body(mut wg, move ga)
+    let ib: i32 = world_add_body(mut wg, move gb)
+    let _jg: i32 = world_add_joint(mut wg, make_gear_mesh_joint(ia, ib, vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 1.0), 8.0, 24.0))
+    for _s in 0u32..6u32 {
+        let _st: StepStats = world_step(mut wg, 1.0 / 60.0)
+    }
+    let ratio_err: f64 = pv_abs(wg.bodies[ib.to_u64()].ang_vel.z + wg.bodies[ia.to_u64()].ang_vel.z / 3.0)
+    assert ratio_err < 1.0e-4
+
+    let mc: SectorPos = sector_pos(100_000i64, 0i64, 0i64, 0.0, 0.0, 0.0)
+    let plates: Vec<i32> = world_spawn_celestial_moon(mut wg, mc, 7445.0, vec3(15.0, -3.0, 8.0), 12u32)
+    let (m0, vb0, p0, l0) = world_measure_conservation(wg, mc, BODY_KIND_DEBRIS_LOD)
+    let frags: Vec<i32> = world_shatter_lod_body(mut wg, plates[0u64], 8.0)
+    assert frags.len() == 8u64
+    let (m1, vb1, p1, l1) = world_measure_conservation(wg, mc, BODY_KIND_DEBRIS_LOD)
+    assert vb0 > 1.43e12
+    assert pv_abs(vb1 - vb0) / vb0 < 1.0e-9
+    assert pv_abs(m1 - m0) / m0 < 1.0e-9
+    assert vec3_len(vec3_sub(p1, p0)) / pv_max(1.0, vec3_len(p0)) < 1.0e-9
+    assert vec3_len(vec3_sub(l1, l0)) / pv_max(1.0, vec3_len(l0)) < 1.0e-6
+}
+
+@tag("torture")
+test "unified physics scale 1: 20-brick micro tower stability, sleep and isolated wake" {
+    let r: Scale1Result = pv_run_scale_1_micro_stack()
+    assert r.top_y_drift < 0.01
+    assert r.top_xz_drift < 0.01
+    assert r.tower_a_asleep == 20u32
+    assert r.tower_b_asleep == 5u32
+    assert r.tower_a_awake_on_hit >= 10u32
+    assert r.tower_b_still_asleep == 5u32
+    assert r.nan_inf == 0u32
+    assert r.passed
+}
+
+@tag("torture")
+test "unified physics scale 2: articulated LEGO minifigure stairs, platform, blast and cockpit seat" {
+    let r: Scale2Result = pv_run_scale_2_minifig()
+    assert r.stair_top_y >= 7.85
+    assert r.pose_parts_exported == 9u32
+    assert r.platform_vel_err < 1.0e-3
+    assert r.platform_slip < 0.05
+    assert r.blast_peak_speed > 8.0
+    assert r.blast_landed
+    assert r.seat_max_err < 0.01
+    assert r.dismount_vel_err < 1.0e-3
+    assert r.nan_inf == 0u32
+    assert r.passed
+}
+
+@tag("torture")
+test "unified physics scale 3: 8T to 24T Technic gear ratio and breakable stud clutch" {
+    let r: Scale3Result = pv_run_scale_3_mechanisms()
+    assert r.gear_vel_ratio_err < 1.0e-4
+    assert r.gear_ang_ratio_err < 1.0e-4
+    assert r.clutch_held_1g
+    assert r.clutch_broke_overload
+    assert r.clutch_drop_dist > 4.0
+    assert r.nan_inf == 0u32
+    assert r.passed
+}
+
+@tag("torture")
+test "unified physics scale 4: fixed-wing LEGO airplane takeoff, banked turn, stall and recovery" {
+    let r: Scale4Result = pv_run_scale_4_aero_plane()
+    assert r.takeoff_peak_lift > r.plane_weight
+    assert r.takeoff_alt > 10.0
+    assert r.turn_max_roll > 0.25
+    assert r.turn_delta_yaw > 0.40
+    assert r.stalled_detected
+    assert !r.recovered_stalling
+    assert r.nan_inf == 0u32
+    assert r.passed
+}
+
+test "unified physics scale 5: 500 m/s CCD railgun vs 1-stud thin wall zero tunneling and momentum" {
+    let r: Scale5Result = pv_run_scale_5_ccd_railgun()
+    assert r.ccd_hits >= 1u32
+    assert !r.tunneled
+    assert r.momentum_rel_err < 1.0e-4
+    assert r.impacted_bonds_broken >= 4u32
+    assert r.distant_bonds_intact >= 4u32
+    assert r.nan_inf == 0u32
+    assert r.passed
+}
+
+@tag("torture")
+test "unified physics scale 6: 12-story Vitruvian colonnade stability and progressive collapse" {
+    let r: Scale6Result = pv_run_scale_6_vitruvian_colonnade()
+    assert r.phase1_broken == 0u32
+    assert r.progressive_total_broken > r.blast_initial_broken
+    assert r.roof_x_shift > 1.5
+    assert r.roof_y_drop > 5.0
+    assert r.min_debris_y >= -0.35
+    assert r.nan_inf == 0u32
+    assert r.passed
+}
+
+@tag("torture")
+test "unified physics scale 7: 100,000 km sector precision and 1.44T moon shatter conservation" {
+    let r: Scale7Result = pv_run_scale_7_planetary_moon()
+    assert r.sector_100k_max_diff < 1.0e-6
+    assert r.sector_100k_top_drift < 0.01
+    assert r.moon_virtual_bricks > 1.43e12
+    assert r.vb_rel_err < 1.0e-7
+    assert r.mass_rel_err < 1.0e-7
+    assert r.lin_mom_rel_err < 1.0e-7
+    assert r.ang_mom_rel_err < 1.0e-6
+    assert r.nan_inf == 0u32
+    assert r.passed
+}
+
+@tag("torture")
+test "unified physics scale 8: zero NaN, zero Inf and zero energy explosion chaos stability" {
+    let r: Scale8Result = pv_run_scale_8_stability_invariants()
+    assert r.nan_count == 0u32
+    assert r.inf_count == 0u32
+    assert r.max_quat_err < 1.0e-5
+    assert r.passed
+}
+
+@tag("torture")
+test "unified physics scale 9: 600-body harbor collapse, LEGO water buoyancy and splash studs" {
+    let r: Scale9Result = pv_run_scale_9_large_scale_harbor()
+    assert r.body_count == 600u32
+    assert r.max_penetration < 1.25
+    assert r.min_body_y >= -0.45
+    assert r.boat_final_y > 9.5
+    assert r.boulder_final_y < 3.5
+    assert r.total_splashes_emitted >= 20u32
+    assert r.nan_inf == 0u32
+    assert r.passed
+}

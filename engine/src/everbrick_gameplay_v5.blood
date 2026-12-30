@@ -1,0 +1,2964 @@
+namespace everbrick
+
+// Gameplay v6.0 | Grand Boulevard | foreman/win-818b
+// ABI frozen to v5.2 (version 520, GP_STATE_WORDS 4096, identical offsets).
+// All offsets are f64 WORDS. Save or replay by copying exactly GP_STATE_WORDS.
+// 0..15 mirror the HUD ABI. 16..18 are the resulting player world position.
+// On foot pass terrain height to step. The grounded camera sits 3.2 studs
+// above the feet. Fire from the muzzle and feed player xyz back during
+// jet flight. On exit or respawn consume the position even when the seat
+// is -1 (GP_POSE_SERIAL changes on transitions).
+// To draw the actual OMR models read GP_VEHICLE_BASE + slot * GP_VEHICLE_STRIDE.
+// Use +6 as the model index, +0..2 as translation, +9 yaw, +10 pitch (radians).
+// gp_vehicles supplies the cockpit models in the same instance stream as actors.
+// Forward blasts to the world's destruction pass in GP_BLAST_SERIAL order:
+// slot (serial-1) % 8, five words [x,y,z,radius,serial] at GP_BLAST_BASE.
+// The host owns terrain and buildings. Placed bricks live here independently.
+// Fixed pool boundaries: 96,416,766,990 (2 spare),992,2016,2880,3392,3744,4096.
+// Header words 0..15, in order, also returned by gp_get_hud_impl:
+// HP, score, studs, combo, wave, live enemies (including boss), NPC count,
+// seat, speed, tool, mode, particle count, debris count, mission, progress,
+// seated OMR set. Both seat and set use -1 for a player on foot.
+// 19..28 jet velocity/timer, time, 15 Hz tick/remainder, RNG, version,
+// combo TTL, damage immunity and wave delay. 29..31 pool cursors.
+// 34..37 last blast xyz and mist TTL. 38..45 two [TTL,xyz] fields.
+// 46..49 held body and offset. 50..52 grenade vx/vz and travel time.
+
+pub const GP_STATE_WORDS: u32 = 4096u32
+pub const GP_PLAYER_X: u64 = 16u64
+pub const GP_PLAYER_Y: u64 = 17u64
+pub const GP_PLAYER_Z: u64 = 18u64
+pub const GP_POSE_SERIAL: u64 = 53u64
+pub const GP_BLAST_SERIAL: u64 = 33u64
+pub const GP_BLAST_BASE: u64 = 56u64
+pub const GP_NPC_BASE: u64 = 96u64
+pub const GP_NPC_COUNT: u64 = 32u64
+pub const GP_ENEMY_BASE: u64 = 416u64
+pub const GP_ENEMY_COUNT: u64 = 24u64
+pub const GP_BOSS: u64 = 752u64
+pub const GP_VEHICLE_BASE: u64 = 766u64
+pub const GP_VEHICLE_COUNT: u64 = 16u64
+pub const GP_VEHICLE_STRIDE: u64 = 14u64
+pub const GP_VEHICLE_OMR: u64 = 6u64
+pub const GP_VEHICLE_YAW: u64 = 9u64
+pub const GP_VEHICLE_PITCH: u64 = 10u64
+pub const GP_FX_BASE: u64 = 992u64
+pub const GP_DEBRIS_BASE: u64 = 2016u64
+pub const GP_COIN_BASE: u64 = 2880u64
+pub const GP_SHOT_BASE: u64 = 3392u64
+pub const GP_BRICK_BASE: u64 = 3744u64
+priv const GP_TAU: f64 = 6.283185307179586
+priv const GP_HP: u64 = 0u64
+priv const GP_SCORE: u64 = 1u64
+priv const GP_COINS: u64 = 2u64
+priv const GP_COMBO: u64 = 3u64
+priv const GP_WAVE: u64 = 4u64
+priv const GP_ALIVE: u64 = 5u64
+priv const GP_SEAT: u64 = 7u64
+priv const GP_TOOL: u64 = 9u64
+priv const GP_MODE: u64 = 10u64
+priv const GP_MISSION: u64 = 13u64
+priv const GP_JET: u64 = 20u64
+priv const GP_TIME: u64 = 21u64
+priv const GP_TICK: u64 = 22u64
+priv const GP_HOLE: u64 = 38u64
+priv const GP_TWISTER: u64 = 42u64
+priv const GP_GRAB: u64 = 46u64
+priv const GP_FLOOR: u64 = 54u64
+
+@budget(max_heap_allocs: 0)
+pub fn gp_version_impl() -> u32 { 520u32 }
+@budget(max_heap_allocs: 0)
+pub fn gp_state_words_impl() -> u32 { GP_STATE_WORDS }
+
+@budget(max_heap_allocs: 0)
+priv fn gp_ok(s: [f64]) -> bool {
+    if s.len() < GP_STATE_WORDS.to_u64() || s[25] != 520.0 { return false }
+    // Validate all header values used as indices before narrowing a snapshot.
+    if !(s[GP_SEAT] >= -1.0 && s[GP_SEAT] <= 15.0) { return false }
+    if std.f64.floor(s[GP_SEAT]) != s[GP_SEAT] { return false }
+    if !(s[GP_TICK] >= 0.0 && s[GP_TICK] <= 9007199254740991.0) { return false }
+    if !(s[GP_BLAST_SERIAL] >= 0.0 && s[GP_BLAST_SERIAL] <= 9007199254740991.0) { return false }
+    if !(s[GP_WAVE] >= 0.0 && s[GP_WAVE] <= 9007199254740991.0) { return false }
+    if !gp_valid(s[29],s[30],s[31]) { return false }
+    let held = s[GP_GRAB]
+    if held == 0.0 { return true }
+    if !(held >= 416.0 && held < 2880.0) { return false }
+    let b = held.to_u64()
+    if b.to_f64() != held { return false }
+    if b < GP_VEHICLE_BASE { return (b-GP_ENEMY_BASE)%14 == 0 }
+    if b < 990 { return (b-GP_VEHICLE_BASE)%14 == 0 }
+    b >= GP_DEBRIS_BASE && (b-GP_DEBRIS_BASE)%9 == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_valid(x: f64, y: f64, z: f64) -> bool {
+    std.f64.abs(x) <= 1000000000.0 && std.f64.abs(y) <= 1000000000.0 && std.f64.abs(z) <= 1000000000.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_sq(x: f64, y: f64, z: f64) -> f64 { x*x + y*y + z*z }
+
+@budget(max_heap_allocs: 0)
+priv fn gp_dist(s: [f64], b: u64, x: f64, y: f64, z: f64) -> f64 {
+    gp_sq(s[b]-x, s[b+1]-y, s[b+2]-z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_xyz(mut s: [f64], b: u64, x: f64, y: f64, z: f64) {
+    s[b] = x
+    s[b+1] = y
+    s[b+2] = z
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_round(x: f64) -> f64 { std.f64.floor(x + 0.5) }
+@budget(max_heap_allocs: 0)
+priv fn gp_plate(y: f64) -> f64 { gp_round(y * 2.5) * 0.4 }
+
+// Integer LCG product stays within the exact-integer range of binary64.
+@budget(max_heap_allocs: 0)
+priv fn gp_rand(mut s: [f64]) -> f64 {
+    let v = s[24] * 1664525.0 + 1013904223.0
+    s[24] = v - 4294967296.0 * std.f64.floor(v / 4294967296.0)
+    s[24] / 4294967296.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_take(mut s: [f64], cursor: u64, base: u64, count: u64, stride: u64) -> u64 {
+    let i = gp_clamp(s[cursor], 0.0, count.to_f64()-1.0).to_u64()
+    s[cursor] = ((i+1) % count).to_f64()
+    base + i*stride
+}
+
+// Collect five studs, build three bricks, tag two raiders, take a ride,
+// freeze a foe, rocket jump, mine two bricks, then light a firework.
+@budget(max_heap_allocs: 0)
+priv fn gp_credit(mut s: [f64], event: f64) {
+    if s[GP_MISSION] != event { return }
+    let goal: f64 = if event == 0.0 { 5.0 } else if event == 1.0 { 3.0 } else if event == 2.0 || event == 6.0 { 2.0 } else { 1.0 }
+    s[14] += 1.0
+    if s[14] >= goal {
+        s[GP_SCORE] += 250.0
+        s[GP_MISSION] = if event == 7.0 { 0.0 } else { event+1.0 }
+        s[14] = 0.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_park(mut s: [f64], slot: u64, kind: f64, model: f64, x: f64, y: f64, z: f64, yaw: f64) {
+    let b = GP_VEHICLE_BASE + slot*GP_VEHICLE_STRIDE
+    gp_xyz(mut s, b, x, y, z)
+    s[b+GP_VEHICLE_OMR] = model
+    s[b+7] = kind
+    s[b+8] = y
+    s[b+GP_VEHICLE_YAW] = yaw
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_foe(mut s: [f64], b: u64, kind: f64, x: f64, floor_y: f64, z: f64) {
+    gp_xyz(mut s, b, x, floor_y, z)
+    gp_xyz(mut s, b+3, 0.0, 0.0, 0.0)
+    if kind == 2.0 { s[b+1] += 4.0 }
+    s[b+6] = if kind == 4.0 { 600.0 } else if kind == 3.0 { 105.0 } else { 30.0 }
+    s[b+7] = kind
+    s[b+8] = 0.0
+    s[b+9] = 1.0
+    s[b+10] = floor_y
+    s[b+11] = 0.0
+    s[b+12] = gp_rand(mut s) * GP_TAU
+    s[b+13] = 0.0
+    s[GP_ALIVE] += 1.0
+}
+
+// The avenue runs along Z. Traffic faces +Z in the west pair, -Z in the east.
+@budget(max_heap_allocs: 0)
+priv fn gp_lane_x(lane: u64) -> f64 {
+    if lane == 0 { -103.5 } else if lane == 1 { -94.5 } else if lane == 2 { -81.5 } else { -72.5 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_lane(x: f64) -> u64 {
+    if x < -99.0 { 0 } else if x < -88.0 { 1 } else if x < -77.0 { 2 } else { 3 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_city(x: f64, z: f64) -> bool {
+    x >= -120.0 && x <= -56.0 && z >= -24.0 && z <= 120.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_crossing(i: u64) -> bool { i == 10 || i == 19 || i == 26 }
+
+// Fill free slots without teleporting live foes. A full raid gets a separate
+// boss slot. Return the number of regular foes actually admitted.
+@budget(max_heap_allocs: 0)
+pub fn gp_spawn_wave_impl(mut s: [f64], cx: f64, cy: f64, cz: f64, count: u32) -> u32 {
+    if !gp_ok(s) || count == 0 || !gp_valid(cx,cy,cz) { return 0 }
+    let n: u64 = if count > 24 { 24 } else { count.to_u64() }
+    let made: u32 = 0
+    for i in 0u64..GP_ENEMY_COUNT {
+        let b = GP_ENEMY_BASE + i*14
+        if s[b+6] <= 0.0 {
+            let a = GP_TAU * made.to_f64() / n.to_f64()
+            let r = 18.0 + (i%3).to_f64()*4.0
+            let x = cx+r*std.f64.cos(a)
+            let z = cz+r*std.f64.sin(a)
+            if gp_city(cx,cz) {
+                x = gp_clamp(x,-117.5,-58.5)
+                z = gp_clamp(z,-21.0,117.0)
+            }
+            gp_foe(mut s,b,(i%4).to_f64(),x,cy,z)
+            made += 1
+            if made.to_u64() == n { break }
+        }
+    }
+    if made > 0 {
+        s[GP_WAVE] += 1.0
+        s[28] = 0.0
+        if (n == 24 || s[GP_WAVE].to_u64()%3 == 0) && s[GP_BOSS+6] <= 0.0 {
+            if gp_city(cx,cz) { gp_foe(mut s,GP_BOSS,4.0,-88.0,cy,14.0) }
+            else { gp_foe(mut s,GP_BOSS,4.0,cx,cy,cz-40.0) }
+        }
+        let spawning: [f64; 1] = [0.0]
+        gp_contacts(mut s,spawning)
+    }
+    made
+}
+
+@budget(max_heap_allocs: 0)
+pub fn gp_init_impl(mut s: [f64], seed: u32, mode: u32) -> u32 {
+    if s.len() < GP_STATE_WORDS.to_u64() { return 0 }
+    for i in 0u64..GP_STATE_WORDS.to_u64() { s[i] = 0.0 }
+    s[GP_HP] = 100.0
+    s[6] = GP_NPC_COUNT.to_f64()
+    s[GP_SEAT] = -1.0
+    s[15] = -1.0
+    s[GP_MODE] = if mode <= 2 { mode.to_f64() } else { 0.0 }
+    s[24] = seed.to_f64()
+    s[25] = 520.0
+    s[GP_FLOOR] = 44.4
+    gp_xyz(mut s, GP_PLAYER_X, -87.5, 44.4, 116.0)
+    // [xyz, heading, stride phase, panic, escape vx/vz, home or destination x/z]
+    // Two walking streams per pavement. Three walkers shuttle between the curbs.
+    for i in 0u64..GP_NPC_COUNT {
+        let b = GP_NPC_BASE + 10*i
+        let home: f64 = if i%2 == 0 { -114.0 } else { -62.0 }
+        let x = home+(if i%4 < 2 { -2.0 } else { 2.0 })
+        let z = -18.0+(i/2).to_f64()*8.7
+        if gp_crossing(i) {
+            x = home
+            z = if i == 10 { 26.0 } else if i == 19 { 60.0 } else { 92.0 }
+        }
+        gp_xyz(mut s,b,x,44.8,z)
+        s[b+3] = if i%4 < 2 { GP_TAU*0.5 } else { 0.0 }
+        s[b+4] = gp_rand(mut s)*GP_TAU
+        s[b+8] = if gp_crossing(i) { -176.0-home } else { x }
+        s[b+9] = z
+    }
+    // [xyz, velocity xyz, omr_set_idx, kind, ground, yaw, pitch, speed, boost, ramp cooldown]
+    // Preserve the flight school and harbor launch. Fourteen road vehicles
+    // occupy four circular 144-stud lanes, including headway across the seam.
+    gp_park(mut s,4,4.0,3.0,-410.0,40.0,-438.0,0.0)
+    gp_park(mut s,9,6.0,21.0,412.0,36.0,87.0,0.0)
+    let slots: [u64; 14] = [3,7,10,13,1,6,11,0,2,12,5,8,14,15]
+    let kinds: [f64; 14] = [3.0,0.0,1.0,3.0,1.0,0.0,2.0,0.0,2.0,0.0,3.0,2.0,0.0,3.0]
+    let models: [f64; 14] = [35.0,14.0,16.0,35.0,16.0,13.0,12.0,13.0,12.0,14.0,35.0,12.0,14.0,35.0]
+    let starts: [f64; 14] = [-19.0,17.0,53.0,89.0,-12.0,36.0,84.0,112.5,45.0,-3.0,-10.0,26.0,62.0,98.0]
+    for i in 0u64..14 {
+        let lane: u64 = if i < 4 { 0 } else if i < 7 { 1 } else if i < 10 { 2 } else { 3 }
+        let yaw = if lane < 2 { GP_TAU*0.25 } else { -GP_TAU*0.25 }
+        gp_park(mut s,slots[i],kinds[i],models[i],gp_lane_x(lane),44.4,starts[i],yaw)
+    }
+    let initial: u32 = if mode == 2 { 24 } else { 8 }
+    let spawned = gp_spawn_wave_impl(mut s,-88.0,44.4,60.0,initial)
+    if spawned == 0 { return 0 }
+    1
+}
+
+@budget(max_heap_allocs: 0)
+pub fn gp_set_mode_impl(mut s: [f64], mode: u32) -> u32 {
+    if !gp_ok(s) { return 0 }
+    s[GP_MODE] = if mode <= 2 { mode.to_f64() } else { 0.0 }
+    if s[GP_MODE] == 0.0 {
+        s[GP_HOLE] = 0.0
+        s[GP_TWISTER] = 0.0
+        if s[GP_TOOL] >= 9.0 { s[GP_TOOL] = 0.0 }
+        for i in 0u64..32 {
+            let b = GP_SHOT_BASE + 11*i
+            if s[b+7] >= 9.0 && s[b+7] <= 11.0 { s[b+6] = 0.0 }
+        }
+    }
+    if mode <= 2 { 1 } else { 0 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn gp_get_hud_impl(s: [f64], mut out: [f64]) -> u32 {
+    if !gp_ok(s) || out.len() < 16 { return 0 }
+    for i in 0u64..16 { out[i] = s[i] }
+    16
+}
+
+// Cool by swapping actual parts in seven discrete steps. Negative light is
+// the bridge's transparency convention. Particle age 0 means a free slot.
+@budget(max_heap_allocs: 0)
+priv fn gp_light(age: f64) -> f64 {
+    if age <= 2.0 { 3.5 } else if age <= 5.0 { 2.8 } else if age <= 9.0 { 2.2 }
+    else if age <= 13.0 { 1.4 } else if age <= 34.0 { 0.0 } else { -0.45 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_fx(mut s: [f64], x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, age: f64, style: f64) {
+    let b = gp_take(mut s,29,GP_FX_BASE,128,8)
+    if s[b+6] <= 0.0 { s[11] += 1.0 }
+    gp_xyz(mut s,b,x,y,z)
+    gp_xyz(mut s,b+3,vx,vy,vz)
+    s[b+6] = age
+    s[b+7] = style
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_burst(mut s: [f64], x: f64, y: f64, z: f64, power: f64, n: u64, style: f64) {
+    let near_water = style == 0.0 && y <= 45.0
+    for i in 0u64..n {
+        let a = i.to_f64()*2.39996323
+        let up = gp_rand(mut s)*1.5-0.5
+        let r = std.f64.sqrt(1.0-up*up)
+        let dx = std.f64.cos(a)*r
+        let dz = std.f64.sin(a)*r
+        let rnd = gp_rand(mut s)
+        if i == 0 || style != 0.0 {
+            let v = power*(0.5+rnd)
+            let d = v*0.19
+            gp_fx(mut s,x+dx*d,y+up*d,z+dz*d,dx*v,3.0+up*v,dz*v,1.0,style)
+            continue
+        }
+        if near_water && i%6 == 5 {
+            let vr = power*(0.24+rnd*0.42)
+            let vy = 7.5+power*(0.45+rnd*0.55)
+            gp_fx(mut s,x+dx*vr*0.12,y+0.6,z+dz*vr*0.12,dx*vr,vy,dz*vr,1.0+(i%4).to_f64(),4.0)
+            continue
+        }
+        let zone = i%5
+        let age0: f64 = if zone == 0 { 1.0+((i/5)%3).to_f64() }
+            else if zone <= 2 { 3.0+((i/5)%5).to_f64() }
+            else if zone == 3 { 8.0+((i/5)%4).to_f64() }
+            else { 14.0+((i/5)%10).to_f64() }
+        let vscale: f64 = if zone == 0 { 0.22+rnd*0.24 }
+            else if zone <= 2 { 0.42+rnd*0.36 }
+            else if zone == 3 { 0.64+rnd*0.42 }
+            else { 0.45+rnd*0.40 }
+        let v = power*vscale
+        let d = v*(if zone == 0 { 0.08 } else if zone <= 2 { 0.14 } else if zone == 3 { 0.18 } else { 0.16 })
+        let vy = if zone == 4 { 7.5+std.f64.abs(up)*v*0.85 } else if zone == 0 { 3.5+up*v } else { 4.8+up*v }
+        gp_fx(mut s,x+dx*d,y+up*d,z+dz*d,dx*v,vy,dz*v,age0,0.0)
+    }
+}
+
+// Both rigid pools use [xyz, velocity xyz, lifetime, contact height].
+// Debris has one extra palette word. Recycle in birth order under saturation.
+@budget(max_heap_allocs: 0)
+priv fn gp_scatter(mut s: [f64], x: f64, y: f64, z: f64, floor_y: f64, count: u64, gold: bool, ice: bool) {
+    for i in 0u64..count {
+        let b = if gold { gp_take(mut s,31,GP_COIN_BASE,64,8) } else { gp_take(mut s,30,GP_DEBRIS_BASE,96,9) }
+        let a = gp_rand(mut s)*GP_TAU
+        let v = gp_rand(mut s) * (if gold { 9.0 } else { 23.0 }) + 2.0
+        let up = gp_rand(mut s)*14.0+6.0
+        if !gold {
+            if s[b+6] <= 0.0 { s[12] += 1.0 }
+            if s[GP_GRAB] == b.to_f64() { s[GP_GRAB] = 0.0 }
+            s[b+8] = if ice { 6.0 } else { (i%6).to_f64() }
+        }
+        gp_xyz(mut s,b,x,y,z)
+        gp_xyz(mut s,b+3,v*std.f64.cos(a),up,v*std.f64.sin(a))
+        s[b+6] = if gold { 28.0 } else { 8.0 }
+        s[b+7] = floor_y
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_hit(mut s: [f64], b: u64, damage: f64, vx: f64, vy: f64, vz: f64) {
+    if s[b+6] <= 0.0 { return }
+    let frozen = s[b+8] > 0.0
+    let boss = b == GP_BOSS
+    let resistance: f64 = if boss { 0.18 } else { 1.0 }
+    s[b+3] += vx*resistance
+    s[b+4] += vy*resistance
+    s[b+5] += vz*resistance
+    s[b+13] = 0.26
+    s[b+8] = 0.0
+    s[b+6] -= damage
+    if frozen { s[b+6] = 0.0 }
+    if s[b+6] > 0.0 { return }
+    s[b+6] = 0.0
+    s[GP_ALIVE] -= 1.0
+    if s[GP_GRAB] == b.to_f64() { s[GP_GRAB] = 0.0 }
+    s[GP_COMBO] = gp_clamp(s[GP_COMBO]+1.0,1.0,12.0)
+    s[26] = 4.0
+    s[GP_SCORE] += s[GP_COMBO]*(if boss { 1000.0 } else { 50.0 })
+    gp_credit(mut s,2.0)
+    let x = s[b]
+    let y = s[b+1]+2.0
+    let z = s[b+2]
+    let floor_y = s[b+10]
+    gp_scatter(mut s,x,y,z,floor_y,if boss { 64 } else { 9 },false,frozen)
+    gp_scatter(mut s,x,y,z,floor_y,if boss { 40 } else { 4 },true,false)
+    gp_burst(mut s,x,y,z,8.0,16,if frozen { 1.0 } else { 0.0 })
+    if boss {
+        for j in 0u64..4 {
+            let a = j.to_f64()*1.571
+            gp_burst(mut s,x+6.0*std.f64.cos(a),y+9.0+j.to_f64()*2.0,z+6.0*std.f64.sin(a),16.0,28,2.0)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_panic(mut s: [f64], b: u64, x: f64, z: f64) {
+    let dx = s[b]-x
+    let dz = s[b+2]-z
+    let d = std.f64.sqrt(dx*dx+dz*dz)
+    s[b+5] = 1.4
+    s[b+6] = if d < 0.01 { 15.0 } else { dx*15.0/d }
+    s[b+7] = if d < 0.01 { 0.0 } else { dz*15.0/d }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn gp_trigger_explosion_impl(mut s: [f64], x: f64, y: f64, z: f64, power: f64) -> u32 {
+    if !gp_ok(s) || !gp_valid(x,y,z) || !std.f64.is_finite(power) || power <= 0.0 { return 0 }
+    let r = gp_clamp(power,3.0,64.0)
+    let slot = s[GP_BLAST_SERIAL].to_u64()%8
+    s[GP_BLAST_SERIAL] += 1.0
+    let serial = s[GP_BLAST_SERIAL]
+    let e = GP_BLAST_BASE+5*slot
+    gp_xyz(mut s,e,x,y,z)
+    s[e+3] = r
+    s[e+4] = serial
+    gp_xyz(mut s,34,x,y,z)
+    s[37] = 1.6
+    let floor_y = if s[GP_FLOOR] < y { s[GP_FLOOR] } else { y }
+    gp_burst(mut s,x,y,z,r, gp_clamp(r*8.0,24.0,128.0).to_u64(),0.0)
+    gp_scatter(mut s,x,y,z,floor_y,gp_clamp(r*4.0,12.0,96.0).to_u64(),false,false)
+    for i in 0u64..25 {
+        let b = GP_ENEMY_BASE+i*14
+        let d = gp_dist(s,b,x,y,z)
+        if s[b+6] > 0.0 && d < r*r {
+            let f = 34.0/std.f64.sqrt(d+1.0)
+            let vx = (s[b]-x)*f
+            let vz = (s[b+2]-z)*f
+            gp_hit(mut s,b,32.0+5.0*(r-std.f64.sqrt(d)),vx,18.0,vz)
+        }
+    }
+    for i in 0u64..GP_NPC_COUNT {
+        let b = GP_NPC_BASE+10*i
+        if gp_dist(s,b,x,y,z) < (r+18.0)*(r+18.0) { gp_panic(mut s,b,x,z) }
+    }
+    for i in 0u64..88 {
+        let b = GP_BRICK_BASE+i*4
+        if s[b+3] > 0.0 && gp_dist(s,b,x,y,z) < r*r {
+            let bx = s[b]
+            let by = s[b+1]
+            let bz = s[b+2]
+            s[b+3] = 0.0
+            gp_scatter(mut s,bx,by,bz,floor_y,1,false,false)
+        }
+    }
+    gp_credit(mut s,7.0)
+    1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_seat_base(s: [f64]) -> u64 {
+    GP_VEHICLE_BASE + gp_clamp(s[GP_SEAT],0.0,15.0).to_u64()*GP_VEHICLE_STRIDE
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_unseat(mut s: [f64]) {
+    s[GP_SEAT] = -1.0
+    s[8] = 0.0
+    s[15] = -1.0
+    s[GP_POSE_SERIAL] += 1.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn gp_toggle_vehicle_impl(mut s: [f64], px: f64, py: f64, pz: f64) -> i32 {
+    if !gp_ok(s) || !gp_valid(px,py,pz) { return -1 }
+    if s[GP_SEAT] >= 0.0 {
+        let b = gp_seat_base(s)
+        s[16] = s[b]-5.5*std.f64.sin(s[b+9])
+        s[17] = s[b+1]
+        s[18] = s[b+2]+5.5*std.f64.cos(s[b+9])
+        s[GP_FLOOR] = s[b+8]
+        if s[17] > s[GP_FLOOR]+2.0 { s[GP_JET] = 0.01 }
+        gp_unseat(mut s)
+        return -1
+    }
+    let nearest: i32 = -1
+    let best: f64 = 196.0
+    for i in 0u64..GP_VEHICLE_COUNT {
+        let b = GP_VEHICLE_BASE+i*14
+        let d = gp_dist(s,b,px,py,pz)
+        if d <= best && s[GP_GRAB] != b.to_f64() {
+            best = d
+            nearest = i.to_i32()
+        }
+    }
+    if nearest >= 0 {
+        let b = GP_VEHICLE_BASE+nearest.to_u64()*14
+        s[GP_SEAT] = nearest.to_f64()
+        s[8] = s[b+11]
+        s[15] = s[b+GP_VEHICLE_OMR]
+        s[16] = s[b]
+        s[17] = s[b+1]+2.0
+        s[18] = s[b+2]
+        s[19] = 0.0
+        s[GP_JET] = 0.0
+        s[GP_FLOOR] = s[b+8]
+        s[GP_POSE_SERIAL] += 1.0
+        gp_credit(mut s,3.0)
+    }
+    nearest
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_road(s: [f64], b: u64) -> bool {
+    s[b+7] < 4.0 && s[b+8] == 44.4
+}
+
+// Half-width of a yawed 8 x 16 envelope. Leave room for the shoulders
+// of the car on a turn, even when the centre is still inside a lane.
+@budget(max_heap_allocs: 0)
+priv fn gp_span(yaw: f64) -> f64 {
+    4.0*std.f64.abs(std.f64.sin(yaw))+8.0*std.f64.abs(std.f64.cos(yaw))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_wrap(z: f64) -> f64 {
+    z-144.0*std.f64.floor((z+24.0)/144.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_headway_free(s: [f64], b: u64, x: f64, z: f64, span: f64) -> bool {
+    for j in 0u64..GP_VEHICLE_COUNT {
+        let v = GP_VEHICLE_BASE+j*GP_VEHICLE_STRIDE
+        if b == v || !gp_road(s,v) { continue }
+        let dz = std.f64.abs(s[v+2]-z)
+        if dz >= 18.0 && dz <= 126.0 { continue }
+        if std.f64.abs(x-s[v]) < span+gp_span(s[v+9])+0.1 { return false }
+    }
+    if s[GP_BOSS+6] > 0.0 && std.f64.abs(x-s[GP_BOSS]) < span+6.0 && std.f64.abs(z-s[GP_BOSS+2]) < 14.0 { return false }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_road_free(s: [f64], b: u64, x: f64, z: f64, span: f64) -> bool {
+    if !gp_headway_free(s,b,x,z,span) { return false }
+    for j in 0u64..GP_NPC_COUNT {
+        if !gp_crossing(j) { continue }
+        let n = GP_NPC_BASE+j*10
+        if std.f64.abs(s[n]-x) < span+1.6 && std.f64.abs(s[n+2]-z) < 10.6 { return false }
+    }
+    for j in 0u64..GP_ENEMY_COUNT {
+        let n = GP_ENEMY_BASE+j*14
+        if s[n+6] > 0.0 && std.f64.abs(s[n]-x) < span+1.6 && std.f64.abs(s[n+2]-z) < 10.6 { return false }
+    }
+    true
+}
+
+// Repair a pre-existing overlap (snapshot, magnet release or new boss)
+// before cruise control. Normal driving never needs to relocate a car.
+@budget(max_heap_allocs: 0)
+priv fn gp_rejoin(mut s: [f64], b: u64) {
+    let span = gp_span(s[b+9])
+    if gp_headway_free(s,b,s[b],s[b+2],span) { return }
+    for k in 0u64..288 {
+        let sign: f64 = if k%2 == 0 { -1.0 } else { 1.0 }
+        let z = gp_wrap(s[b+2]+sign*(k/2+1).to_f64()*0.5)
+        if gp_road_free(s,b,s[b],z,span) {
+            s[b+2] = z
+            s[b+5] = 0.0
+            return
+        }
+    }
+}
+
+// Commit steering and motion together. Each substep is shorter than one
+// stud, so a failed rotation or a curb impact cannot skip a contact.
+@budget(max_heap_allocs: 0)
+priv fn gp_road_move(mut s: [f64], b: u64, dt: f64, yaw: f64, cruising: bool) {
+    let count = 1u64+gp_clamp(std.f64.floor(dt*(std.f64.abs(s[b+3])+std.f64.abs(s[b+5]))),0.0,8.0).to_u64()
+    let h = dt/count.to_f64()
+    let turn = (yaw-s[b+9])/count.to_f64()
+    let center: f64 = if s[b] < -88.0 { -99.0 } else { -77.0 }
+    for step in 0u64..count {
+        let heading = s[b+9]+turn
+        let span = gp_span(heading)
+        let limit = 9.0-span
+        let raw = s[b]+s[b+3]*h
+        let x = gp_clamp(raw,center-limit,center+limit)
+        let next = s[b+2]+s[b+5]*h
+        let z = if cruising { gp_wrap(next) } else { gp_clamp(next,-16.0,112.5) }
+        if !gp_road_free(s,b,x,z,span) {
+            // Slide along an occupied lane if only the steering was blocked.
+            let old_span = gp_span(s[b+9])
+            if gp_road_free(s,b,s[b],z,old_span) { s[b+2] = z }
+            else { s[b+5] *= (if cruising { 0.0 } else { -0.16 }) }
+            s[b+3] *= -0.18
+            break
+        }
+        s[b+9] = heading
+        s[b] = x
+        s[b+2] = z
+        if raw != x { s[b+3] *= -0.22 }
+        if !cruising && next != z { s[b+5] *= -0.22 }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_traffic(mut s: [f64], dt: f64) {
+    for i in 0u64..GP_VEHICLE_COUNT {
+        let b = GP_VEHICLE_BASE+i*GP_VEHICLE_STRIDE
+        if !gp_road(s,b) || s[GP_SEAT] == i.to_f64() || s[GP_GRAB] == b.to_f64() { continue }
+        gp_rejoin(mut s,b)
+        let lane = gp_lane(s[b])
+        let target = gp_lane_x(lane)
+        let dir: f64 = if lane < 2 { 1.0 } else { -1.0 }
+        let ideal = dir*GP_TAU*0.25
+        let diff = ideal-s[b+9]
+        let yaw = s[b+9]+gp_clamp(std.f64.atan2(std.f64.sin(diff),std.f64.cos(diff)),-dt*3.0,dt*3.0)
+        let dx = target-s[b]
+        s[b+3] = gp_clamp(dx/dt,-4.0,4.0)
+        let span = gp_span(yaw)
+        let room: f64 = 144.0
+        for j in 0u64..GP_VEHICLE_COUNT {
+            let v = GP_VEHICLE_BASE+j*GP_VEHICLE_STRIDE
+            if v == b || !gp_road(s,v) || std.f64.abs(s[v]-s[b]) >= span+gp_span(s[v+9])+0.2 { continue }
+            let ahead = (s[v+2]-s[b+2])*dir
+            if ahead < 0.0 { ahead += 144.0 }
+            if ahead-18.1 < room { room = ahead-18.1 }
+        }
+        // Slow for a walker before they reach our lane. Cars already on
+        // the stripes clear them, with the walker waiting at the near edge.
+        for j in 0u64..GP_NPC_COUNT {
+            if !gp_crossing(j) { continue }
+            let n = GP_NPC_BASE+10*j
+            if std.f64.abs(s[n]-target) > 11.0 { continue }
+            let ahead = (s[n+2]-s[b+2])*dir
+            if ahead >= 10.6 && ahead-11.0 < room { room = ahead-11.0 }
+        }
+        if s[GP_BOSS+6] > 0.0 && std.f64.abs(s[GP_BOSS]-s[b]) < span+6.0 {
+            let ahead = (s[GP_BOSS+2]-s[b+2])*dir
+            if ahead > 0.0 && ahead-14.2 < room { room = ahead-14.2 }
+        }
+        let cruise = 10.0+1.5*(i%4).to_f64()
+        let speed = gp_clamp(room*1.6,0.0,cruise)
+        let current = s[b+5]*dir
+        s[b+5] = dir*gp_clamp(current+gp_clamp(speed-current,-24.0*dt,9.0*dt),0.0,gp_clamp(room/dt,0.0,cruise))
+        gp_road_move(mut s,b,dt,yaw,true)
+        s[b+4] -= dt*38.0
+        s[b+1] += dt*s[b+4]
+        if s[b+1] <= s[b+8] {
+            s[b+1] = s[b+8]
+            s[b+4] = 0.0
+        }
+        s[b+10] = s[b+4]*0.015
+        s[b+11] = std.f64.sqrt(gp_sq(s[b+3],s[b+4],s[b+5]))
+        s[b+12] -= dt
+        s[b+13] -= dt
+    }
+}
+
+// Move_up boosts ground vehicles. Tool 8 boosts any seated vehicle.
+@budget(max_heap_allocs: 0)
+priv fn gp_drive(mut s: [f64], dt: f64, yaw: f64, pitch: f64, fwd: f64, right: f64, up: f64) {
+    let b = gp_seat_base(s)
+    let k = s[b+7]
+    let air = k == 4.0 || k == 5.0 || k == 7.0
+    let boat = k == 6.0
+    let old_yaw = s[b+9]
+    let diff = yaw-old_yaw
+    s[b+9] += dt*(right*2.35+std.f64.atan2(std.f64.sin(diff),std.f64.cos(diff))*1.6)
+    if !air && up > 0.5 { s[b+12] = 0.45 }
+    s[b+12] -= dt
+    s[b+13] -= dt
+    let boosted = s[b+12] > 0.0
+    let speed: f64 = if k == 7.0 { 290.0 } else if k == 4.0 { 105.0 } else if k == 2.0 { 88.0 } else if boat { 38.0 } else { 54.0 }
+    let target = speed*fwd*(if boosted { 1.8 } else { 1.0 })
+    let grip = dt*(if air { 2.0 } else if boat { 2.8 } else { 6.0-3.8*std.f64.abs(right) })
+    s[b+3] += (target*std.f64.cos(s[b+9])-s[b+3])*grip
+    s[b+5] += (target*std.f64.sin(s[b+9])-s[b+5])*grip
+    if air {
+        s[b+GP_VEHICLE_PITCH] += (pitch-s[b+GP_VEHICLE_PITCH])*dt*3.0
+        s[b+4] += (speed*(up*0.72+fwd*std.f64.sin(s[b+10]))-s[b+4])*dt*3.0
+    } else if boat {
+        s[b+4] = 0.0
+        s[b+10] = 0.045*std.f64.sin(s[GP_TIME]*3.0)
+    } else {
+        let ramp = std.f64.abs(s[b]+81.5) < 3.5 && std.f64.abs(s[b+2]-76.0) < 3.0
+        if ramp && s[b+11] > 20.0 && s[b+13] <= 0.0 && s[b+1] <= s[b+8]+0.3 {
+            s[b+4] = 27.0
+            s[b+13] = 1.25
+            s[GP_SCORE] += 75.0
+        }
+        s[b+4] -= dt*38.0
+        s[b+10] = s[b+4]*0.015
+    }
+    if gp_road(s,b) {
+        let heading = s[b+9]
+        s[b+9] = old_yaw
+        gp_road_move(mut s,b,dt,heading,false)
+        s[b+1] += dt*s[b+4]
+    } else {
+        for j in 0u64..3 { s[b+j] += dt*s[b+3+j] }
+    }
+    if boat {
+        s[b+1] = 36.0+0.12*std.f64.sin(s[GP_TIME]*3.0)
+        if s[b+6] == 21.0 {
+            s[b+2] = gp_clamp(s[b+2],81.0,93.0)
+            s[b] = gp_clamp(s[b],334.0,654.0)
+        } else {
+            s[b+2] = gp_clamp(s[b+2],50.0,200.0)
+            s[b] = gp_clamp(s[b],-752.0,-328.0)
+        }
+    } else if s[b+1] <= s[b+8] {
+        s[b+1] = s[b+8]
+        s[b+4] = 0.0
+        if !air { s[b+10] = 0.0 }
+    }
+    s[b+11] = std.f64.sqrt(gp_sq(s[b+3],s[b+4],s[b+5]))
+    s[8] = s[b+11]
+    s[16] = s[b]
+    s[17] = s[b+1]+2.0
+    s[18] = s[b+2]
+}
+
+// Directed pick shared by mining, magnet, ice and swept projectile collisions.
+@derive(Copy)
+priv struct GpRay {
+    priv x: f64
+    priv y: f64
+    priv z: f64
+    priv dx: f64
+    priv dy: f64
+    priv dz: f64
+    priv reach: f64
+    priv hit: u64
+    priv weak: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_aim(x: f64,y: f64,z: f64,dx: f64,dy: f64,dz: f64,range: f64) -> GpRay {
+    let d = std.f64.sqrt(gp_sq(dx,dy,dz))
+    let scale = if d < 0.00001 { 0.0 } else { 1.0/d }
+    GpRay { x:x, y:y, z:z, dx:if scale == 0.0 { 1.0 } else { dx*scale }, dy:dy*scale, dz:dz*scale, reach:range, hit:0, weak:false }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_pick(mut ray: GpRay, s: [f64], b: u64, height: f64, radius: f64) {
+    let x = s[b]-ray.x
+    let y = s[b+1]+height-ray.y
+    let z = s[b+2]-ray.z
+    let along = x*ray.dx+y*ray.dy+z*ray.dz
+    let side = gp_sq(x,y,z)-along*along
+    if side > radius*radius || along < -radius { return }
+    let chord = std.f64.sqrt(radius*radius-side)
+    if along+chord < 0.0 { return }
+    let entry = along-chord
+    if entry > ray.reach { return }
+    ray.reach = if entry > 0.0 { entry } else { 0.0 }
+    ray.hit = b
+    ray.weak = b == GP_BOSS && height > 9.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_targets(mut ray: GpRay,s: [f64]) {
+    for i in 0u64..25 {
+        let b = GP_ENEMY_BASE+i*14
+        if s[b+6] > 0.0 {
+            if b == GP_BOSS {
+                gp_pick(mut ray,s,b,4.0,4.6)
+                gp_pick(mut ray,s,b,10.6,3.0)
+            } else {
+                gp_pick(mut ray,s,b,1.9,2.1)
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_walls(mut ray: GpRay,s: [f64]) {
+    for i in 0u64..88 {
+        let b = GP_BRICK_BASE+i*4
+        if s[b+3] > 0.0 { gp_pick(mut ray,s,b,0.0,0.77) }
+    }
+}
+
+// [xyz, velocity xyz, seconds left, tool (12 = enemy bolt), floor, yaw, pitch]
+@budget(max_heap_allocs: 0)
+priv fn gp_fire(mut s: [f64], ray: GpRay, kind: f64, floor_y: f64) -> u32 {
+    let speed: f64 = if kind == 2.0 { 22.0 } else if kind == 3.0 { 0.0 } else if kind == 5.0 { 74.0 } else if kind == 11.0 { 138.0 } else if kind == 12.0 { 27.0 } else { 152.0 }
+    let life: f64 = if kind == 2.0 { 1.55 } else if kind == 3.0 { 2.1 } else { 3.0 }
+    for i in 0u64..32 {
+        let b = GP_SHOT_BASE+i*11
+        if s[b+6] <= 0.0 {
+            gp_xyz(mut s,b,ray.x,ray.y,ray.z)
+            let lift: f64 = if kind == 2.0 { 12.0 } else { 0.0 }
+            gp_xyz(mut s,b+3,ray.dx*speed,ray.dy*speed+lift,ray.dz*speed)
+            s[b+6] = life
+            s[b+7] = kind
+            s[b+8] = floor_y
+            s[b+9] = std.f64.atan2(ray.dz,ray.dx)
+            s[b+10] = std.f64.atan2(ray.dy,std.f64.sqrt(ray.dx*ray.dx+ray.dz*ray.dz))
+            return 1
+        }
+    }
+    0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_place(mut s: [f64], ray: GpRay) -> u32 {
+    let x = gp_round(ray.x+6.0*ray.dx)
+    let y = gp_plate(ray.y+6.0*ray.dy)
+    let z = gp_round(ray.z+6.0*ray.dz)
+    if !gp_valid(x,y,z) { return 0 }
+    let slot: u64 = 0
+    for i in 0u64..88 {
+        let b = GP_BRICK_BASE+4*i
+        if s[b+3] <= 0.0 {
+            if slot == 0 { slot = b }
+        } else if s[b] == x && s[b+2] == z && std.f64.abs(s[b+1]-y) < 1.19 { return 0 }
+    }
+    if slot == 0 { return 0 }
+    gp_xyz(mut s,slot,x,y,z)
+    s[slot+3] = 1.0+((slot/4)%6).to_f64()
+    gp_credit(mut s,1.0)
+    1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_magnet(mut s: [f64], mut ray: GpRay) -> u32 {
+    if s[GP_GRAB] > 0.0 {
+        let b = s[GP_GRAB].to_u64()
+        gp_xyz(mut s,b+3,ray.dx*62.0,ray.dy*62.0+16.0,ray.dz*62.0)
+        if b < GP_VEHICLE_BASE { s[b+13] = 0.85 }
+        s[GP_GRAB] = 0.0
+        return 1
+    }
+    gp_targets(mut ray,s)
+    for i in 0u64..16 {
+        if i.to_f64() != s[GP_SEAT] { gp_pick(mut ray,s,GP_VEHICLE_BASE+i*14,1.4,3.5) }
+    }
+    for i in 0u64..96 {
+        let b = GP_DEBRIS_BASE+i*9
+        if s[b+6] > 0.0 { gp_pick(mut ray,s,b,0.0,1.6) }
+    }
+    if ray.hit == 0 { return 0 }
+    s[GP_GRAB] = ray.hit.to_f64()
+    gp_xyz(mut s,47,ray.dx*8.0,ray.dy*8.0+5.0,ray.dz*8.0)
+    1
+}
+
+@budget(max_heap_allocs: 0)
+pub fn gp_use_tool_impl(mut s: [f64], tool: u32, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64) -> u32 {
+    if !gp_ok(s) || tool > 11 || !gp_valid(ox,oy,oz) || !gp_valid(dx,dy,dz) { return 0 }
+    if tool >= 9 && s[GP_MODE] != 1.0 && s[GP_MODE] != 2.0 { return 0 }
+    let ray = gp_aim(ox,oy,oz,dx,dy,dz,72.0)
+    s[GP_TOOL] = tool.to_f64()
+    let floor_y = if oy < s[GP_FLOOR] { oy } else { s[GP_FLOOR] }
+    if tool == 0 { return gp_place(mut s,ray) }
+    if tool == 1 {
+        ray.reach = 12.0
+        gp_walls(mut ray,s)
+        if ray.hit == 0 { return 0 }
+        let b = ray.hit
+        let x = s[b]
+        let y = s[b+1]
+        let z = s[b+2]
+        s[b+3] = 0.0
+        gp_scatter(mut s,x,y,z,floor_y,1,false,false)
+        gp_credit(mut s,6.0)
+        return 1
+    }
+    if tool == 6 { return gp_magnet(mut s,mut ray) }
+    if tool == 7 {
+        gp_targets(mut ray,s)
+        let b = ray.hit
+        if b == 0 { return 0 }
+        s[b+8] = 5.0
+        gp_xyz(mut s,b+3,0.0,0.0,0.0)
+        for i in 0u64..12 {
+            let d = ray.reach*i.to_f64()/12.0
+            gp_fx(mut s,ox+d*ray.dx,oy+d*ray.dy,oz+d*ray.dz,0.0,0.0,0.0,37.0,1.0)
+        }
+        gp_credit(mut s,4.0)
+        return 1
+    }
+    if tool == 8 {
+        if s[GP_SEAT] >= 0.0 {
+            let vehicle = gp_seat_base(s)
+            s[vehicle+12] = 2.5
+        } else {
+            if s[GP_JET] == 0.0 { s[GP_FLOOR] = floor_y }
+            s[GP_JET] = 1.2
+            s[19] = 24.0
+            gp_credit(mut s,5.0)
+        }
+        return 1
+    }
+    if tool == 9 || tool == 10 {
+        let b = if tool == 9 { GP_HOLE } else { GP_TWISTER }
+        s[b] = if tool == 9 { 8.0 } else { 10.0 }
+        gp_xyz(mut s,b+1,ox+ray.dx*16.0,floor_y+(if tool == 9 { 5.0 } else { 0.0 }),oz+ray.dz*16.0)
+        if tool == 9 {
+            s[50] = ray.dx*34.0
+            s[51] = ray.dz*34.0
+            s[52] = 0.45
+            s[b+1] = ox
+            s[b+3] = oz
+        }
+        return 1
+    }
+    if tool == 11 {
+        let meteor = gp_aim(ox+ray.dx*26.0-42.0,floor_y+210.0,oz+ray.dz*26.0,42.0,-210.0,0.0,240.0)
+        return gp_fire(mut s,meteor,11.0,floor_y)
+    }
+    if tool == 3 {
+        ray.x += ray.dx*5.0
+        ray.y = floor_y+0.6
+        ray.z += ray.dz*5.0
+    }
+    if (tool == 4 || tool == 5) && s[GP_SEAT] >= 0.0 {
+        ray.x = s[16]+4.0*ray.dx
+        ray.y = s[17]+1.0
+        ray.z = s[18]+4.0*ray.dz
+    }
+    gp_fire(mut s,ray,tool.to_f64(),floor_y)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_hurt(mut s: [f64], amount: f64) {
+    if s[27] > 0.0 { return }
+    s[GP_HP] -= amount
+    s[27] = 0.75
+    if s[GP_HP] <= 0.0 {
+        gp_unseat(mut s)
+        s[GP_HP] = 100.0
+        s[GP_COMBO] = 0.0
+        s[27] = 4.0
+        s[GP_GRAB] = 0.0
+        s[GP_JET] = 0.0
+        s[19] = 0.0
+        s[GP_FLOOR] = 44.4
+        gp_xyz(mut s,16,-87.5,44.4,116.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_shots(mut s: [f64], dt: f64) {
+    for i in 0u64..32 {
+        let b = GP_SHOT_BASE+i*11
+        if s[b+6] <= 0.0 { continue }
+        let k = s[b+7]
+        let ground = s[b+8]
+        s[b+6] -= dt
+        if k == 2.0 { s[b+4] -= dt*26.0 }
+        let distance = dt*std.f64.sqrt(gp_sq(s[b+3],s[b+4],s[b+5]))
+        let ray = gp_aim(s[b],s[b+1],s[b+2],s[b+3],s[b+4],s[b+5],distance)
+        if k == 4.0 || k == 5.0 {
+            gp_targets(mut ray,s)
+            gp_walls(mut ray,s)
+        } else if k == 12.0 {
+            gp_pick(mut ray,s,16,1.4,2.1)
+        }
+        let x = ray.x+ray.dx*ray.reach
+        let y = ray.y+ray.dy*ray.reach
+        let z = ray.z+ray.dz*ray.reach
+        gp_xyz(mut s,b,x,y,z)
+        if k == 2.0 && y <= ground+0.3 {
+            s[b+1] = ground+0.3
+            s[b+4] = std.f64.abs(s[b+4])*0.35
+            s[b+3] *= 0.52
+            s[b+5] *= 0.52
+        }
+        let landed = (k == 11.0 || k == 5.0 || k == 4.0) && y < ground
+        if ray.hit == 0 && !landed && s[b+6] > 0.0 { continue }
+        s[b+6] = 0.0
+        if k == 12.0 {
+            if ray.hit != 0 { gp_hurt(mut s,8.0) }
+        } else if k == 4.0 {
+            if ray.hit >= GP_BRICK_BASE {
+                s[ray.hit+3] = 0.0
+                gp_scatter(mut s,x,y,z,ground,1,false,false)
+            } else if ray.hit != 0 {
+                gp_hit(mut s,ray.hit,if ray.weak { 180.0 } else { 36.0 },ray.dx*24.0,8.0,ray.dz*24.0)
+            }
+            gp_burst(mut s,x,y,z,4.0,5,1.0)
+        } else {
+            let power: f64 = if k == 11.0 { 52.0 } else if k == 3.0 { 31.0 } else if k == 5.0 { 22.0 } else { 15.0 }
+            let iy = if y < ground { ground } else { y }
+            let fired = gp_trigger_explosion_impl(mut s,x,iy,z,power)
+            if k == 11.0 && fired > 0 {
+                gp_scatter(mut s,x,iy+4.0,z,ground,32,true,false)
+                gp_burst(mut s,x,iy+14.0,z,21.0,32,2.0)
+            }
+        }
+    }
+}
+
+// Apply softened inverse-square attraction or the funnel's rising tangential flow.
+@budget(max_heap_allocs: 0)
+priv fn gp_field(mut s: [f64], b: u64, dt: f64) {
+    for j in 0u64..2 {
+        let c = GP_HOLE+j*4
+        if s[c] <= 0.0 { continue }
+        let dx = s[c+1]-s[b]
+        let dy = s[c+2]-s[b+1]
+        let dz = s[c+3]-s[b+2]
+        let r2 = gp_sq(dx,dy,dz)+9.0
+        if r2 > 2304.0 { continue }
+        let f = dt/std.f64.sqrt(r2)
+        if j == 0 {
+            let pull = 15000.0*f/r2
+            s[b+3] += dx*pull-dz*f*12.0
+            s[b+4] += dy*pull+32.0*dt
+            s[b+5] += dz*pull+dx*f*12.0
+        } else {
+            s[b+3] += (dx*38.0-dz*53.0)*f
+            s[b+4] += 74.0*dt
+            s[b+5] += (dz*38.0+dx*53.0)*f
+        }
+        for k in 3u64..6 { s[b+k] = gp_clamp(s[b+k],-64.0,64.0) }
+    }
+}
+
+// The bridge parks the food truck, awning and crates on the west
+// pavement at (-115.2, 98). Bend the walk around its service counter.
+@budget(max_heap_allocs: 0)
+priv fn gp_walk_edge(z: f64) -> f64 {
+    -116.0+5.45*gp_clamp((11.0-std.f64.abs(z-98.0))/5.0,0.0,1.0)
+}
+
+// The same conservative body box covers a turning driver and a straight
+// bus. Bypass trigonometry for lane-aligned vehicles in the inner loop.
+@budget(max_heap_allocs: 0)
+priv fn gp_clearance(s: [f64], v: u64) -> f64 {
+    if std.f64.abs(std.f64.abs(s[v+9])-GP_TAU*0.25) < 0.001 { 5.65 }
+    else { gp_span(s[v+9])+1.6 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_bound_actor(mut s: [f64], b: u64) -> bool {
+    if b == GP_BOSS { return false }
+    let contacted = false
+    let citizen = b < GP_ENEMY_BASE
+    let crossing = citizen && gp_crossing((b-GP_NPC_BASE)/10)
+    let city = citizen || gp_city(s[b],s[b+2])
+    if !city && (s[b] < -135.0 || s[b] > -41.0 || s[b+2] < -40.0 || s[b+2] > 136.0) { return false }
+    if crossing {
+        s[b+2] = s[b+9]
+        s[b] = gp_clamp(s[b],-117.5,-58.5)
+    } else if citizen {
+        let home: f64 = if s[b+8] < -88.0 { -114.0 } else { -62.0 }
+        s[b+2] = gp_clamp(s[b+2],-21.0,117.0)
+        if home < -88.0 { s[b] = gp_clamp(s[b],gp_walk_edge(s[b+2]),-110.5) }
+        else { s[b] = gp_clamp(s[b],-65.5,-60.0) }
+    } else if city {
+        s[b] = gp_clamp(s[b],-117.5,-58.5)
+        s[b+2] = gp_clamp(s[b+2],-21.0,117.0)
+    }
+    for i in 0u64..GP_VEHICLE_COUNT {
+        let v = GP_VEHICLE_BASE+i*GP_VEHICLE_STRIDE
+        let dz = s[b+2]-s[v+2]
+        let dx = s[b]-s[v]
+        if std.f64.abs(dz) >= 10.6 || std.f64.abs(dx) >= 11.0 { continue }
+        let clear = gp_clearance(s,v)
+        if std.f64.abs(dx) >= clear { continue }
+        // A second correction may return to the original point in a
+        // narrow gap. Report both contacts even if net displacement is zero.
+        contacted = true
+        // Keep a pedestrian on their stripes. A normal sidewalk walker
+        // always yields outwards. Foes can slide around either bumper.
+        if !citizen && 10.6-std.f64.abs(dz) < clear-std.f64.abs(dx) {
+            s[b+2] = s[v+2]+(if dz < 0.0 { -10.61 } else { 10.61 })
+        } else {
+            s[b] = s[v]+(if dx < 0.0 { -clear-0.01 } else { clear+0.01 })
+        }
+    }
+    if city {
+        s[b] = gp_clamp(s[b],-117.5,-58.5)
+        s[b+2] = gp_clamp(s[b+2],-21.0,117.0)
+    }
+    if citizen {
+        s[b+1] = if s[b] > -108.0 && s[b] < -68.0 { 44.4 } else { 44.8 }
+    }
+    contacted
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_spacing(a: u64, b: u64) -> f64 {
+    if a == GP_BOSS || b == GP_BOSS { 8.0 }
+    else if a >= GP_ENEMY_BASE || b >= GP_ENEMY_BASE { 5.0 }
+    else { 3.2 }
+}
+
+// A last push into a wall or an adjacent car can invalidate a solved
+// pair. Validate against the already committed prefix in crowded corners.
+@budget(max_heap_allocs: 0)
+priv fn gp_actor_free(s: [f64], bodies: [u64], i: u64, x: f64, z: f64) -> bool {
+    let b = bodies[i]
+    if b < GP_ENEMY_BASE && !gp_crossing((b-GP_NPC_BASE)/10) {
+        if x < gp_walk_edge(z) || x > -60.0 { return false }
+    }
+    for j in 0u64..i {
+        let a = bodies[j]
+        let dx = x-s[a]
+        let dz = z-s[a+2]
+        let gap = gp_spacing(a,b)
+        if dx*dx+dz*dz < gap*gap { return false }
+    }
+    for j in 0u64..GP_VEHICLE_COUNT {
+        let v = GP_VEHICLE_BASE+j*GP_VEHICLE_STRIDE
+        if std.f64.abs(z-s[v+2]) < 10.6 && std.f64.abs(x-s[v]) < gp_clearance(s,v) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_actor_index(b: u64) -> u64 {
+    if b < GP_ENEMY_BASE { (b-GP_NPC_BASE)/10 } else { GP_NPC_COUNT+(b-GP_ENEMY_BASE)/14 }
+}
+
+// A jam must not evict an actor across an occupied lane. Leave room for
+// the previous positions of the unsolved suffix so each can safely wait.
+@budget(max_heap_allocs: 0)
+priv fn gp_reserved(previous: [f64], bodies: [u64], n: u64, i: u64, x: f64, z: f64) -> bool {
+    let start = i+1
+    for j in start..n {
+        let a = bodies[j]
+        let index = 2*gp_actor_index(a)
+        let gap = gp_spacing(a,bodies[i])
+        if gp_sq(x-previous[index],0.0,z-previous[index+1]) < gap*gap { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_contacts(mut s: [f64], previous: [f64]) {
+    let bodies: [u64; 57] = [0; 57]
+    let n: u64 = 0
+    if s[GP_BOSS+6] > 0.0 {
+        bodies[0] = GP_BOSS
+        n = 1
+    }
+    for i in 0u64..GP_NPC_COUNT {
+        bodies[n] = GP_NPC_BASE+10*i
+        n += 1
+    }
+    for i in 0u64..GP_ENEMY_COUNT {
+        let b = GP_ENEMY_BASE+14*i
+        if s[b+6] > 0.0 {
+            bodies[n] = b
+            n += 1
+        }
+    }
+    for iteration in 0u64..5 {
+        let changed = false
+        for i in 0u64..n {
+            let b = bodies[i]
+            let bx = s[b]
+            let bz = s[b+2]
+            if gp_bound_actor(mut s,b) || bx != s[b] || bz != s[b+2] { changed = true }
+            for j in 0u64..i {
+                let a = bodies[j]
+                let dz = s[b+2]-s[a+2]
+                if std.f64.abs(dz) >= 8.0 { continue }
+                let dx = s[b]-s[a]
+                let d2 = dx*dx+dz*dz
+                let gap = gp_spacing(a,b)
+                if d2 >= gap*gap { continue }
+                let d = std.f64.sqrt(d2)
+                let nx = if d < 0.00001 { 0.0 } else { dx/d }
+                let nz = if d < 0.00001 { 1.0 } else { dz/d }
+                let push = gap+0.04-d
+                let share = if a == GP_BOSS { 0.0 } else { push*0.5 }
+                s[a] -= nx*share
+                s[a+2] -= nz*share
+                s[b] += nx*(push-share)
+                s[b+2] += nz*(push-share)
+                changed = true
+            }
+        }
+        if !changed { return }
+    }
+    // Rare jam recovery (e.g. a funnel collects a whole wave). Keep the
+    // closest legal point on a walker's route, then search the pavements.
+    for i in 0u64..n {
+        let b = bodies[i]
+        if b == GP_BOSS { continue }
+        let contacted = gp_bound_actor(mut s,b)
+        if previous.len() == 114 {
+            let index = gp_actor_index(b)*2
+            let x = previous[index]
+            let z = previous[index+1]
+            let small = gp_sq(x-s[b],0.0,z-s[b+2]) < 2.25
+            if small && !contacted && gp_actor_free(s,bodies,i,s[b],s[b+2]) && !gp_reserved(previous,bodies,n,i,s[b],s[b+2]) { continue }
+            if gp_actor_free(s,bodies,i,x,z) {
+                s[b] = x
+                s[b+2] = z
+                if b < GP_ENEMY_BASE { s[b+1] = if x > -108.0 && x < -68.0 { 44.4 } else { 44.8 } }
+                continue
+            }
+        }
+        if gp_actor_free(s,bodies,i,s[b],s[b+2]) { continue }
+        let citizen = b < GP_ENEMY_BASE
+        let crossing = citizen && gp_crossing((b-GP_NPC_BASE)/10)
+        let city = citizen || gp_city(s[b],s[b+2])
+        let west = s[b] < -88.0
+        let best: f64 = 1000000.0
+        let bx = s[b]
+        let bz = s[b+2]
+        for k in 0u64..288 {
+            let sign: f64 = if k%2 == 0 { -1.0 } else { 1.0 }
+            let distance = (k/4+1).to_f64()*0.5
+            let lateral = k%4 < 2
+            if citizen && lateral != crossing { continue }
+            let x = if lateral { s[b]+sign*distance } else { s[b] }
+            let z = if lateral { s[b+2] } else { s[b+2]+sign*distance }
+            if city && (x < -117.5 || x > -58.5 || z < -21.0 || z > 117.0) { continue }
+            if gp_actor_free(s,bodies,i,x,z) {
+                bx = x
+                bz = z
+                best = distance*distance
+                break
+            }
+        }
+        if best > 1.0 && city {
+            for k in 0u64..552 {
+                let row = k/138
+                if citizen && !crossing && row >= 2 { break }
+                let left = if row < 2 { west } else { !west }
+                let x: f64 = (if left { -116.0 } else { -65.5 })+(row%2).to_f64()*5.5
+                let z = if crossing { s[b+9] } else { (k%138).to_f64()-20.5 }
+                let d2 = gp_sq(x-s[b],0.0,z-s[b+2])
+                if d2 < best && gp_actor_free(s,bodies,i,x,z) {
+                    bx = x
+                    bz = z
+                    best = d2
+                }
+            }
+        }
+        s[b] = bx
+        s[b+2] = bz
+        if citizen { s[b+1] = if bx > -108.0 && bx < -68.0 { 44.4 } else { 44.8 } }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_people(mut s: [f64], dt: f64) {
+    for i in 0u64..GP_NPC_COUNT {
+        let b = GP_NPC_BASE+i*10
+        s[b+5] -= dt
+        if s[GP_TWISTER] > 0.0 && gp_dist(s,b,s[43],s[44],s[45]) < 1156.0 {
+            let x = s[43]
+            let z = s[45]
+            gp_panic(mut s,b,x,z)
+        } else if s[b+5] <= 0.0 {
+            for j in 0u64..25 {
+                let e = GP_ENEMY_BASE+j*14
+                if s[e+6] > 0.0 && s[e+8] <= 0.0 && gp_dist(s,b,s[e],s[e+1],s[e+2]) < 100.0 {
+                    let x = s[e]
+                    let z = s[e+2]
+                    gp_panic(mut s,b,x,z)
+                    break
+                }
+            }
+        }
+        let vx = s[b+6]
+        let vz = s[b+7]
+        if gp_crossing(i) {
+            if s[b+5] > 0.0 { s[b+8] = if s[b] < -88.0 { -114.0 } else { -62.0 } }
+            else if std.f64.abs(s[b+8]-s[b]) < 0.1 { s[b+8] = -176.0-s[b+8] }
+            let speed: f64 = if s[b+5] > 0.0 { 11.0 } else { 4.8 }
+            vx = gp_clamp((s[b+8]-s[b])/dt,-speed,speed)
+            vz = 0.0
+        } else if s[b+5] <= 0.0 {
+            let a = s[GP_TIME]*0.42+i.to_f64()
+            let dx = s[b+8]-s[b]
+            let dz = s[b+9]+9.0*std.f64.sin(a)-s[b+2]
+            let v = 3.8/std.f64.sqrt(1.0+dx*dx+dz*dz)
+            vx = dx*v
+            vz = dz*v
+        }
+        let old_x = s[b]
+        let old_z = s[b+2]
+        s[b] += vx*dt
+        s[b+2] += vz*dt
+        let _contacted = gp_bound_actor(mut s,b)
+        let dx = s[b]-old_x
+        let dz = s[b+2]-old_z
+        if dx*dx+dz*dz > 0.000001 {
+            s[b+3] = std.f64.atan2(-dx,-dz)
+            if std.f64.floor(s[GP_TIME]*15.0) > std.f64.floor((s[GP_TIME]-dt)*15.0) {
+                s[b+4] += std.f64.sqrt(dx*dx+dz*dz)*1.8/(dt*15.0)
+            }
+        }
+    }
+}
+
+// Enemy [xyz, velocity xyz, hp, kind, ice seconds, cooldown, ground,
+// yaw, gait, stagger]. A held/frozen enemy can't attack or home.
+@budget(max_heap_allocs: 0)
+priv fn gp_enemies(mut s: [f64], dt: f64) {
+    for i in 0u64..25 {
+        let b = GP_ENEMY_BASE+i*14
+        if s[b+6] <= 0.0 || s[GP_GRAB] == b.to_f64() { continue }
+        if s[b+8] > 0.0 {
+            s[b+8] -= dt
+            continue
+        }
+        let k = s[b+7]
+        let dx = s[16]-s[b]
+        let dz = s[18]-s[b+2]
+        let dy = s[17]-s[b+1]
+        let d = std.f64.sqrt(dx*dx+dz*dz+0.001)
+        s[b+9] -= dt
+        s[b+13] -= dt
+        let speed: f64 = if k == 0.0 { 10.5 } else if k == 1.0 { 8.5 } else if k == 2.0 { 11.0 } else { 5.0 }
+        if std.f64.floor(s[GP_TIME]*15.0) > std.f64.floor((s[GP_TIME]-dt)*15.0) { s[b+12] += speed/15.0 }
+        let reach: f64 = if k == 4.0 { 7.0 } else { 2.7 }
+        let close = d < reach && std.f64.abs(dy) < reach+2.0
+        if s[b+13] <= 0.0 {
+            let v = if close || (k == 2.0 && d < 19.0) { 0.0 } else { speed/d }
+            s[b+3] += (dx*v-s[b+3])*dt*5.0
+            s[b+5] += (dz*v-s[b+5])*dt*5.0
+            s[b+11] = -1.57079633-std.f64.atan2(dz,dx)
+            if k == 1.0 && s[b+1] <= s[b+10] && std.f64.sin(s[b+12]*0.43) > 0.85 {
+                s[b+4] = 13.0
+            }
+            if s[b+9] <= 0.0 {
+                if k == 2.0 && d < 54.0 {
+                    let shot = gp_aim(s[b],s[b+1]+1.0,s[b+2],dx,dy+0.6,dz,54.0)
+                    let fired = gp_fire(mut s,shot,12.0,0.0)
+                    s[b+9] = 1.0+fired.to_f64()*1.1
+                } else if close {
+                    gp_hurt(mut s,if k == 4.0 { 24.0 } else if k == 3.0 { 14.0 } else { 7.0 })
+                    s[b+9] = 1.4
+                }
+            }
+        }
+        if k == 2.0 {
+            let hover = s[b+10]+5.0+std.f64.sin(s[b+12]*0.3)
+            s[b+4] += ((hover-s[b+1])*15.0-s[b+4]*5.0)*dt
+        } else { s[b+4] -= dt*32.0 }
+        let city = gp_city(s[b],s[b+2])
+        gp_field(mut s,b,dt)
+        for j in 0u64..3 { s[b+j] += dt*s[b+3+j] }
+        if city {
+            if b == GP_BOSS {
+                s[b] = -88.0
+                s[b+2] = 14.0
+                s[b+3] = 0.0
+                s[b+5] = 0.0
+            } else {
+                s[b] = gp_clamp(s[b],-117.5,-58.5)
+                s[b+2] = gp_clamp(s[b+2],-21.0,117.0)
+            }
+        }
+        if s[b+1] < s[b+10] {
+            s[b+1] = s[b+10]
+            s[b+4] = 0.0
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_loose(mut s: [f64], dt: f64, first: u64, end: u64) {
+    for i in first..end {
+        let gold = i >= 96 && i < 160
+        let car = i >= 160
+        let b = if car { GP_VEHICLE_BASE+(i-160)*14 } else if gold { GP_COIN_BASE+(i-96)*8 } else { GP_DEBRIS_BASE+i*9 }
+        if s[GP_GRAB] == b.to_f64() { continue }
+        let ground = s[b+7]+(if gold { 0.35 } else { 0.6 })
+        if car {
+            ground = s[b+8]
+            if gp_road(s,b) || s[GP_SEAT] == (i-160).to_f64() || (s[b+1] <= ground && gp_sq(s[b+3],s[b+4],s[b+5]) < 0.001) { continue }
+        } else {
+            if s[b+6] <= 0.0 { continue }
+            s[b+6] -= dt
+            if s[b+6] <= 0.0 {
+                if !gold { s[12] -= 1.0 }
+                continue
+            }
+        }
+        if gold {
+            let d = gp_dist(s,b,s[16],s[17]+1.0,s[18])
+            if d < 12.25 {
+                s[b+6] = 0.0
+                s[GP_COINS] += 1.0
+                s[GP_SCORE] += 10.0
+                gp_credit(mut s,0.0)
+                continue
+            }
+            if d < 100.0 {
+                let pull = dt*16.0
+                s[b] += (s[16]-s[b])*pull
+                s[b+2] += (s[18]-s[b+2])*pull
+                s[b+1] += (s[17]+1.0-s[b+1])*pull
+            }
+        } else if !car { gp_field(mut s,b,dt) }
+        s[b+4] -= 32.0*dt
+        for j in 0u64..3 { s[b+j] += dt*s[b+3+j] }
+        if s[b+1] <= ground {
+            s[b+1] = ground
+            s[b+4] = if s[b+4] < -3.0 { -s[b+4]*0.46 } else { 0.0 }
+            s[b+3] *= 0.79
+            s[b+5] *= 0.79
+        }
+        if car { s[b+11] = std.f64.sqrt(gp_sq(s[b+3],s[b+4],s[b+5])) }
+    }
+}
+
+// No frame interpolation for smoke, fire, mist, exhaust or the vortex.
+@budget(max_heap_allocs: 0)
+priv fn gp_frame15(mut s: [f64]) {
+    s[GP_TICK] += 1.0
+    if s[GP_TWISTER] > 0.0 {
+        s[43] += 4.5/15.0
+        s[45] += std.f64.sin(s[GP_TICK]/15.0)*5.0/15.0
+    }
+    if s[GP_HOLE] > 0.0 && s[52] > 0.0 {
+        let travel = gp_clamp(s[52],0.0,1.0/15.0)
+        s[39] += travel*s[50]
+        s[41] += travel*s[51]
+        s[52] -= travel
+    }
+    gp_loose(mut s,1.0/15.0,0,96)
+    for i in 0u64..128 {
+        let b = GP_FX_BASE+i*8
+        if s[b+6] <= 0.0 { continue }
+        s[b+6] += 1.0
+        if s[b+6] > 45.0 {
+            s[b+6] = 0.0
+            s[11] -= 1.0
+            continue
+        }
+        let age = s[b+6]
+        if s[b+7] == 4.0 {
+            s[b+3] *= 0.92
+            s[b+4] = s[b+4]*0.94-1.85
+            s[b+5] *= 0.92
+            for j in 0u64..3 { s[b+j] += s[b+3+j]/15.0 }
+            continue
+        }
+        let phase = i.to_f64()+age*0.26
+        let plume = age > 13.0
+        let wind = if plume { 0.9*std.f64.sin(phase) } else { 0.0 }
+        s[b+3] = s[b+3]*0.89+wind
+        s[b+4] = s[b+4]*0.88+(if plume { 0.75 } else { 0.36 })
+        s[b+5] = s[b+5]*0.91-wind*0.45
+        for j in 0u64..3 { s[b+j] += s[b+3+j]/15.0 }
+    }
+    for i in 0u64..32 {
+        let b = GP_SHOT_BASE+i*11
+        if s[b+6] <= 0.0 { continue }
+        let k = s[b+7]
+        let x = s[b]
+        let y = s[b+1]
+        let z = s[b+2]
+        if k == 5.0 { gp_fx(mut s,x,y,z,0.0,1.0,0.0,33.0,3.0) }
+        if k == 11.0 { gp_burst(mut s,x,y,z,7.0,5,0.0) }
+        if k == 2.0 || k == 3.0 { gp_fx(mut s,x,y+1.0,z,0.0,4.0,0.0,41.0,2.0) }
+    }
+    if s[GP_JET] > 0.02 || (s[GP_SEAT] >= 0.0 && s[gp_seat_base(s)+12] > 0.0) {
+        let x = s[16]
+        let y = s[17]
+        let z = s[18]
+        gp_fx(mut s,x,y-1.0,z,0.0,-13.0,0.0,2.0,0.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_weather(mut s: [f64], dt: f64) {
+    s[37] -= dt
+    if s[GP_TWISTER] > 0.0 {
+        s[GP_TWISTER] -= dt
+    }
+    if s[GP_HOLE] > 0.0 {
+        s[GP_HOLE] -= dt
+        if s[GP_HOLE] < 0.000001 {
+            s[GP_HOLE] = 0.0
+            let x = s[39]
+            let y = s[40]
+            let z = s[41]
+            let pop = gp_trigger_explosion_impl(mut s,x,y,z,26.0)
+            if pop == 1 { gp_burst(mut s,x,y,z,28.0,48,2.0) }
+        }
+    }
+    s[23] += dt*15.0
+    if s[23] >= 0.999999999 {
+        s[23] -= 1.0
+        gp_frame15(mut s)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn gp_step_impl(mut s: [f64], dt: f64, px: f64, py: f64, pz: f64, yaw: f64, pitch: f64, move_fwd: f64, move_right: f64, move_up: f64) -> u32 {
+    if !gp_ok(s) || !(dt > 0.0 && dt <= 1.0) || !gp_valid(px,py,pz) || !gp_valid(yaw,pitch,move_up) || !gp_valid(move_fwd,move_right,0.0) { return 0 }
+    if s[GP_SEAT] < 0.0 {
+        s[16] = px
+        s[18] = pz
+        if s[GP_JET] <= 0.0 {
+            s[17] = py
+            s[GP_FLOOR] = py
+        }
+    }
+    let steps = std.f64.ceil(dt*60.0).to_u64()
+    let h = dt/steps.to_f64()
+    for i in 0u64..steps {
+        s[GP_TIME] += h
+        s[26] -= h
+        s[27] -= h
+        if s[26] <= 0.0 { s[GP_COMBO] = 0.0 }
+        if s[GP_MODE] == 1.0 { s[GP_HP] = gp_clamp(s[GP_HP]+h*13.0,0.0,100.0) }
+        if s[GP_SEAT] >= 0.0 {
+            gp_drive(mut s,h,yaw,gp_clamp(pitch,-1.45,1.45),gp_clamp(move_fwd,-1.0,1.0),gp_clamp(move_right,-1.0,1.0),gp_clamp(move_up,-1.0,1.0))
+        } else if s[GP_JET] > 0.0 {
+            s[GP_JET] = gp_clamp(s[GP_JET]-h,0.01,1.2)
+            s[19] = gp_clamp(s[19]-h*17.0,-5.5,26.0)
+            s[17] += h*s[19]
+            if s[17] <= s[GP_FLOOR] {
+                s[17] = s[GP_FLOOR]
+                s[19] = 0.0
+                s[GP_JET] = 0.0
+            }
+        }
+        if s[GP_GRAB] > 0.0 {
+            let b = s[GP_GRAB].to_u64()
+            if b >= GP_VEHICLE_BASE && b < GP_FX_BASE && gp_road(s,b) {
+                let yaw0 = s[b+9]
+                s[b+3] = gp_clamp((s[16]+s[47]-s[b])*12.0,-64.0,64.0)
+                s[b+5] = gp_clamp((s[18]+s[49]-s[b+2])*12.0,-64.0,64.0)
+                gp_road_move(mut s,b,h,yaw0,false)
+                s[b+1] += (s[17]+s[48]-s[b+1])*h*12.0
+                gp_xyz(mut s,b+3,0.0,0.0,0.0)
+            } else {
+                for j in 0u64..3 {
+                    s[b+j] += (s[16+j]+s[47+j]-s[b+j])*h*12.0
+                    s[b+3+j] = 0.0
+                }
+            }
+        }
+        gp_weather(mut s,h)
+        gp_shots(mut s,h)
+        gp_loose(mut s,h,96,176)
+        gp_traffic(mut s,h)
+        let previous: [f64; 114] = [0.0; 114]
+        for j in 0u64..57 {
+            let b = if j < GP_NPC_COUNT { GP_NPC_BASE+10*j } else { GP_ENEMY_BASE+14*(j-GP_NPC_COUNT) }
+            previous[j*2] = s[b]
+            previous[j*2+1] = s[b+2]
+        }
+        gp_enemies(mut s,h)
+        gp_people(mut s,h)
+        gp_contacts(mut s,previous)
+        let needs_foes = s[GP_MISSION] == 2.0 || s[GP_MISSION] == 4.0
+        if s[GP_ALIVE] == 0.0 && (s[GP_MODE] != 1.0 || needs_foes) {
+            s[28] += h
+            if s[28] >= 3.0 {
+                let x = s[16]
+                let y = s[GP_FLOOR]
+                let z = s[18]
+                let n = if s[GP_MODE] == 2.0 { 24u32 } else { gp_clamp(8.0+s[GP_WAVE]*2.0,8.0,24.0).to_u32() }
+                let spawned = gp_spawn_wave_impl(mut s,x,y,z,n)
+                if spawned == 0 { s[28] = 0.0 }
+            }
+        }
+    }
+    1
+}
+
+// UrbInst writer. The cap is checked in whole records before any store.
+// No per-frame temporary geometry or external mesh/OMR dependencies.
+@derive(Copy)
+priv struct GpDraw {
+    priv n: u64
+    priv cap: u64
+    priv cx: f64
+    priv cy: f64
+    priv cz: f64
+    priv far2: f64
+    priv detail: f64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_visible(g: GpDraw, s: [f64], b: u64) -> bool {
+    g.n < g.cap && gp_dist(s,b,g.cx,g.cy,g.cz) < g.far2
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_color(i: u64) -> u32 {
+    if i == 0 { 0xED3027u32 } else if i == 1 { 0x1265CBu32 } else if i == 2 { 0xFFAB16u32 }
+    else if i == 3 { 0x19895Du32 } else if i == 4 { 0x9E48D8u32 } else if i == 5 { 0x09C6C9u32 } else { 0x77EBFFu32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_part(mut g: GpDraw, mut out: [f32], x: f64, y: f64, z: f64, sx: f64, sy: f64, sz: f64, yaw: f64, pitch: f64, rgb: u32, light: f64, shape: u32) {
+    if g.n >= g.cap || !gp_valid(x,y,z) || !gp_valid(yaw,pitch,light) { return }
+    let b = g.n*16
+    out[b] = x.to_f32()
+    out[b+1] = y.to_f32()
+    out[b+2] = z.to_f32()
+    out[b+3] = sx.to_f32()
+    out[b+4] = sy.to_f32()
+    out[b+5] = sz.to_f32()
+    out[b+6] = yaw.to_f32()
+    out[b+7] = pitch.to_f32()
+    out[b+8] = ((rgb/65536)%256).to_f32()/255.0f32
+    out[b+9] = ((rgb/256)%256).to_f32()/255.0f32
+    out[b+10] = (rgb%256).to_f32()/255.0f32
+    out[b+11] = light.to_f32()
+    out[b+12] = shape.to_f32()
+    out[b+13] = if light < 0.0 { 1.0f32 } else if light > 0.0 { 3.0f32 } else { 0.0f32 }
+    out[b+14] = 0.0f32
+    out[b+15] = 1.0f32
+    g.n += 1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_voxel(mut g: GpDraw, mut out: [f32], x: f64, y: f64, z: f64, rgb: u32, light: f64, shape: u32) {
+    let wide: f64 = if shape == 1 { 2.0 } else { 1.0 }
+    let deep: f64 = if shape == 1 || shape == 2 { 2.0 } else { 1.0 }
+    let high: f64 = if shape == 9 { 0.4 } else { 1.2 }
+    gp_part(mut g,mut out,gp_round(x),gp_plate(y),gp_round(z),wide,high,deep,0.0,0.0,rgb,light,shape)
+}
+
+// Rotate local brick offset (lx,ly,lz) identically to BRICK_VERT rotYP(yaw,pitch).
+@budget(max_heap_allocs: 0)
+priv fn gp_part_local(mut g: GpDraw, mut out: [f32], ox: f64, oy: f64, oz: f64, lx: f64, ly: f64, lz: f64, sx: f64, sy: f64, sz: f64, yaw: f64, pitch: f64, rgb: u32, light: f64, shape: u32) {
+    let cp = std.f64.cos(pitch)
+    let sp = std.f64.sin(pitch)
+    let cy = std.f64.cos(yaw)
+    let syw = std.f64.sin(yaw)
+    let py = ly*cp-lz*sp
+    let pz = ly*sp+lz*cp
+    let wx = ox+lx*cy+pz*syw
+    let wy = oy+py
+    let wz = oz-lx*syw+pz*cy
+    gp_part(mut g,mut out,wx,wy,wz,sx,sy,sz,yaw,pitch,rgb,light,shape)
+}
+
+// Parent transform for a hinge or an assembly. Forward is local -Z.
+// Cache the basis once per joint instead of recomputing it for each print.
+@derive(Copy)
+priv struct GpPose {
+    priv x: f64
+    priv y: f64
+    priv z: f64
+    priv yaw: f64
+    priv pitch: f64
+    priv cy: f64
+    priv sy: f64
+    priv cp: f64
+    priv sp: f64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_pose(x: f64, y: f64, z: f64, yaw: f64, pitch: f64) -> GpPose {
+    GpPose { x:x,y:y,z:z,yaw:yaw,pitch:pitch,cy:std.f64.cos(yaw),sy:std.f64.sin(yaw),cp:std.f64.cos(pitch),sp:std.f64.sin(pitch) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_joint(p: GpPose, x: f64, y: f64, z: f64, angle: f64) -> GpPose {
+    let depth = y*p.sp+z*p.cp
+    gp_pose(p.x+x*p.cy+depth*p.sy,p.y+y*p.cp-z*p.sp,p.z-x*p.sy+depth*p.cy,p.yaw,p.pitch+angle)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_piece(mut g: GpDraw, mut out: [f32], p: GpPose, x: f64, y: f64, z: f64, w: f64, h: f64, d: f64, angle: f64, color: u32, light: f64, shape: u32) {
+    let depth = y*p.sp+z*p.cp
+    gp_part(mut g,mut out,p.x+x*p.cy+depth*p.sy,p.y+y*p.cp-z*p.sp,p.z-x*p.sy+depth*p.cy,w,h,d,p.yaw,p.pitch+angle,color,light,shape)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_car_pose(s: [f64], b: u64) -> GpPose {
+    gp_pose(s[b],s[b+1],s[b+2],-GP_TAU*0.25-s[b+9],s[b+10])
+}
+
+// The rim passes through the two hand sockets. Both are derived from
+// the same shoulder angle, cuff bend and distance to the shoulder pin.
+@budget(max_heap_allocs: 0)
+priv fn gp_steering(mut g: GpDraw, mut out: [f32], torso: GpPose, detail: bool) {
+    let shoulder = gp_joint(torso,0.0,1.18,0.0,1.20)
+    let wheel = gp_joint(shoulder,0.0,-1.10,-0.18,-1.85)
+    let graphite = 0x232B38u32
+    let spoke = 0x687686u32
+    gp_piece(mut g,mut out,wheel,0.0,0.0,-0.43,0.28,0.90,0.28,GP_TAU*0.25,graphite,0.0,11)
+    gp_piece(mut g,mut out,wheel,0.0,0.0,0.0,1.72,0.12,0.11,0.0,spoke,0.0,3)
+    gp_piece(mut g,mut out,wheel,0.0,-0.42,0.0,0.13,0.84,0.12,0.0,spoke,0.0,3)
+    gp_piece(mut g,mut out,wheel,0.0,0.0,0.06,0.38,0.18,0.38,GP_TAU*0.25,graphite,0.0,11)
+    let count: u64 = if detail { 16 } else { 10 }
+    for k in 0u64..count {
+        let a = GP_TAU*k.to_f64()/count.to_f64()
+        let x = 0.86*std.f64.cos(a)
+        let y = 0.86*std.f64.sin(a)
+        // Overlapping round grips form an open ring around the spokes.
+        let diameter = 5.8/count.to_f64()
+        gp_piece(mut g,mut out,wheel,x,y,0.0,diameter,0.15,diameter,GP_TAU*0.25,graphite,0.0,11)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_head(mut g: GpDraw, mut out: [f32], p: GpPose, arch: u64, skin: u32, panic: bool, determined: bool, detail: bool) {
+    let ink = 0x231C1Fu32
+    // Shape 12 includes the raised hollow top stud. Leave it exposed on
+    // the bald commuter, and seat hats directly over it on the other heads.
+    gp_piece(mut g,mut out,p,0.0,0.0,0.0,1.12,1.22,1.12,0.0,skin,0.0,12)
+    if arch == 0 || arch == 4 || arch == 1 {
+        let cap = arch == 1
+        let paint = if cap { 0x182A4Cu32 } else if arch == 4 { 0xFF881Au32 } else { 0xFFCD10u32 }
+        gp_piece(mut g,mut out,p,0.0,0.56,0.0,1.33,0.42,1.33,0.0,paint,0.0,11)
+        gp_piece(mut g,mut out,p,0.0,0.39,-0.45,1.25,0.11,0.84,-0.12,if cap { ink } else { paint },0.0,3)
+        if cap {
+            gp_piece(mut g,mut out,p,0.0,0.58,-0.65,0.24,0.12,0.22,GP_TAU*0.25,0xFFCE33u32,0.0,11)
+        } else {
+            gp_piece(mut g,mut out,p,0.0,0.76,0.0,0.24,0.18,1.12,0.0,paint,0.0,3)
+        }
+    } else if arch == 3 || arch == 8 {
+        gp_piece(mut g,mut out,p,0.0,0.54,0.0,1.28,0.44,1.28,0.0,if arch == 3 { 0x5C3423u32 } else { 0x293449u32 },0.0,11)
+        gp_piece(mut g,mut out,p,0.0,0.22,0.0,1.20,0.15,1.20,0.0,ink,0.0,11)
+        for j in 0u64..2 {
+            let side = j.to_f64()*2.0-1.0
+            gp_piece(mut g,mut out,p,side*0.26,0.13,-0.54,0.47,0.14,0.38,GP_TAU*0.25,if arch == 3 { 0x3ACDF8u32 } else { 0xFF3022u32 },if arch == 3 { -0.5 } else { 1.8 },11)
+        }
+    } else if arch != 7 {
+        let hair = if arch == 2 { 0x68351Cu32 } else if arch == 6 { 0x9E4721u32 } else { 0x292335u32 }
+        gp_piece(mut g,mut out,p,0.0,0.51,0.0,1.29,0.43,1.29,0.0,hair,0.0,11)
+        gp_piece(mut g,mut out,p,0.0,0.21,0.42,1.14,0.68,0.47,0.0,hair,0.0,3)
+        if arch == 5 {
+            for j in 0u64..3 {
+                gp_piece(mut g,mut out,p,j.to_f64()*0.36-0.36,0.76,-0.12,0.40,0.36,0.86,0.26,hair,0.0,7)
+            }
+        } else {
+            gp_piece(mut g,mut out,p,-0.13,0.58,-0.28,1.06,0.41,0.76,-0.18,hair,0.0,6)
+            gp_piece(mut g,mut out,p,0.48,0.29,-0.20,0.23,0.50,0.46,0.0,hair,0.0,11)
+            if arch == 6 {
+                gp_piece(mut g,mut out,p,0.0,0.39,0.62,0.48,0.25,0.41,0.0,0x3DA4B9u32,0.0,11)
+                gp_piece(mut g,mut out,p,0.0,0.02,0.80,0.52,0.92,0.46,-0.30,hair,0.0,11)
+            }
+        }
+    }
+    for j in 0u64..2 {
+        let side = j.to_f64()*2.0-1.0
+        gp_piece(mut g,mut out,p,side*0.21,0.04,-0.513,0.14,0.081,0.18,GP_TAU*0.25,ink,0.0,11)
+        if detail {
+            gp_piece(mut g,mut out,p,side*0.21-0.014,0.08,-0.557,0.045,0.022,0.045,GP_TAU*0.25,0xFFF9E6u32,0.0,11)
+            if panic || determined {
+                gp_piece(mut g,mut out,p,side*0.22,0.21,-0.502,0.19,0.056,0.09,0.0,ink,0.0,3)
+            } else {
+                gp_piece(mut g,mut out,p,side*0.15,-0.15,-0.548,0.075,0.09,0.052,0.0,ink,0.0,3)
+            }
+        }
+    }
+    if panic {
+        gp_piece(mut g,mut out,p,0.0,-0.18,-0.55,0.22,0.064,0.23,GP_TAU*0.25,ink,0.0,11)
+    } else {
+        gp_piece(mut g,mut out,p,0.0,-0.19,-0.554,if determined { 0.34 } else { 0.29 },0.076,0.054,0.0,ink,0.0,3)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_prop(mut g: GpDraw, mut out: [f32], hand: GpPose, arch: u64) {
+    let grip = gp_joint(hand,0.0,0.0,0.0,-hand.pitch)
+    let steel = 0x9CA7B5u32
+    let dark = 0x263344u32
+    if arch == 0 {
+        gp_piece(mut g,mut out,grip,0.0,0.03,0.0,0.12,0.96,0.14,0.0,steel,0.0,3)
+        gp_piece(mut g,mut out,grip,0.0,0.54,0.0,0.48,0.48,0.21,GP_TAU*0.5,steel,0.0,15)
+    } else if arch == 2 || arch == 6 {
+        gp_piece(mut g,mut out,grip,0.0,0.12,-0.23,0.43,0.51,0.43,0.0,0xF9F5EDu32,0.0,11)
+        gp_piece(mut g,mut out,grip,0.0,0.39,-0.23,0.46,0.08,0.46,0.0,0x482C21u32,0.0,11)
+    } else if arch == 5 || arch == 7 {
+        gp_piece(mut g,mut out,grip,0.0,-0.10,0.0,0.12,0.30,0.32,0.0,dark,0.0,3)
+        gp_piece(mut g,mut out,grip,0.0,-0.52,0.0,0.34,0.66,0.96,0.0,0x763C25u32,0.0,3)
+        gp_piece(mut g,mut out,grip,-0.17,-0.44,0.0,0.06,0.16,0.16,0.0,0xEFAD38u32,0.0,3)
+    } else if arch == 1 {
+        gp_piece(mut g,mut out,grip,0.0,0.10,-0.10,0.23,0.45,0.24,0.0,dark,0.0,3)
+        gp_piece(mut g,mut out,grip,0.0,0.44,-0.12,0.07,0.33,0.07,0.0,dark,0.0,11)
+    } else if arch == 8 || arch == 4 {
+        gp_piece(mut g,mut out,grip,0.0,0.08,-0.32,0.25,0.26,0.84,0.0,if arch == 8 { dark } else { steel },0.0,3)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_figure(mut g: GpDraw,mut out: [f32],s: [f64],b: u64,citizen: bool) {
+    let seated = b >= GP_VEHICLE_BASE
+    let foe = !citizen && !seated
+    let panic = citizen && s[b+5] > 0.0
+    let wave = citizen && !panic && gp_dist(s,b,s[16],s[17],s[18]) < 100.0
+    let detail = g.detail >= 0.5 && gp_dist(s,b,g.cx,g.cy,g.cz) < 14400.0
+    let t = std.f64.floor(s[GP_TIME]*15.0)/15.0
+    let phase = if seated { 0.0 } else if citizen { s[b+4] } else { s[b+12] }
+    let stride = std.f64.sin(phase)
+    let bob = std.f64.abs(stride)*(if panic { 0.21 } else { 0.085 })
+    let arch = if seated {
+        if s[b+7] == 1.0 { 1u64 } else if s[b+7] >= 4.0 { 3u64 } else { ((b-GP_VEHICLE_BASE)/14+2)%8 }
+    } else if foe { 8u64 } else { ((b-GP_NPC_BASE)/10)%8 }
+    let tops: [u32; 9] = [0xFF7214,0x1C3158,0x008C98,0xB62225,0xCA1C23,0x582790,0x1C7454,0x303B53,0x853342]
+    let pants: [u32; 9] = [0x2053A3,0x162849,0x334968,0xE2E5EA,0x293340,0x2F3745,0x67363B,0x232E45,0x273342]
+    let top = if foe && s[b+7] == 0.0 { 0x42723Du32 } else { tops[arch] }
+    let legs = pants[arch]
+    let skin = if foe && s[b+7] == 0.0 { 0xA5DF45u32 } else { 0xFFD12Au32 }
+    let white = 0xF2F1E7u32
+    let base = if seated { gp_joint(gp_car_pose(s,b),0.0,0.90,0.30,0.0) }
+        else { gp_pose(s[b],s[b+1]+bob,s[b+2],if citizen { s[b+3] } else { s[b+11] },0.0) }
+    let lean = if seated { -0.07 } else if panic { -0.22 } else { -0.045-0.045*std.f64.abs(stride) }
+    let torso = gp_joint(base,0.0,1.38,0.0,lean)
+    gp_piece(mut g,mut out,base,0.0,1.38,0.0,1.44,0.34,0.78,0.0,legs,0.0,3)
+    gp_piece(mut g,mut out,torso,0.0,0.77,0.0,1.58,1.22,0.88,0.0,top,0.0,13)
+    // Flat print layers follow the taper without hiding it under a box.
+    gp_piece(mut g,mut out,torso,0.0,1.25,-0.445,0.56,0.23,0.04,0.0,white,0.0,5)
+    let vest = arch == 0 || arch == 4
+    if vest {
+        let tape = if arch == 0 { white } else { 0xF2F74Au32 }
+        gp_piece(mut g,mut out,torso,0.0,0.42,-0.45,1.39,0.13,0.04,0.0,tape,0.0,3)
+        for j in 0u64..2 {
+            gp_piece(mut g,mut out,torso,j.to_f64()*0.88-0.44,0.90,-0.45,0.12,0.87,0.04,0.0,tape,0.0,3)
+        }
+    } else {
+        gp_piece(mut g,mut out,torso,0.0,0.78,-0.46,0.14,0.91,0.04,0.0,if arch == 5 || arch == 7 { 0xDE3632u32 } else { 0xE4B537u32 },0.0,3)
+        if detail { gp_piece(mut g,mut out,torso,0.36,0.97,-0.45,0.26,0.12,0.04,0.0,white,0.0,3) }
+    }
+    let head = gp_joint(torso,0.0,1.91,0.0,-lean*0.6)
+    gp_head(mut g,mut out,head,arch,skin,panic,foe || seated,detail)
+    if seated { gp_steering(mut g,mut out,torso,detail) }
+    for j in 0u64..2 {
+        let side = j.to_f64()*2.0-1.0
+        let walk = if seated { GP_TAU*0.25 } else { side*stride*(if panic { 0.98 } else { 0.62 }) }
+        let hip = gp_joint(base,side*0.38,1.23,0.0,walk)
+        gp_piece(mut g,mut out,hip,0.0,-0.61,0.0,0.69,1.22,0.82,0.0,legs,0.0,16)
+        let arm = if seated { 1.20 } else if panic { 2.67+0.38*std.f64.sin(t*18.0+side) }
+            else if wave && j == 1 { 2.52+0.42*std.f64.sin(t*12.0) }
+            else { -walk*1.12 }
+        let shoulder = gp_joint(torso,side*0.86,1.18,0.0,arm)
+        gp_piece(mut g,mut out,shoulder,0.0,-0.52,0.0,0.53,1.10,0.55,0.0,if arch == 0 { 0x1C59A8u32 } else { top },0.0,14)
+        let hand = gp_joint(shoulder,0.0,-1.10,-0.18,0.0)
+        gp_piece(mut g,mut out,hand,0.0,0.0,0.0,0.46,0.46,0.39,0.0,skin,0.0,15)
+        if detail && !seated {
+            if j == 0 && !panic { gp_prop(mut g,mut out,hand,arch) }
+            if arch == 3 || (foe && s[b+7] == 1.0) {
+                gp_piece(mut g,mut out,torso,side*0.26,0.85,0.58,0.43,0.95,0.43,0.0,0x8996A6u32,0.0,11)
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_robot(mut g: GpDraw,mut out: [f32],s: [f64],b: u64) {
+    let x = s[b]
+    let y = s[b+1]
+    let z = s[b+2]
+    let yaw = s[b+11]
+    let c = std.f64.cos(yaw)
+    let sn = std.f64.sin(yaw)
+    let drone = s[b+7] == 2.0
+    let boss = b == GP_BOSS
+    let steel = 0x34445Au32
+    let red = 0xCF2730u32
+    let eye = if drone { 0x18F4FFu32 } else { 0xFF321Bu32 }
+    if boss {
+        // Alternating bonded courses, two legs, shoulder pods and a dorsal crest.
+        for row in 0u64..11 {
+            let h = y+0.6+1.2*row.to_f64()
+            let n: u64 = if row < 3 || row > 7 { 2 } else { 4 }
+            for j in 0u64..n {
+                let lateral = 2.0*j.to_f64()-n.to_f64()+1.0
+                let off = if row < 3 { lateral*1.9 } else { lateral }
+                let stride = if row < 3 { lateral*0.75*std.f64.sin(s[b+12]) } else { 0.0 }
+                let col = if (row+j)%3 == 0 { red } else { steel }
+                gp_part(mut g,mut out,x+c*off-sn*stride,h,z-sn*off-c*stride,2.0,1.2,4.0,yaw,0.0,col,0.0,0)
+            }
+            if row > 2 {
+                gp_part(mut g,mut out,x+sn*2.7,h,z+c*2.7,1.0,1.2,1.4,yaw,0.0,0xFF8822u32,1.4,4)
+            }
+        }
+        for j in 0u64..2 {
+            let d = j.to_f64()*2.0-1.0
+            gp_part(mut g,mut out,x+d*c-sn*2.2,y+10.6,z-d*sn-c*2.2,1.0,0.8,0.4,yaw,0.0,eye,3.5,20)
+            gp_part(mut g,mut out,x+4.9*d*c,y+8.0,z-4.9*d*sn,1.8,1.2,2.0,yaw,0.0,red,0.0,1)
+        }
+        return
+    }
+    let h = if drone { y+1.15 } else { y+3.3 }
+    gp_part(mut g,mut out,x,h,z,2.0,1.2,2.0,yaw,0.0,steel,0.0,1)
+    gp_part(mut g,mut out,x-sn,h+0.1,z-c,1.55,0.32,0.23,yaw,0.0,eye,2.8,3)
+    for j in 0u64..2 {
+        let d = j.to_f64()*2.0-1.0
+        let o = if drone { d*1.8 } else { d*0.72 }
+        let dx = x+c*o
+        let dz = z-sn*o
+        if drone {
+            gp_part(mut g,mut out,dx,h,dz,1.5,0.65,1.5,yaw,0.0,red,0.0,11)
+            gp_part(mut g,mut out,dx,h+0.5,dz,0.4,0.17,2.4,s[GP_TIME]*24.0,0.0,steel,0.0,3)
+            gp_part(mut g,mut out,dx,h-0.5,dz,0.8,0.4,0.8,yaw,0.0,eye,1.4,9)
+        } else {
+            let a = d*std.f64.sin(s[b+12])*0.47
+            gp_part(mut g,mut out,dx,y+2.1,dz,0.8,1.2,0.9,yaw,a,red,0.0,16)
+            gp_part(mut g,mut out,dx-sn*a,y+0.9,dz-c*a,1.0,1.2,1.0,yaw,-a,steel,0.0,16)
+            gp_part(mut g,mut out,dx-sn*a,y+0.2,dz-c*a,1.0,0.4,2.0,yaw,0.0,steel,0.0,2)
+            gp_part(mut g,mut out,x+2.0*o*c,y+3.0,z-2.0*o*sn,0.8,1.2,1.0,yaw,-1.2,red,0.0,14)
+        }
+    }
+}
+
+// 4-Stage Animal Logic LEGO Movie volumetric brick explosion, cauliflower smoke
+// and water splash emission. Strictly 1x1 grid-quantized, zero brick scaling.
+@budget(max_heap_allocs: 0)
+priv fn gp_cloud(mut g: GpDraw,mut out: [f32],s: [f64],b: u64) {
+    let age = s[b+6]
+    let style = s[b+7]
+    let x = s[b]
+    let y = s[b+1]
+    let z = s[b+2]
+    let slot = (b-GP_FX_BASE)/8
+    let ox: f64 = if slot%2 == 0 { 1.0 } else { -1.0 }
+    let oz: f64 = if (slot/2)%2 == 0 { 1.0 } else { -1.0 }
+    if style == 1.0 {
+        gp_voxel(mut g,mut out,x,y,z,0x64ECFFu32,-0.65,11)
+        if g.detail >= 0.6 { gp_voxel(mut g,mut out,x+ox,y+0.4,z,0xC8F6FFu32,-0.52,9) }
+        return
+    }
+    if style == 2.0 {
+        gp_voxel(mut g,mut out,x,y,z,gp_color((b/8)%6),2.8,9)
+        if g.detail >= 0.6 { gp_voxel(mut g,mut out,x+ox,y+0.4,z+oz,0xFFF8B4u32,3.2,9) }
+        return
+    }
+    if style == 3.0 {
+        gp_voxel(mut g,mut out,x,y,z,0xF5F1E8u32,-0.62,11)
+        if g.detail >= 0.55 { gp_voxel(mut g,mut out,x+ox,y+0.4,z,0xC5CBD4u32,0.0,9) }
+        return
+    }
+    if style == 4.0 {
+        // LEGO Movie brick water splash droplet: translucent azure/cyan + opaque white foam studs
+        let col: u32 = if age <= 9.0 { 0xF6FAFFu32 } else if age <= 22.0 { if slot%2 == 0 { 0x2CA8FFu32 } else { 0x66DCFFu32 } } else { 0xDCF4FFu32 }
+        let light: f64 = if age <= 9.0 { 0.0 } else if age <= 22.0 { -0.65 } else { -0.72 }
+        let shape: u32 = if age <= 9.0 || age > 22.0 { 9 } else { 11 }
+        gp_voxel(mut g,mut out,x,y,z,col,light,shape)
+        if g.detail >= 0.5 {
+            if age <= 9.0 {
+                gp_voxel(mut g,mut out,x,y-0.8,z,0x2CA8FFu32,-0.65,9)
+            } else if age <= 22.0 {
+                gp_voxel(mut g,mut out,x+ox,y+0.4,z,0xF6FAFFu32,0.0,9)
+            }
+        }
+        return
+    }
+    // Primary voxel carries exact 7-step gp_light(age) contract on exact 1x1 grid.
+    let light = gp_light(age)
+    let col: u32 = if age <= 2.0 { 0xFFF8C8u32 }
+        else if age <= 5.0 { 0xFFC018u32 }
+        else if age <= 9.0 { 0xF25E08u32 }
+        else if age <= 13.0 { 0xD82218u32 }
+        else if age <= 22.0 { 0x4C5460u32 }
+        else if age <= 34.0 { 0xECEEF2u32 }
+        else { 0xE6DFD2u32 }
+    let shape: u32 = if age <= 2.0 { 11 }
+        else if age <= 5.0 { 10 }
+        else if age <= 9.0 { 11 }
+        else if age <= 13.0 { 10 }
+        else if age <= 34.0 { 11 }
+        else { 9 }
+    gp_voxel(mut g,mut out,x,y,z,col,light,shape)
+    // Growth by adjacency: sculpt organic 3D cauliflower clusters with 1x1 bricks & round studs.
+    if g.n >= g.cap || g.detail < 0.45 { return }
+    if age <= 5.0 {
+        gp_voxel(mut g,mut out,x+ox,y,z,0xFFE038u32,2.3,20)
+        gp_voxel(mut g,mut out,x,y+1.2,z+oz,0xFF7A14u32,2.0,9)
+        if g.detail >= 0.85 {
+            gp_voxel(mut g,mut out,x-ox,y+0.4,z,0xFFF8B4u32,2.8,9)
+        }
+    } else if age <= 9.0 {
+        gp_voxel(mut g,mut out,x+ox,y,z,0xFFC018u32,2.6,9)
+        gp_voxel(mut g,mut out,x,y+1.2,z+oz,0xFF4810u32,1.85,20)
+        if g.detail >= 0.85 {
+            gp_voxel(mut g,mut out,x-ox,y+1.2,z,0xF5E6D0u32,0.0,11)
+        }
+    } else if age <= 13.0 {
+        gp_voxel(mut g,mut out,x+ox,y+0.4,z,0xFF7A14u32,1.85,9)
+        gp_voxel(mut g,mut out,x,y+1.2,z+oz,0xF5E6D0u32,0.0,11)
+        if g.detail >= 0.85 {
+            gp_voxel(mut g,mut out,x-ox,y+1.2,z,0xADB5C0u32,0.0,9)
+        }
+    } else if age <= 34.0 {
+        let warm: u32 = if age <= 22.0 { 0xF5E6D0u32 } else { 0xE6DFD2u32 }
+        let outer: u32 = if slot%3 == 0 { 0x4C5460u32 } else { 0xADB5C0u32 }
+        gp_voxel(mut g,mut out,x+ox,y,z,0xF5F1E8u32,0.0,11)
+        gp_voxel(mut g,mut out,x,y+1.2,z+oz,warm,0.0,20)
+        gp_voxel(mut g,mut out,x-ox,y+0.8,z,outer,0.0,9)
+        if g.detail >= 0.85 {
+            gp_voxel(mut g,mut out,x,y+1.6,z-oz,0xC5CBD4u32,-0.62,11)
+        }
+    } else {
+        gp_voxel(mut g,mut out,x+ox,y+0.8,z,0xF5F1E8u32,-0.62,9)
+        if g.detail >= 0.85 {
+            gp_voxel(mut g,mut out,x,y+1.2,z+oz,0xC5CBD4u32,-0.74,11)
+        }
+    }
+}
+
+// Sculpted 3D Animal Logic mushroom fireball, billowing cauliflower smoke cap &
+// water splash crown anchored at the latest blast epicenter (15 Hz stepped, 1x1 grid).
+@budget(max_heap_allocs: 0)
+priv fn gp_blast_plume(mut g: GpDraw,mut out: [f32],x: f64,y: f64,z: f64,ttl: f64,t: f64) {
+    if gp_sq(g.cx-x,g.cy-y,g.cz-z) > g.far2 { return }
+    let p_raw = 1.0-gp_clamp(ttl/1.6,0.0,1.0)
+    let p = gp_round(p_raw*24.0)/24.0
+    let low_detail = g.detail < 0.55
+    // 1. Incandescent core & stepped fireball dome
+    let yc = y+1.2+4.8*p
+    let rc = 2.0+3.8*p
+    if p < 0.48 {
+        gp_voxel(mut g,mut out,x,yc,z,0xFFF8C8u32,3.2,11)
+        gp_voxel(mut g,mut out,x+1.0,yc,z,0xFFF8C8u32,3.2,9)
+        gp_voxel(mut g,mut out,x-1.0,yc,z,0xFFF8C8u32,3.2,9)
+        gp_voxel(mut g,mut out,x,yc,z+1.0,0xFFF8C8u32,3.2,9)
+        gp_voxel(mut g,mut out,x,yc,z-1.0,0xFFF8C8u32,3.2,9)
+        gp_voxel(mut g,mut out,x,yc+1.2,z,0xFFF8B4u32,2.8,10)
+    }
+    if p < 0.66 {
+        let yn: u64 = if low_detail { 8 } else { 14 }
+        for i in 0u64..yn {
+            let a = i.to_f64()*2.39996323+t*0.8
+            let elev = ((i%3).to_f64()-0.5)*1.6
+            let rad = rc*(0.68+0.37*((i%2).to_f64()))
+            let col: u32 = if i%2 == 0 { 0xFFC018u32 } else { 0xFFE038u32 }
+            let sh: u32 = if i%3 == 0 { 10 } else if i%3 == 1 { 11 } else { 9 }
+            gp_voxel(mut g,mut out,x+rad*std.f64.cos(a),yc+elev,z+rad*std.f64.sin(a),col,2.9,sh)
+        }
+    }
+    if p < 0.78 {
+        let fn_cnt: u64 = if low_detail { 10 } else { 18 }
+        for i in 0u64..fn_cnt {
+            let a = i.to_f64()*2.39996323-t*0.6
+            let rad = rc+1.2+1.4*((i%3).to_f64()*0.5)
+            let elev = ((i%4).to_f64()-1.0)*1.2
+            let hot = i%3 != 2
+            let col: u32 = if hot { if i%2 == 0 { 0xF25E08u32 } else { 0xFF7A14u32 } } else { 0xD82218u32 }
+            let em: f64 = if hot { 2.0 } else { 1.4 }
+            let sh: u32 = if i%3 == 0 { 11 } else if i%3 == 1 { 20 } else { 9 }
+            gp_voxel(mut g,mut out,x+rad*std.f64.cos(a),yc+elev,z+rad*std.f64.sin(a),col,em,sh)
+        }
+    }
+    // 2. Rising mushroom stem & multi-tone cauliflower brick smoke cap
+    let cap_y = y+4.4+11.0*p
+    let cap_r = 2.8+5.2*p
+    let stem_steps: u64 = if low_detail { 4 } else { 7 }
+    for i in 0u64..stem_steps {
+        let f = i.to_f64()/stem_steps.to_f64()
+        let a = i.to_f64()*1.9+t*0.9
+        let sy = y+1.2+(cap_y-y-1.2)*f
+        let sr = 1.2+0.8*f
+        let scol: u32 = if f < 0.35 { 0xF5E6D0u32 } else if f < 0.7 { 0xECEEF2u32 } else { 0xADB5C0u32 }
+        gp_voxel(mut g,mut out,x+sr*std.f64.cos(a),sy,z+sr*std.f64.sin(a),scol,0.0,if i%2 == 0 { 11 } else { 20 })
+    }
+    let cap_cnt: u64 = if low_detail { 16 } else { 36 }
+    for i in 0u64..cap_cnt {
+        let lobe = (i%5).to_f64()*1.256637+t*0.35
+        let sub = i.to_f64()*2.39996323
+        let layer = (i%4).to_f64()
+        let rad = cap_r*(0.38+0.62*(layer/3.0))
+        let lx = x+std.f64.cos(lobe)*(cap_r*0.38)+std.f64.cos(sub)*rad*0.62
+        let lz = z+std.f64.sin(lobe)*(cap_r*0.38)+std.f64.sin(sub)*rad*0.62
+        let ly = cap_y+(layer-1.2)*1.6
+        let col: u32 = if layer == 0.0 { 0xF5E6D0u32 }
+            else if layer == 1.0 { if i%2 == 0 { 0xF5F1E8u32 } else { 0xECEEF2u32 } }
+            else if layer == 2.0 { 0xADB5C0u32 }
+            else { if i%3 == 0 { 0x4C5460u32 } else { 0xC5CBD4u32 } }
+        let light: f64 = if i%5 == 4 { if i%2 == 0 { -0.62 } else { -0.76 } } else { 0.0 }
+        let sh: u32 = if i%3 == 0 { 11 } else if i%3 == 1 { 20 } else { 9 }
+        gp_voxel(mut g,mut out,lx,ly,lz,col,light,sh)
+    }
+    // 3. Ground shockwave stud ring
+    let ring_cnt: u64 = if low_detail { 8 } else { 14 }
+    let ring_r = 2.4+8.8*p
+    for i in 0u64..ring_cnt {
+        let a = i.to_f64()*GP_TAU/ring_cnt.to_f64()+t*0.25
+        let col: u32 = if p < 0.25 { 0xFFC018u32 } else if i%2 == 0 { 0xE6DFD2u32 } else { 0xC5CBD4u32 }
+        let light: f64 = if p < 0.25 { 2.2 } else if i%3 == 0 { -0.62 } else { 0.0 }
+        gp_voxel(mut g,mut out,x+ring_r*std.f64.cos(a),y+0.4,z+ring_r*std.f64.sin(a),col,light,if i%2 == 0 { 9 } else { 11 })
+    }
+    // 4. Brick-built LEGO Movie water splash crown whenever a blast hits near water (y <= 45)
+    if y <= 45.0 {
+        let sp_cnt: u64 = if low_detail { 12 } else { 24 }
+        let sp_r = 2.2+6.2*p
+        let h_arc = 10.5*p*(1.25-0.85*p)
+        for i in 0u64..sp_cnt {
+            let a = i.to_f64()*GP_TAU/sp_cnt.to_f64()+t*0.4
+            let ca = std.f64.cos(a)
+            let sa = std.f64.sin(a)
+            let tip = i%3 == 0
+            let h = if tip { h_arc+1.6 } else { h_arc*(0.45+0.45*((i%2).to_f64())) }
+            let col: u32 = if tip { 0xF6FAFFu32 } else if i%3 == 1 { 0x2CA8FFu32 } else { 0x66DCFFu32 }
+            let light: f64 = if tip { 0.0 } else { -0.65 }
+            let sh: u32 = if tip { 9 } else if i%2 == 0 { 11 } else { 9 }
+            gp_voxel(mut g,mut out,x+sp_r*ca,y+0.4+h,z+sp_r*sa,col,light,sh)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_mist(mut g: GpDraw,mut out: [f32],x: f64,y: f64,z: f64,t: f64) {
+    if gp_sq(g.cx-x,g.cy-y,g.cz-z) > g.far2 { return }
+    let count: u64 = if g.detail < 0.55 { 12 } else { 32 }
+    for i in 0u64..count {
+        let a = (i%12).to_f64()*0.54+t*0.135
+        let h = (i/12).to_f64()
+        let dx = std.f64.cos(a)*(9.0+4.0*h)+3.0*std.f64.sin(t*0.4)
+        let dz = std.f64.sin(a)*(6.0+3.0*h)
+        let col: u32 = if h > 1.0 { 0xF5F1E8u32 } else if i%2 == 0 { 0xE6DFD2u32 } else { 0xD6E6F4u32 }
+        let sh: u32 = if i%3 == 0 { 11 } else if i%3 == 1 { 9 } else { 20 }
+        gp_voxel(mut g,mut out,x+dx,y+2.0*h+0.75*std.f64.sin(2.0*a),z+dz,col,-0.38,sh)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_storm(mut g: GpDraw,mut out: [f32],s: [f64],t: f64) {
+    for j in 0u64..2 {
+        let c = GP_HOLE+j*4
+        if s[c] <= 0.0 || !gp_visible(g,s,c+1) { continue }
+        let x = s[c+1]
+        let y = s[c+2]
+        let z = s[c+3]
+        let n: u64 = if j == 0 { 48 } else { 96 }
+        for i in 0u64..n {
+            let f = i.to_f64()/n.to_f64()
+            let a = f*GP_TAU*7.0+t*5.2
+            let r = if j == 0 { 1.0+f*7.0 } else { 1.0+f*f*10.0 }
+            let h = if j == 0 { 0.25*r*std.f64.cos(a) } else { 28.0*f }
+            let col: u32 = if j == 0 { if i < 12 { 0x190F26 } else { 0xB960FF } } else if i%2 == 0 { 0x909FAB } else { 0xF5FAFF }
+            let glow: f64 = if j == 0 && i >= 12 { 2.2 } else { 0.0 }
+            gp_voxel(mut g,mut out,x+r*std.f64.cos(a),y+h,z+r*std.f64.sin(a),col,glow,if i%3 == 0 { 9 } else { 20 })
+        }
+    }
+    if s[37] > 0.0 { gp_blast_plume(mut g,mut out,s[34],s[35],s[36],s[37],t) }
+    gp_mist(mut g,mut out,-88.0,46.0,68.0,t)
+    gp_mist(mut g,mut out,416.0,37.0,87.0,t)
+    gp_mist(mut g,mut out,-472.0,37.0,177.0,t)
+    gp_mist(mut g,mut out,720.0,101.0,-580.0,t)
+    for i in 0u64..2 {
+        let edge = if i == 0 { -1026.0 } else { 1026.0 }
+        let along_x = std.f64.floor(g.cx/32.0)*32.0
+        let along_z = std.f64.floor(g.cz/32.0)*32.0
+        gp_mist(mut g,mut out,edge,34.0,along_z,t)
+        gp_mist(mut g,mut out,along_x,34.0,edge,t)
+    }
+}
+
+// Bonded multi-brick rotating debris chunks (2-brick L-chunks, 3-brick wall chunks,
+// stacked pairs, and single 1x1 bricks/studs) tumbling on 15 Hz stepped cadence.
+@budget(max_heap_allocs: 0)
+priv fn gp_debris_chunk(mut g: GpDraw,mut out: [f32],s: [f64],i: u64,b: u64) {
+    let x = s[b]
+    let y = s[b+1]
+    let z = s[b+2]
+    let tint = if s[b+8] >= 0.0 && s[b+8] <= 6.0 { s[b+8].to_u64() } else { 0u64 }
+    let light: f64 = if tint == 6 { -0.65 } else { 0.0 }
+    let col1 = gp_color(tint)
+    let col2: u32 = if tint == 6 { 0xA8F4FFu32 } else { gp_color((tint+2)%6) }
+    let airborne = y > s[b+7]+0.75 || gp_sq(s[b+3],s[b+4],s[b+5]) > 2.25
+    let tick = s[GP_TICK]
+    let yaw: f64 = if airborne { i.to_f64()*1.13+tick*(0.28+(i%3).to_f64()*0.14) } else { (i%4).to_f64()*1.57079633 }
+    let pitch: f64 = if airborne { i.to_f64()*0.77+tick*(0.22+(i%2).to_f64()*0.16) } else { 0.0 }
+    let kind = i%5
+    if kind == 0 {
+        // 2-brick L-chunk rotating rigidly together
+        gp_part_local(mut g,mut out,x,y,z,0.0,0.0,0.0,2.0,1.2,1.0,yaw,pitch,col1,light,2)
+        gp_part_local(mut g,mut out,x,y,z,0.5,1.2,0.0,1.0,1.2,1.0,yaw,pitch,col2,light,20)
+    } else if kind == 1 {
+        // 3-brick stepped wall chunk rotating rigidly together
+        gp_part_local(mut g,mut out,x,y,z,0.0,0.0,0.0,2.0,1.2,2.0,yaw,pitch,col1,light,1)
+        gp_part_local(mut g,mut out,x,y,z,0.0,1.2,-0.5,2.0,1.2,1.0,yaw,pitch,col2,light,2)
+        if g.detail >= 0.55 {
+            gp_part_local(mut g,mut out,x,y,z,0.5,1.2,0.5,1.0,1.2,1.0,yaw,pitch,col1,light,20)
+        }
+    } else if kind == 2 {
+        // 2-brick stacked pair rotating rigidly together
+        let top_col: u32 = if tint == 6 { 0xC8F6FFu32 } else { 0xC5CBD4u32 }
+        gp_part_local(mut g,mut out,x,y,z,0.0,0.0,0.0,2.0,1.2,1.0,yaw,pitch,col1,light,2)
+        gp_part_local(mut g,mut out,x,y,z,0.0,1.2,0.0,2.0,1.2,1.0,yaw,pitch,top_col,light,2)
+    } else if kind == 3 {
+        gp_part(mut g,mut out,x,y,z,1.0,1.2,1.0,yaw,pitch,col1,light,20)
+    } else {
+        gp_part(mut g,mut out,x,y,z,1.0,0.4,1.0,yaw,pitch,col1,light,9)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_rounds(mut g: GpDraw,mut out: [f32],s: [f64]) {
+    for i in 0u64..32 {
+        let b = GP_SHOT_BASE+i*11
+        if s[b+6] <= 0.0 || !gp_visible(g,s,b) { continue }
+        let k = s[b+7]
+        let x = s[b]
+        let y = s[b+1]
+        let z = s[b+2]
+        if k == 11.0 {
+            for j in 0u64..27 {
+                gp_voxel(mut g,mut out,x+(j%3).to_f64()-1.0,y+(j/9).to_f64()*1.2,z+((j/3)%3).to_f64()-1.0,if j%3 == 0 { 0xF23313 } else { 0xFFAD26 },2.2,20)
+            }
+        } else if k == 2.0 || k == 3.0 {
+            gp_part(mut g,mut out,x,y,z,1.0,1.2,if k == 3.0 { 2.0 } else { 1.0 },s[b+9],0.0,0xED2020u32,0.0,if k == 3.0 { 2 } else { 11 })
+            gp_part(mut g,mut out,x,y+0.8,z,0.2,0.4,0.2,0.0,0.0,0xFFCC32u32,3.5,9)
+        } else if k == 5.0 {
+            let yaw = -1.57079633-s[b+9]
+            gp_part(mut g,mut out,x,y,z,1.0,1.0,2.0,yaw,s[b+10],0xEAECEEu32,0.0,2)
+            gp_part(mut g,mut out,x+s[b+3]/55.0,y+s[b+4]/55.0,z+s[b+5]/55.0,1.0,1.0,1.0,yaw,s[b+10]-1.57079633,0xDF2820u32,1.4,10)
+        } else {
+            // Crisp translucent neon cyan/lime/red 1x4 LEGO lightsaber-style laser bar
+            let yaw = -1.57079633-s[b+9]
+            let pitch = s[b+10]
+            let core_col: u32 = if k == 12.0 { 0xFFE6E0u32 } else if i%2 == 1 { 0xF0FFDCu32 } else { 0xE8FFFFu32 }
+            let neon_col: u32 = if k == 12.0 { 0xFF2626u32 } else if i%2 == 1 { 0x6BFF2Bu32 } else { 0x14F4FFu32 }
+            gp_part(mut g,mut out,x,y,z,0.18,0.18,3.8,yaw,pitch,core_col,3.2,3)
+            gp_part(mut g,mut out,x,y,z,0.38,0.38,4.0,yaw,pitch,neon_col,-0.58,3)
+        }
+    }
+    if s[GP_GRAB] > 0.0 {
+        let b = s[GP_GRAB].to_u64()
+        for i in 1u64..9 {
+            let f = i.to_f64()/9.0
+            gp_voxel(mut g,mut out,s[16]+f*(s[b]-s[16]),s[17]+1.0+f*(s[b+1]-s[17]),s[18]+f*(s[b+2]-s[18]),0xE457FDu32,2.2,9)
+        }
+    }
+}
+
+// Wheels rotate about local X. The tyre is axially symmetric, so the
+// contrasting hub lug and tread marker carry the rotation, even in reverse.
+@budget(max_heap_allocs: 0)
+priv fn gp_wheel(mut g: GpDraw, mut out: [f32], p: GpPose, side: f64, half: f64, z: f64, spin: f64, paint: u32, detail: bool) {
+    let axle = gp_joint(p,side*(half-0.56),1.09,z,0.0)
+    let before = g.n
+    gp_part(mut g,mut out,axle.x,axle.y,axle.z,2.26,1.0,2.26,p.yaw+GP_TAU*0.25,GP_TAU*0.25,0x151820u32,0.0,11)
+    if g.n > before { out[before*16+13] = 4.0f32 }
+    let hub = gp_joint(axle,side*0.48,0.0,0.0,spin)
+    gp_part(mut g,mut out,hub.x,hub.y,hub.z,1.37,0.16,1.37,p.yaw+GP_TAU*0.25,GP_TAU*0.25,0xBEC9D3u32,0.0,11)
+    if detail {
+        gp_piece(mut g,mut out,hub,side*0.075,0.32,0.0,0.09,0.53,0.16,0.0,0x48515Eu32,0.0,3)
+        gp_piece(mut g,mut out,hub,side*0.025,-0.87,0.0,0.07,0.25,0.17,0.0,0x383D44u32,0.0,3)
+    }
+    // The arch clears the tyre at full diameter. Its ends are separate
+    // returns so the opening stays empty instead of covering the rubber.
+    gp_piece(mut g,mut out,p,side*(half-0.57),2.40,z,1.14,0.38,3.04,0.0,paint,0.0,3)
+    for k in 0u64..2 {
+        let dz = k.to_f64()*2.68-1.34
+        gp_piece(mut g,mut out,p,side*(half-0.57),1.78,z+dz,1.14,0.90,0.36,0.0,paint,0.0,3)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_cabin(mut g: GpDraw, mut out: [f32], p: GpPose, half: f64, paint: u32, style: u64) {
+    let dash = 0x303B48u32
+    let trim = 0x172233u32
+    let seat = if style == 0 || style == 5 { 0x9E4629u32 } else { 0x354A65u32 }
+    gp_piece(mut g,mut out,p,0.0,1.56,0.05,2.36,0.46,1.93,0.0,seat,0.0,3)
+    gp_piece(mut g,mut out,p,0.0,2.34,1.05,2.34,1.20,0.39,0.10,seat,0.0,3)
+    gp_piece(mut g,mut out,p,0.0,3.35,1.15,2.27,0.90,0.38,0.10,seat,0.0,3)
+    gp_piece(mut g,mut out,p,0.0,3.99,1.21,1.55,0.44,0.41,0.10,trim,0.0,3)
+    gp_piece(mut g,mut out,p,0.0,2.66,-1.98,3.98,0.71,0.93,0.0,dash,0.0,3)
+    gp_piece(mut g,mut out,p,0.0,3.10,-1.85,1.58,0.32,0.52,-0.21,trim,0.0,3)
+    gp_piece(mut g,mut out,p,0.0,3.12,-1.59,1.11,0.08,0.05,-0.21,0x69E7EEu32,1.2,3)
+    for j in 0u64..2 {
+        let side = j.to_f64()*2.0-1.0
+        let post = side*(half-0.60)
+        gp_piece(mut g,mut out,p,post,3.26,1.72,0.42,1.20,0.57,0.0,paint,0.0,3)
+        gp_piece(mut g,mut out,p,post,4.46,1.72,0.42,1.20,0.57,0.0,paint,0.0,3)
+        // The 3040 slope falls toward mesh +X. Rotate that axis to the
+        // nose, and step the second course back to leave headroom.
+        for row in 0u64..2 {
+            let r = row.to_f64()
+            let pane = gp_joint(p,side*(half-0.42)*0.5,3.24+r*1.17,-2.62+r*0.53,0.0)
+            gp_part(mut g,mut out,pane.x,pane.y,pane.z,0.98,1.18,half-0.42,p.yaw-GP_TAU*0.25,0.0,0x94DDEEu32,-0.42,4)
+        }
+        // Open centre above the seats, roof rails and rear cross-member.
+        gp_piece(mut g,mut out,p,post,5.17,-0.10,0.48,0.27,4.0,0.0,paint,0.0,3)
+        gp_piece(mut g,mut out,p,side*(half-0.35)*0.5,5.17,1.71,half-0.35,0.28,0.58,0.0,paint,0.0,3)
+        if style == 2 || style == 8 {
+            gp_piece(mut g,mut out,p,side*0.68,5.49,1.71,1.14,0.39,0.56,0.0,if j == 0 { 0xF42630u32 } else { 0x105FFEu32 },2.1,3)
+        } else if style == 5 {
+            gp_piece(mut g,mut out,p,post,5.47,-0.10,0.24,0.32,3.80,0.0,trim,0.0,3)
+        }
+    }
+    if style == 1 {
+        gp_piece(mut g,mut out,p,0.0,5.53,1.70,2.1,0.56,0.60,0.0,0xFFE688u32,1.25,3)
+        for k in 0u64..3 {
+            gp_piece(mut g,mut out,p,k.to_f64()*0.48-0.48,5.51,1.40,0.24,0.22,0.06,0.0,trim,0.0,3)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_vehicle(mut g: GpDraw, mut out: [f32], s: [f64], i: u64, b: u64) {
+    // Sedan, taxi, cruiser, pickup, delivery van, SUV, bus, fighter, launch.
+    let styles: [u64; 16] = [0,2,1,3,7,4,5,1,0,8,2,5,1,6,0,3]
+    let paints: [u32; 9] = [0x00A7B1,0xFFC512,0xF4F7FA,0xDE2824,0x158E54,0x1560CE,0xF28316,0xCCD4DF,0x1465AE]
+    let style = styles[i]
+    let paint = paints[style]
+    let trim = 0x192331u32
+    let white = 0xECF2F7u32
+    let wide = style >= 3
+    let half: f64 = if wide { 4.0 } else { 3.0 }
+    let end: f64 = if style == 6 || style == 7 { 8.0 } else if wide { 7.0 } else { 6.0 }
+    let p = gp_car_pose(s,b)
+    let detail = g.detail >= 0.5 && gp_dist(s,b,g.cx,g.cy,g.cz) < 8100.0
+    let spin = s[b+2]*std.f64.sin(s[b+9])*GP_TAU*21.0/144.0
+    let tick = s[GP_TICK].to_u64()
+    let brake: f64 = if s[b+11] < 6.0 { 2.8 } else { 1.0 }
+    let cabin = style == 4 || style == 5 || style == 6
+    for j in 0u64..2 {
+        let side = j.to_f64()*2.0-1.0
+        let x = side*half*0.5
+        let sill = side*(half-0.53)
+        // Four bonded floor plates per half. Keep the centre clear for
+        // the driver, and recess the chassis inside all four wheel wells.
+        for k in 0u64..4 {
+            let z = (k.to_f64()-1.5)*end*0.5
+            gp_piece(mut g,mut out,p,side*(half-1.06)*0.5,1.07,z,half-1.06,0.55,end*0.5,0.0,trim,0.0,3)
+        }
+        for k in 0u64..2 {
+            let dir = k.to_f64()*2.0-1.0
+            let z = dir*(end-2.0)
+            if style < 7 { gp_wheel(mut g,mut out,p,side,half,z,spin,paint,detail) }
+            let length = end-3.0
+            let block = if length > 4.0 { 4.0 } else { length }
+            let deck = dir*(end-block*0.5)
+            gp_piece(mut g,mut out,p,side*(half-1.08)*0.5,1.91,deck,half-1.08,1.18,block,0.0,paint,0.0,0)
+            gp_piece(mut g,mut out,p,x,1.11,dir*(end-0.21),half,0.56,0.42,0.0,trim,0.0,3)
+            let lamp = if k == 0 { 0xFFF9C9u32 } else { 0xFF1E14u32 }
+            gp_piece(mut g,mut out,p,side*(half-0.88),1.96,dir*(end-0.13),1.16,0.56,0.27,0.0,lamp,if k == 0 { 2.5 } else { brake },3)
+            if k == 0 || style != 3 {
+                gp_piece(mut g,mut out,p,x,2.65,deck,half,0.32,block,0.0,paint,0.0,3)
+            }
+            let len = end-3.52
+            gp_piece(mut g,mut out,p,sill,1.90,dir*len*0.5,1.06,1.17,len*0.82,0.0,paint,0.0,3)
+            gp_piece(mut g,mut out,p,sill,2.59,dir*len*0.5,1.06,0.32,len*0.82,0.0,if style == 2 { trim } else { paint },0.0,3)
+        }
+        if style == 1 || style == 2 || style == 6 {
+            for k in 0u64..4 {
+                let col = if style == 1 && k%2 == 0 { white } else { trim }
+                gp_piece(mut g,mut out,p,side*(half-0.02),2.10,k.to_f64()*0.72-1.08,0.08,0.31,0.72,0.0,col,0.0,3)
+            }
+        }
+        if cabin {
+            // Rear load box or passenger windows, with a studded roof.
+            let glass = style != 4
+            for k in 0u64..2 {
+                let depth = (end-2.0)*0.5
+                let z = 2.0+(k.to_f64()+0.5)*depth
+                gp_piece(mut g,mut out,p,sill,3.38,z,0.95,1.16,depth,0.0,paint,0.0,3)
+                gp_piece(mut g,mut out,p,sill,4.52,z,0.87,1.12,depth,0.0,if glass { 0x96DBF5u32 } else { paint },if glass { -0.52 } else { 0.0 },3)
+                gp_piece(mut g,mut out,p,x,5.23,z,half,0.32,depth,0.0,white,0.0,0)
+            }
+            gp_piece(mut g,mut out,p,x,3.38,end-0.22,half,1.16,0.43,0.0,paint,0.0,3)
+            gp_piece(mut g,mut out,p,x,4.52,end-0.22,half,1.12,0.43,0.0,if glass { 0x81BFD4u32 } else { paint },if glass { -0.5 } else { 0.0 },3)
+        } else if style == 3 {
+            gp_piece(mut g,mut out,p,sill,2.95,4.90,1.06,0.71,4.0,0.0,paint,0.0,0)
+            gp_piece(mut g,mut out,p,x,2.95,6.70,half,0.72,0.57,0.0,paint,0.0,3)
+        } else if style == 7 {
+            gp_piece(mut g,mut out,p,sill,2.89,2.79,1.05,1.12,3.86,0.0,0xE94D1Du32,0.0,6)
+            gp_piece(mut g,mut out,p,side*2.15,2.40,6.85,1.68,1.18,1.68,GP_TAU*0.25,trim,0.0,11)
+            gp_piece(mut g,mut out,p,side*2.15,2.40,7.53,1.27,0.56,1.27,GP_TAU*0.25,0x53E6FFu32,3.2,11)
+        } else if style == 8 {
+            gp_piece(mut g,mut out,p,sill,0.84,0.0,1.03,1.19,3.99,0.0,white,0.0,6)
+        }
+    }
+    gp_piece(mut g,mut out,p,0.0,1.93,-end+0.07,2.46,0.56,0.19,0.0,trim,0.0,3)
+    gp_cabin(mut g,mut out,p,half,paint,style)
+    gp_figure(mut g,mut out,s,b,false)
+    if style == 2 || style == 8 {
+        let offset: f64 = if tick%8 < 4 { -0.68 } else { 0.68 }
+        gp_piece(mut g,mut out,p,offset,5.68,1.71,0.56,0.20,0.48,0.0,white,3.2,9)
+    }
+    if s[b+11] > 0.5 || style == 7 {
+        for k in 0u64..3 {
+            let age = ((tick+i+3*k)%9).to_f64()
+            let size = 0.40+age*0.09
+            gp_piece(mut g,mut out,p,-1.34,1.03+age*0.15,end+0.71+age*0.47,size,0.44,size,0.0,0xF9FAFCu32,-0.72+age*0.06,11)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_vehicles(mut g: GpDraw, mut out: [f32], s: [f64], foreground: bool) {
+    // Spend the mobile budget on the occupied car and its immediate
+    // neighbours first. Draw distant traffic after the crowd and blast.
+    for priority in 0u64..2 {
+        for i in 0u64..GP_VEHICLE_COUNT {
+            let b = GP_VEHICLE_BASE+i*GP_VEHICLE_STRIDE
+            if !gp_visible(g,s,b) { continue }
+            let boarded = s[GP_SEAT] == i.to_f64()
+            let d2 = gp_dist(s,b,g.cx,g.cy,g.cz)
+            let near = boarded || d2 < 1296.0
+            if near != foreground { continue }
+            let first = if foreground { boarded } else { d2 < 6400.0 }
+            if first != (priority == 0) { continue }
+            // Never strand half a vehicle in a frame. A full model uses
+            // fewer than 160 records, including the driver and wheel.
+            if g.cap-g.n < 160 && !boarded { return }
+            gp_vehicle(mut g,mut out,s,i,b)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn gp_emit_instances_impl(s: [f64], cam_x: f64, cam_y: f64, cam_z: f64, detail_scale: f64, mut out: [f32], max_inst: u32) -> u32 {
+    if !gp_ok(s) || !gp_valid(cam_x,cam_y,cam_z) || !std.f64.is_finite(detail_scale) { return 0 }
+    let limit = out.len()/16
+    let cap = if max_inst.to_u64() < limit { max_inst.to_u64() } else { limit }
+    if cap == 0 { return 0 }
+    let detail = gp_clamp(detail_scale,0.15,4.0)
+    let far = 128.0+256.0*detail
+    let g = GpDraw { n:0,cap:cap,cx:cam_x,cy:cam_y,cz:cam_z,far2:far*far,detail:detail }
+    gp_rounds(mut g,mut out,s)
+    gp_storm(mut g,mut out,s,s[GP_TICK]/15.0)
+    gp_vehicles(mut g,mut out,s,true)
+    if g.n == cap { return g.n.to_u32() }
+    for i in 0u64..25 {
+        let b = GP_ENEMY_BASE+i*14
+        if s[b+6] <= 0.0 || !gp_visible(g,s,b) { continue }
+        if s[b+7] < 2.0 { gp_figure(mut g,mut out,s,b,false) }
+        else { gp_robot(mut g,mut out,s,b) }
+        if s[b+8] > 0.0 {
+            let rows: u64 = if b == GP_BOSS { 11 } else { 4 }
+            for j in 0u64..rows {
+                for k in 0u64..4 {
+                    let a = k.to_f64()*1.57079633
+                    let r: f64 = if b == GP_BOSS { 3.0 } else { 1.0 }
+                    gp_voxel(mut g,mut out,s[b]+r*std.f64.cos(a),s[b+1]+j.to_f64()*1.2+0.6,s[b+2]+r*std.f64.sin(a),0x6CEBFFu32,-0.48,1)
+                }
+            }
+        }
+    }
+    for i in 0u64..64 {
+        let b = GP_COIN_BASE+i*8
+        if s[b+6] > 0.0 && gp_visible(g,s,b) {
+            gp_part(mut g,mut out,s[b],s[b+1],s[b+2],1.0,0.4,1.0,s[GP_TIME]*5.0,1.35,0xFFD52Du32,1.4,9)
+        }
+    }
+    for i in 0u64..88 {
+        let b = GP_BRICK_BASE+i*4
+        if s[b+3] > 0.0 && gp_visible(g,s,b) {
+            let before = g.n
+            gp_voxel(mut g,mut out,s[b],s[b+1],s[b+2],gp_color((b/4)%6),0.0,20)
+            if g.n > before { out[before*16+15] = 2.0f32 }
+        }
+    }
+    for i in 0u64..GP_NPC_COUNT {
+        let b = GP_NPC_BASE+i*10
+        if gp_visible(g,s,b) { gp_figure(mut g,mut out,s,b,true) }
+    }
+    if g.n == cap { return g.n.to_u32() }
+    for i in 0u64..128 {
+        let b = GP_FX_BASE+i*8
+        if s[b+6] > 0.0 && gp_visible(g,s,b) { gp_cloud(mut g,mut out,s,b) }
+    }
+    for i in 0u64..96 {
+        let b = GP_DEBRIS_BASE+i*9
+        if s[b+6] > 0.0 && gp_visible(g,s,b) { gp_debris_chunk(mut g,mut out,s,i,b) }
+    }
+    gp_vehicles(mut g,mut out,s,false)
+    if gp_sq(cam_x+81.5,cam_y-44.4,cam_z-76.0) < g.far2 {
+        for j in 0u64..4 {
+            gp_part(mut g,mut out,-84.5+2.0*j.to_f64(),45.0,76.0,4.0,1.2,2.0,GP_TAU*0.25,0.0,if j%2 == 0 { 0xFBBB25 } else { 0x242734 },0.0,5)
+        }
+    }
+    g.n.to_u32()
+}
+
+// Only these eleven wrappers cross the C boundary.
+@budget(max_heap_allocs: 0)
+@export("eb_gp_version")
+pub fn eb_gp_version() -> u32 {
+    gp_version_impl()
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_gp_state_words")
+pub fn eb_gp_state_words() -> u32 {
+    gp_state_words_impl()
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_gp_init")
+pub fn eb_gp_init(mut gp_state: [f64], seed: u32, mode: u32) -> u32 {
+    gp_init_impl(mut gp_state, seed, mode)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_gp_set_mode")
+pub fn eb_gp_set_mode(mut gp_state: [f64], mode: u32) -> u32 {
+    gp_set_mode_impl(mut gp_state, mode)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_gp_step")
+pub fn eb_gp_step(mut gp_state: [f64], dt: f64, px: f64, py: f64, pz: f64, yaw: f64, pitch: f64, move_fwd: f64, move_right: f64, move_up: f64) -> u32 {
+    gp_step_impl(mut gp_state, dt, px, py, pz, yaw, pitch, move_fwd, move_right, move_up)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_gp_use_tool")
+pub fn eb_gp_use_tool(mut gp_state: [f64], tool_id: u32, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64) -> u32 {
+    gp_use_tool_impl(mut gp_state, tool_id, ox, oy, oz, dx, dy, dz)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_gp_toggle_vehicle")
+pub fn eb_gp_toggle_vehicle(mut gp_state: [f64], px: f64, py: f64, pz: f64) -> i32 {
+    gp_toggle_vehicle_impl(mut gp_state, px, py, pz)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_gp_spawn_wave")
+pub fn eb_gp_spawn_wave(mut gp_state: [f64], cx: f64, cy: f64, cz: f64, count: u32) -> u32 {
+    gp_spawn_wave_impl(mut gp_state, cx, cy, cz, count)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_gp_trigger_explosion")
+pub fn eb_gp_trigger_explosion(mut gp_state: [f64], cx: f64, cy: f64, cz: f64, power: f64) -> u32 {
+    gp_trigger_explosion_impl(mut gp_state, cx, cy, cz, power)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_gp_get_hud")
+pub fn eb_gp_get_hud(gp_state: [f64], mut out: [f64]) -> u32 {
+    gp_get_hud_impl(gp_state, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_gp_emit_instances")
+pub fn eb_gp_emit_instances(gp_state: [f64], cam_x: f64, cam_y: f64, cam_z: f64, detail_scale: f64, mut out_inst: [f32], max_inst: u32) -> u32 {
+    gp_emit_instances_impl(gp_state, cam_x, cam_y, cam_z, detail_scale, mut out_inst, max_inst)
+}
+
+// Blood 0.0.26 native test declarations. Use only implementation functions.
+@budget(max_heap_allocs: 0)
+priv fn gp_fixture(mut s: [f64]) {
+    assert gp_init_impl(mut s,74,1) == 1
+    for i in 0u64..25 { s[GP_ENEMY_BASE+i*14+6] = 0.0 }
+    s[GP_ALIVE] = 0.0
+    s[GP_FLOOR] = 0.0
+    gp_xyz(mut s,16,0.0,0.0,0.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_wait(mut s: [f64], dt: f64) {
+    assert gp_step_impl(mut s,dt,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0) == 1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_cast(mut s: [f64], id: u32) -> u32 {
+    gp_use_tool_impl(mut s,id,0.0,1.8,0.0,1.0,0.0,0.0)
+}
+
+test "gp5 01 init and sixteen HUD fields" {
+    let s: [f64; 4096] = [0.0; 4096]
+    let hud: [f64; 16] = [0.0; 16]
+    assert gp_version_impl() == 520
+    assert gp_state_words_impl() == 4096
+    assert gp_init_impl(mut s,42,2) == 1
+    assert gp_get_hud_impl(s,mut hud) == 16
+    assert hud[0] == 100.0 && hud[4] == 1.0 && hud[5] == 25.0
+    assert hud[6] == 32.0 && hud[7] == -1.0 && hud[10] == 2.0 && hud[15] == -1.0
+    for i in 0u64..16 { assert s[i] == hud[i] }
+    assert GP_BRICK_BASE+88*4 == GP_STATE_WORDS.to_u64()
+}
+
+test "gp5 02 survival rejects all god tools and invalid modes fail closed" {
+    let s: [f64; 4096] = [0.0; 4096]
+    assert gp_init_impl(mut s,4,0) == 1
+    for id in 9u32..12 { assert gp_cast(mut s,id) == 0 }
+    assert s[GP_TOOL] == 0.0 && s[GP_HOLE] == 0.0 && s[GP_TWISTER] == 0.0
+    for mode in 1u32..3 {
+        assert gp_set_mode_impl(mut s,mode) == 1
+        for id in 9u32..12 { assert gp_cast(mut s,id) == 1 }
+        assert gp_set_mode_impl(mut s,0) == 1
+        assert s[GP_HOLE] == 0.0 && s[GP_TWISTER] == 0.0 && s[GP_SHOT_BASE+6] == 0.0
+    }
+    assert gp_set_mode_impl(mut s,3) == 0
+    assert gp_cast(mut s,9) == 0 && gp_cast(mut s,12) == 0
+}
+
+test "gp5 03 pedestrians stroll and flee at a run" {
+    let s: [f64; 4096] = [0.0; 4096]
+    gp_fixture(mut s)
+    let b = GP_NPC_BASE+10
+    let start = s[b+2]
+    gp_wait(mut s,0.1)
+    assert s[b+2] != start
+    let x = s[b]
+    let z = s[b+2]
+    assert gp_trigger_explosion_impl(mut s,x-1.0,44.8,z,8.0) == 1
+    gp_wait(mut s,0.1)
+    assert s[b] > x+1.4 && s[b+5] > 1.0
+}
+
+test "gp5 04 swept plasma defeat drops coins and increments combo" {
+    let s: [f64; 4096] = [0.0; 4096]
+    gp_fixture(mut s)
+    assert gp_spawn_wave_impl(mut s,0.0,0.0,0.0,1) == 1
+    assert gp_cast(mut s,4) == 1
+    gp_wait(mut s,0.15)
+    assert s[5] == 0.0 && s[3] == 1.0 && s[1] >= 50.0
+    assert s[GP_COIN_BASE+6] > 0.0 && s[12] >= 9.0
+    let x = s[GP_COIN_BASE]
+    let y = s[GP_COIN_BASE+1]
+    let z = s[GP_COIN_BASE+2]
+    assert gp_step_impl(mut s,0.016,x,y,z,0.0,0.0,0.0,0.0,0.0) == 1
+    assert s[2] > 0.0 && s[14] > 0.0
+}
+
+test "gp5 05 drive boost jump exit and fly" {
+    let s: [f64; 4096] = [0.0; 4096]
+    gp_fixture(mut s)
+    assert gp_toggle_vehicle_impl(mut s,0.0,0.0,0.0) == -1
+    assert gp_toggle_vehicle_impl(mut s,-87.5,56.5,116.0) == 0
+    assert s[15] == 13.0
+    assert gp_step_impl(mut s,0.58,0.0,0.0,0.0,-1.571,0.0,1.0,0.0,1.0) == 1
+    assert s[8] > 54.0 && s[18] < 76.0 && s[17] > 46.4
+    assert gp_toggle_vehicle_impl(mut s,0.0,0.0,0.0) == -1
+    assert s[7] == -1.0 && s[15] == -1.0 && s[16] > -81.0
+    assert gp_toggle_vehicle_impl(mut s,-410.0,40.0,-438.0) == 4
+    assert gp_step_impl(mut s,0.25,0.0,0.0,0.0,0.0,0.4,1.0,0.1,1.0) == 1
+    assert s[17] > 45.0 && s[8] > 0.0 && s[15] == 3.0
+    assert gp_cast(mut s,5) == 1 && s[GP_SHOT_BASE] > -410.0
+}
+
+test "gp5 06 all twelve tools accept a valid target in both sandbox modes" {
+    let s: [f64; 4096] = [0.0; 4096]
+    for mode in 1u32..3 {
+        gp_fixture(mut s)
+        assert gp_set_mode_impl(mut s,mode) == 1
+        assert gp_spawn_wave_impl(mut s,0.0,0.0,0.0,1) == 1
+        for tool in 0u32..12 {
+            assert gp_cast(mut s,tool) == 1
+            assert s[GP_TOOL] == tool.to_f64()
+            if tool == 6 { assert gp_cast(mut s,6) == 1 }
+        }
+        assert s[GP_HOLE] == 8.0 && s[GP_TWISTER] > 0.0 && s[19] > 0.0
+    }
+}
+
+test "gp5 07 freeze and next hit shatter a heavy mech" {
+    let s: [f64; 4096] = [0.0; 4096]
+    gp_fixture(mut s)
+    gp_foe(mut s,GP_ENEMY_BASE,3.0,12.0,0.0,0.0)
+    assert gp_cast(mut s,7) == 1
+    gp_wait(mut s,0.1)
+    assert s[GP_ENEMY_BASE+8] > 4.0 && s[GP_ENEMY_BASE] == 12.0
+    assert gp_cast(mut s,4) == 1
+    gp_wait(mut s,0.1)
+    assert s[GP_ALIVE] == 0.0 && s[GP_DEBRIS_BASE+8] == 6.0
+}
+
+test "gp5 08 seven cooling stages grid and 15 Hz stepping" {
+    let s: [f64; 4096] = [0.0; 4096]
+    let out: [f32; 16] = [0.0f32; 16]
+    gp_fixture(mut s)
+    assert gp_trigger_explosion_impl(mut s,-2.36,0.24,2.77,26.0) == 1
+    assert s[11] == 128.0 && s[12] == 96.0
+    let x = s[GP_FX_BASE]
+    gp_wait(mut s,0.05)
+    assert s[GP_FX_BASE] == x && s[22] == 0.0
+    gp_wait(mut s,0.02)
+    assert s[GP_FX_BASE] != x && s[22] == 1.0
+    let ages: [f64; 7] = [1.0,3.0,6.0,10.0,14.0,23.0,35.0]
+    let lights: [f32; 7] = [3.5f32,2.8f32,2.2f32,1.4f32,0.0f32,0.0f32,-0.45f32]
+    let red: f32 = 0.0
+    for i in 0u64..7 {
+        let g = GpDraw { n:0,cap:1,cx:0.0,cy:0.0,cz:0.0,far2:100.0,detail:1.0 }
+        s[GP_FX_BASE+6] = ages[i]
+        gp_cloud(mut g,mut out,s,GP_FX_BASE)
+        assert out[11] == lights[i]
+        assert out[0].to_f64() == gp_round(out[0].to_f64()) && out[2].to_f64() == gp_round(out[2].to_f64())
+        assert std.f64.abs(out[1].to_f64()-gp_plate(out[1].to_f64())) < 0.00001
+        if i == 5 { assert out[8] > red }
+        red = out[8]
+    }
+}
+
+test "gp5 09 full stride-16 frame finite and bounded" {
+    let s: [f64; 4096] = [0.0; 4096]
+    let out: [f32; 24576] = [0.0f32; 24576]
+    assert gp_init_impl(mut s,11,2) == 1
+    assert gp_trigger_explosion_impl(mut s,-86.0,44.0,114.0,25.0) == 1
+    assert gp_cast(mut s,10) == 1
+    let n = gp_emit_instances_impl(s,-88.0,56.0,116.0,1.0,mut out,1536)
+    assert n >= 400 && n <= 1536
+    for i in 0u64..n.to_u64() {
+        let b = i*16
+        for j in 0u64..16 { assert std.f64.is_finite(out[b+j].to_f64()) }
+        assert out[b+3] > 0.0f32 && out[b+3] <= 4.01f32
+        assert out[b+4] > 0.0f32 && out[b+4] <= 1.25f32
+        assert out[b+5] > 0.0f32 && out[b+5] <= 4.01f32
+        assert out[b+12] >= 0.0f32 && out[b+12] <= 20.0f32
+        assert out[b+14] == 0.0f32
+    }
+}
+
+test "gp5 10 short buffers and caps cannot write partial instances" {
+    let s: [f64; 4096] = [0.0; 4096]
+    let tiny: [f64; 15] = [9.0; 15]
+    let out: [f32; 33] = [99.0f32; 33]
+    assert gp_init_impl(mut tiny,12,1) == 0 && tiny[0] == 9.0
+    assert gp_init_impl(mut s,12,1) == 1
+    assert gp_get_hud_impl(s,mut tiny) == 0
+    assert gp_emit_instances_impl(s,0.0,0.0,0.0,1.0,mut out,1) == 1
+    assert out[16] == 99.0f32
+    assert gp_emit_instances_impl(s,0.0,0.0,0.0,1.0,mut out,9999) == 2
+    assert out[32] == 99.0f32
+    assert gp_step_impl(mut s,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0) == 0
+}
+
+test "gp5 11 creative recovery and clean respawn" {
+    let s: [f64; 4096] = [0.0; 4096]
+    gp_fixture(mut s)
+    s[0] = 3.0
+    gp_wait(mut s,0.1)
+    assert s[0] > 4.0
+    assert gp_toggle_vehicle_impl(mut s,-85.0,44.4,112.0) == 0
+    gp_hurt(mut s,20.0)
+    assert s[0] == 100.0 && s[7] == -1.0 && s[16] == -87.5 && s[27] > 0.0
+}
+
+test "gp5 12 seeded replay and persistent mining" {
+    let a: [f64; 4096] = [0.0; 4096]
+    let b: [f64; 4096] = [0.0; 4096]
+    gp_fixture(mut a)
+    gp_fixture(mut b)
+    assert gp_cast(mut a,0) == 1 && gp_cast(mut b,0) == 1
+    gp_wait(mut a,0.1)
+    gp_wait(mut b,0.1)
+    assert a[GP_BRICK_BASE+3] > 0.0
+    assert gp_cast(mut a,1) == 1 && gp_cast(mut b,1) == 1
+    assert a[GP_BRICK_BASE+3] == 0.0 && a[12] == 1.0
+    for i in 0u64..4096 { assert a[i] == b[i] }
+}
+
+test "gp5 13 rejected placement and corrupt grab leave output intact" {
+    let s: [f64; 4096] = [0.0; 4096]
+    let out: [f32; 16] = [33.0f32; 16]
+    gp_fixture(mut s)
+    assert gp_use_tool_impl(mut s,0,1000000000.0,0.0,0.0,1.0,0.0,0.0) == 0
+    s[GP_BRICK_BASE] = 1000000001.0
+    s[GP_BRICK_BASE+3] = 1.0
+    assert gp_emit_instances_impl(s,1000000000.0,0.0,0.0,1.0,mut out,1) == 0
+    assert out[15] == 33.0f32
+    s[GP_GRAB] = 4095.0
+    assert gp_cast(mut s,6) == 0
+    assert gp_emit_instances_impl(s,0.0,0.0,0.0,1.0,mut out,1) == 0
+    s[GP_GRAB] = 0.0
+    s[GP_SEAT] = 0.5
+    assert gp_step_impl(mut s,0.1,0.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0) == 0
+}
+
+test "gp5 14 magnet lift and fling plus stepped debris and funnel" {
+    let s: [f64; 4096] = [0.0; 4096]
+    gp_fixture(mut s)
+    assert gp_spawn_wave_impl(mut s,0.0,0.0,0.0,1) == 1
+    assert gp_cast(mut s,6) == 1
+    gp_wait(mut s,0.2)
+    assert s[GP_ENEMY_BASE+1] > 3.0
+    assert gp_cast(mut s,6) == 1
+    assert s[GP_ENEMY_BASE+3] > 60.0 && s[GP_GRAB] == 0.0
+    assert gp_cast(mut s,10) == 1
+    assert gp_trigger_explosion_impl(mut s,36.0,0.0,0.0,6.0) == 1
+    let x = s[43]
+    let y = s[GP_DEBRIS_BASE+1]
+    gp_wait(mut s,0.05)
+    assert s[43] == x && s[GP_DEBRIS_BASE+1] == y
+    gp_wait(mut s,0.02)
+    assert s[43] != x && s[GP_DEBRIS_BASE+1] > y
+}
+
+test "gp5 15 boss weak spot fireworks and golden shower" {
+    let s: [f64; 4096] = [0.0; 4096]
+    gp_fixture(mut s)
+    gp_foe(mut s,GP_BOSS,4.0,14.0,0.0,0.0)
+    for i in 0u64..4 {
+        assert gp_use_tool_impl(mut s,4,0.0,10.6,0.0,1.0,0.0,0.0) == 1
+    }
+    gp_wait(mut s,0.12)
+    assert s[GP_ALIVE] == 0.0 && s[GP_SCORE] >= 1000.0
+    assert s[GP_COIN_BASE+39*8+6] > 0.0 && s[11] == 128.0
+}
+
+test "gp5 16 black hole pops once at eight seconds and meteor supplies studs" {
+    let s: [f64; 4096] = [0.0; 4096]
+    gp_fixture(mut s)
+    assert gp_cast(mut s,9) == 1
+    for i in 0u64..119 { gp_weather(mut s,1.0/15.0) }
+    assert s[GP_HOLE] > 0.0 && s[GP_BLAST_SERIAL] == 0.0
+    gp_weather(mut s,1.0/15.0)
+    gp_weather(mut s,1.0/15.0)
+    assert s[GP_HOLE] == 0.0 && s[GP_BLAST_SERIAL] == 1.0
+    assert gp_cast(mut s,11) == 1
+    for i in 0u64..100 { gp_shots(mut s,1.0/60.0) }
+    assert s[GP_BLAST_SERIAL] == 2.0 && s[GP_COIN_BASE+6] > 0.0
+    assert s[GP_BLAST_BASE+8] == 52.0
+}
+
+test "gp5 17 mission rotation and a sailing police launch" {
+    let s: [f64; 4096] = [0.0; 4096]
+    gp_fixture(mut s)
+    for i in 0u64..8 {
+        assert s[GP_MISSION] == i.to_f64()
+        for j in 0u64..5 { gp_credit(mut s,i.to_f64()) }
+    }
+    assert s[GP_MISSION] == 0.0 && s[14] == 0.0 && s[1] == 2000.0
+    assert gp_toggle_vehicle_impl(mut s,412.0,36.0,87.0) == 9
+    assert gp_step_impl(mut s,0.2,0.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0) == 1
+    assert s[15] == 21.0 && s[16] > 412.0 && std.f64.abs(s[17]-38.0) < 0.13
+}
+
+test "gp5 18 queue saturation and no hits behind a ray" {
+    let s: [f64; 4096] = [0.0; 4096]
+    gp_fixture(mut s)
+    gp_foe(mut s,GP_ENEMY_BASE,0.0,-2.0,0.0,2.0)
+    assert gp_cast(mut s,7) == 0
+    for i in 0u64..32 { assert gp_cast(mut s,4) == 1 }
+    assert gp_cast(mut s,4) == 0
+    assert s[GP_BRICK_BASE] == 0.0
+}
+
+test "gp5 19 multi-stage lego movie explosion smoke water debris and lasers" {
+    let s: [f64; 4096] = [0.0; 4096]
+    let out: [f32; 4096] = [0.0f32; 4096]
+    gp_fixture(mut s)
+    assert gp_trigger_explosion_impl(mut s,2.3,42.0,-3.7,24.0) == 1
+    // Verify 4-stage color/shape/emissive transitions + 1x1 cauliflower clustering
+    let ages: [f64; 4] = [1.0,6.0,10.0,24.0]
+    let shapes: [f32; 4] = [11.0f32,11.0f32,10.0f32,11.0f32]
+    let min_l: [f32; 4] = [3.0f32,2.0f32,1.2f32,0.0f32]
+    let prev_b: f32 = 1.0f32
+    for stage in 0u64..4 {
+        let g = GpDraw { n:0,cap:16,cx:2.0,cy:42.0,cz:-4.0,far2:40000.0,detail:1.0 }
+        s[GP_FX_BASE+6] = ages[stage]
+        s[GP_FX_BASE+7] = 0.0
+        gp_cloud(mut g,mut out,s,GP_FX_BASE)
+        assert g.n >= 3
+        assert out[12] == shapes[stage]
+        assert out[11] >= min_l[stage]
+        if stage == 1 { assert out[10] < prev_b }
+        prev_b = out[10]
+        for k in 0u64..g.n {
+            let o = k*16
+            assert out[o+3] == 1.0f32 && out[o+5] == 1.0f32
+            assert out[o+4] == 0.4f32 || out[o+4] == 1.2f32
+            assert out[o].to_f64() == gp_round(out[o].to_f64())
+            assert out[o+2].to_f64() == gp_round(out[o+2].to_f64())
+        }
+    }
+    // Verify water splash crown at y <= 45 emits both translucent azure & white foam studs
+    let gw = GpDraw { n:0,cap:256,cx:2.0,cy:42.0,cz:-4.0,far2:40000.0,detail:1.0 }
+    gp_blast_plume(mut gw,mut out,2.3,42.0,-3.7,1.1,0.5)
+    assert gw.n >= 60
+    let saw_trans_water = false
+    let saw_white_foam = false
+    for k in 0u64..gw.n {
+        let o = k*16
+        if out[o+11] < -0.6f32 && out[o+10] > 0.9f32 { saw_trans_water = true }
+        if out[o+11] == 0.0f32 && out[o+8] > 0.95f32 && out[o+10] > 0.95f32 { saw_white_foam = true }
+    }
+    assert saw_trans_water && saw_white_foam
+    // Verify bonded multi-brick rotating debris chunk (slot 0 = 2-brick L-chunk)
+    let gd = GpDraw { n:0,cap:8,cx:2.0,cy:42.0,cz:-4.0,far2:40000.0,detail:1.0 }
+    gp_debris_chunk(mut gd,mut out,s,0,GP_DEBRIS_BASE)
+    assert gd.n == 2 && out[3] == 2.0f32 && out[19] == 1.0f32
+    // Verify crisp 1x4 translucent neon lightsaber blaster bar (emissive 3.2 + trans sheath)
+    assert gp_cast(mut s,4) == 1
+    let gl = GpDraw { n:0,cap:8,cx:0.0,cy:1.8,cz:0.0,far2:40000.0,detail:1.0 }
+    gp_rounds(mut gl,mut out,s)
+    assert gl.n == 2 && out[5] >= 3.5f32 && out[11] == 3.2f32 && out[27] < 0.0f32
+}
+
+test "gp5 20 zero-clipping sidewalk crowd and 4-lane traffic spacing" {
+    let s: [f64; 4096] = [0.0; 4096]
+    assert gp_init_impl(mut s,74,2) == 1
+    assert s[GP_BOSS] == -88.0 && s[GP_BOSS+2] == 14.0
+    let lanes: [u64; 4] = [0; 4]
+    for i in 0u64..GP_VEHICLE_COUNT {
+        let v = GP_VEHICLE_BASE+i*GP_VEHICLE_STRIDE
+        if !gp_road(s,v) { continue }
+        let lane = gp_lane(s[v])
+        lanes[lane] += 1
+        assert s[v] == gp_lane_x(lane)
+        assert s[v+9] == (if lane < 2 { GP_TAU*0.25 } else { -GP_TAU*0.25 })
+        for j in 0u64..i {
+            let w = GP_VEHICLE_BASE+j*GP_VEHICLE_STRIDE
+            if s[v] != s[w] { continue }
+            let gap = std.f64.abs(s[v+2]-s[w+2])
+            assert gap >= 22.0 && 144.0-gap >= 22.0
+        }
+    }
+    assert lanes[0] == 4 && lanes[1] == 3 && lanes[2] == 3 && lanes[3] == 4
+    // Exercise a coincident pair, then wrap a northbound vehicle near
+    // the next car's braking distance across the circular lane seam.
+    s[GP_NPC_BASE+20] = s[GP_NPC_BASE]
+    s[GP_NPC_BASE+22] = s[GP_NPC_BASE+2]
+    let wrap = GP_VEHICLE_BASE+5*GP_VEHICLE_STRIDE
+    s[wrap+2] = -23.6
+    let crossed = false
+    for tick in 0u64..60 {
+        assert gp_step_impl(mut s,1.0/30.0,-88.0,44.4,116.0,-1.571,0.0,0.0,0.0,0.0) == 1
+        for i in 0u64..GP_NPC_COUNT {
+            let b = GP_NPC_BASE+10*i
+            let x = s[b]
+            let z = s[b+2]
+            let pavement = (x >= -117.5 && x <= -110.5) || (x >= -65.5 && x <= -58.5)
+            if !pavement {
+                assert z == 26.0 || z == 60.0 || z == 92.0
+                crossed = true
+            }
+            for j in 0u64..i {
+                let a = GP_NPC_BASE+10*j
+                assert gp_sq(x-s[a],0.0,z-s[a+2]) >= 3.2*3.2
+            }
+            for j in 0u64..GP_VEHICLE_COUNT {
+                let v = GP_VEHICLE_BASE+j*GP_VEHICLE_STRIDE
+                assert std.f64.abs(x-s[v]) >= 5.0 || std.f64.abs(z-s[v+2]) >= 8.5
+            }
+        }
+        for i in 0u64..25 {
+            let b = GP_ENEMY_BASE+i*14
+            if s[b+6] <= 0.0 { continue }
+            for j in 0u64..GP_NPC_COUNT {
+                let a = GP_NPC_BASE+j*10
+                assert gp_sq(s[a]-s[b],0.0,s[a+2]-s[b+2]) >= 25.0
+            }
+            for j in 0u64..GP_VEHICLE_COUNT {
+                let v = GP_VEHICLE_BASE+j*GP_VEHICLE_STRIDE
+                assert std.f64.abs(s[b]-s[v]) >= 5.0 || std.f64.abs(s[b+2]-s[v+2]) >= 8.5
+            }
+            for j in 0u64..i {
+                let a = GP_ENEMY_BASE+j*14
+                if s[a+6] > 0.0 { assert gp_sq(s[a]-s[b],0.0,s[a+2]-s[b+2]) >= 25.0 }
+            }
+        }
+        for i in 0u64..GP_VEHICLE_COUNT {
+            let v = GP_VEHICLE_BASE+i*GP_VEHICLE_STRIDE
+            if !gp_road(s,v) { continue }
+            assert s[v] == gp_lane_x(gp_lane(s[v]))
+            for j in 0u64..i {
+                let w = GP_VEHICLE_BASE+j*GP_VEHICLE_STRIDE
+                if s[v] != s[w] { continue }
+                let gap = std.f64.abs(s[v+2]-s[w+2])
+                assert gap >= 18.0 && 144.0-gap >= 18.0
+            }
+        }
+    }
+    assert crossed && s[wrap+2] > 0.0
+}

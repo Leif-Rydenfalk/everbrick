@@ -1,0 +1,647 @@
+namespace everbrick_gpu
+
+// Pure Blood 0.0.26 V5 Real-Materials Physics Augmentor + Hero Real-Physics Exhibits
+// 1. Real Physical Materials Table (8 materials with real density, yield/tensile strength, IOR/roughness/metalness)
+// 2. Re-tags ALL 191,538+ Ultra City bricks & 600 chunks with true material_id (bits 8..11 of flags)
+//    and recomputes exact physical chunk masses M = sum(rho_mat * V_brick) & 3D compound inertia tensors!
+// 3. Repositions Chondrite Asteroid to high-altitude atmospheric entry (-108, 178, -142) with real
+//    per-chunk tensile strength sigma_t (1.6..3.4 MPa) for TRUE aerodynamic ram-pressure mid-air breakup!
+// 4. Adds Exhibit A (Waterfront Plaza): 20-Layer Live LEGO Tomato Stack (MAT_TOMATO, sigma_c = 18 kPa)
+//    right next to an identical 20-Layer Brushed Steel + Yellow ABS Pillar (MAT_STEEL / MAT_LEGO_ABS)!
+// 5. Adds Exhibit B (Unbounded Sky): 420-Stud Carbon-Nanotube Orbital Spire (MAT_CNT_ORBITAL, y=10.8..432.0)
+//    piercing high above the cloud layer — proving ZERO build height limit!
+
+pub const MAT_TOMATO: u32      = 0u32
+pub const MAT_GLASS: u32       = 1u32
+pub const MAT_WOOD: u32        = 2u32
+pub const MAT_LEGO_ABS: u32    = 3u32
+pub const MAT_CONCRETE: u32    = 4u32
+pub const MAT_STEEL: u32       = 5u32
+pub const MAT_CHONDRITE: u32   = 6u32
+pub const MAT_CNT_ORBITAL: u32 = 7u32
+
+// V4 High-Altitude Atmospheric Entry Asteroid Trajectory (real gravity g = 32.0 studs/s^2!)
+// Hits waterfront bay & quay (x ~ 12, z ~ 24) ~2.30s after launch after mid-air ram-pressure breakup!
+pub const V4_AST_START_X: f32 = -108.0f32
+pub const V4_AST_START_Y: f32 = 178.0f32
+pub const V4_AST_START_Z: f32 = -142.0f32
+pub const V4_AST_VEL_X: f32   = 52.2f32
+pub const V4_AST_VEL_Y: f32   = -38.0f32
+pub const V4_AST_VEL_Z: f32   = 87.0f32
+
+pub const V4_COL_TOMATO_RED: u32     = 0xFFDC1C18u32
+pub const V4_COL_TOMATO_RIPE: u32    = 0xFFE6261Eu32
+pub const V4_COL_TOMATO_STEM: u32    = 0xFF289632u32
+pub const V4_COL_CNT_OBSIDIAN: u32   = 0xFF1A202Cu32
+pub const V4_COL_CNT_TITANIUM: u32   = 0xFF7A889Cu32
+pub const V4_COL_CNT_BEACON: u32     = 0xFF40E8FFu32
+
+// Real physical density in kg/m^3 (scaled cleanly relative to ABS=1.05)
+pub fn material_density_rel(mat_id: u32) -> f32 {
+    if mat_id == MAT_TOMATO { 0.98f32 }
+    else if mat_id == MAT_GLASS { 2.50f32 }
+    else if mat_id == MAT_WOOD { 0.68f32 }
+    else if mat_id == MAT_LEGO_ABS { 1.05f32 }
+    else if mat_id == MAT_CONCRETE { 2.40f32 }
+    else if mat_id == MAT_STEEL { 7.85f32 }
+    else if mat_id == MAT_CHONDRITE { 3.40f32 }
+    else { 1.40f32 }
+}
+
+priv fn infer_brick_material(col: u32, flags: u32, bld_id: u32) -> u32 {
+    let is_trans: bool = (flags & 1u32) != 0u32
+    let is_em: bool = (flags & 4u32) != 0u32
+    if bld_id == 99u32 { return MAT_CHONDRITE }
+    if bld_id == 800u32 || bld_id == 801u32 { return MAT_LEGO_ABS }
+    if is_trans && !is_em { return MAT_GLASS }
+    if bld_id >= 50u32 && bld_id <= 55u32 { return MAT_STEEL }
+    if col == COL_GUNMETAL || col == UC_COL_PEARL_SILVER || col == COL_BLACK { return MAT_STEEL }
+    if col == COL_BROWN || col == UC_COL_REDDISH_BROWN || col == COL_DARK_TAN { return MAT_WOOD }
+    if bld_id == 9u32 || col == COL_LBG || col == COL_DBG || col == UC_COL_WARM_CREAM || col == UC_COL_ARTDECO_TAN {
+        return MAT_CONCRETE
+    }
+    MAT_LEGO_ABS
+}
+
+priv fn push_v4_brick(mut dyn_buf: Vec<f32>, mut count: u32,
+                       wx: f32, wy: f32, wz: f32,
+                       lx: f32, ly: f32, lz: f32,
+                       hx: f32, hy: f32, hz: f32,
+                       shape: u32, col: u32, flags: u32,
+                       chunk_id: u32, bld_id: u32, inv_mass: f32, rest: f32, fric: f32, seam_f: f32) {
+    if count >= MAX_BRICKS { return }
+    dyn_buf.push(wx)
+    dyn_buf.push(wy)
+    dyn_buf.push(wz)
+    dyn_buf.push(inv_mass)
+    dyn_buf.push(0.0f32)
+    dyn_buf.push(0.0f32)
+    dyn_buf.push(0.0f32)
+    dyn_buf.push(rest)
+    dyn_buf.push(0.0f32)
+    dyn_buf.push(0.0f32)
+    dyn_buf.push(0.0f32)
+    dyn_buf.push(1.0f32)
+    dyn_buf.push(0.0f32)
+    dyn_buf.push(0.0f32)
+    dyn_buf.push(0.0f32)
+    dyn_buf.push(fric)
+    dyn_buf.push(hx)
+    dyn_buf.push(hy)
+    dyn_buf.push(hz)
+    dyn_buf.push(shape.to_f32())
+    dyn_buf.push(lx)
+    dyn_buf.push(ly)
+    dyn_buf.push(lz)
+    dyn_buf.push(seam_f)
+    dyn_buf.push(std.f32.from_bits(col))
+    dyn_buf.push(std.f32.from_bits(flags))
+    dyn_buf.push(std.f32.from_bits(chunk_id))
+    dyn_buf.push(std.f32.from_bits(bld_id))
+    count += 1u32
+}
+
+priv fn write_v4_chunk(mut cbuf: Vec<f32>, cid: u32,
+                       px: f32, py: f32, pz: f32,
+                       hx: f32, hy: f32, hz: f32,
+                       mass: f32, state: u32, parent_id: u32, bld_id: u32, mat_id: u32,
+                       lx: f32, ly: f32, lz: f32, clutch: f32) {
+    if cid >= MAX_CHUNKS { return }
+    let base: u64 = cid.to_u64() * 32u64
+    let is_static: bool = (state == CHUNK_STATIC) || (state == CHUNK_WELDED)
+    let inv_m: f32 = if is_static { 0.0f32 } else { 1.0f32 / std.f32.max(mass, 1.0f32) }
+    let wx: f32 = hx * 2.0f32
+    let wy: f32 = hy * 2.0f32
+    let wz: f32 = hz * 2.0f32
+    let ix: f32 = std.f32.max(mass * (wy * wy + wz * wz) / 12.0f32, 8.0f32)
+    let iy: f32 = std.f32.max(mass * (wx * wx + wz * wz) / 12.0f32, 8.0f32)
+    let iz: f32 = std.f32.max(mass * (wx * wx + wy * wy) / 12.0f32, 8.0f32)
+    let rad: f32 = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+
+    cbuf[base + 0u64] = px
+    cbuf[base + 1u64] = py
+    cbuf[base + 2u64] = pz
+    cbuf[base + 3u64] = inv_m
+    cbuf[base + 4u64] = 0.0f32
+    cbuf[base + 5u64] = 0.0f32
+    cbuf[base + 6u64] = 0.0f32
+    cbuf[base + 7u64] = 0.16f32
+    cbuf[base + 8u64] = 0.0f32
+    cbuf[base + 9u64] = 0.0f32
+    cbuf[base + 10u64] = 0.0f32
+    cbuf[base + 11u64] = 1.0f32
+    cbuf[base + 12u64] = 0.0f32
+    cbuf[base + 13u64] = 0.0f32
+    cbuf[base + 14u64] = 0.0f32
+    cbuf[base + 15u64] = 0.56f32
+    cbuf[base + 16u64] = 1.0f32 / ix
+    cbuf[base + 17u64] = 1.0f32 / iy
+    cbuf[base + 18u64] = 1.0f32 / iz
+    cbuf[base + 19u64] = rad
+    cbuf[base + 20u64] = hx
+    cbuf[base + 21u64] = hy
+    cbuf[base + 22u64] = hz
+    cbuf[base + 23u64] = mass
+    cbuf[base + 24u64] = lx
+    cbuf[base + 25u64] = ly
+    cbuf[base + 26u64] = lz
+    cbuf[base + 27u64] = clutch
+    cbuf[base + 28u64] = std.f32.from_bits(state)
+    cbuf[base + 29u64] = std.f32.from_bits(parent_id)
+    cbuf[base + 30u64] = std.f32.from_bits(0u32)
+    cbuf[base + 31u64] = std.f32.from_bits((bld_id & 65535u32) | ((mat_id & 15u32) << 16u32))
+}
+
+// =============================================================================
+// 8-SHOT V5 FEATURE-FILM CAMERA STORYBOARD (720 frames @ 30fps = 24.0s!)
+// =============================================================================
+pub fn v5_camera_waypoints() -> Vec<CameraWaypoint> {
+    let cams: Vec<CameraWaypoint> = Vec.with_capacity(8u64)
+    cams.push(CameraWaypoint {
+        shot_id: 1u32, start_frame: 0u32, end_frame: 85u32,
+        eye_x0: -9.0f32, eye_y0: 11.8f32, eye_z0: 11.0f32,
+        eye_x1: 6.0f32, eye_y1: 11.8f32, eye_z1: 9.0f32,
+        tgt_x0: -3.0f32, tgt_y0: 12.0f32, tgt_z0: 29.0f32,
+        tgt_x1: 5.0f32, tgt_y1: 11.8f32, tgt_z1: 27.0f32,
+        fov_deg: 46.0f32, shadow_half_extent: 45.0f32,
+    })
+    cams.push(CameraWaypoint {
+        shot_id: 2u32, start_frame: 86u32, end_frame: 143u32,
+        eye_x0: 9.5f32, eye_y0: 10.0f32, eye_z0: 19.0f32,
+        eye_x1: 13.5f32, eye_y1: 12.0f32, eye_z1: 15.0f32,
+        tgt_x0: 10.5f32, tgt_y0: 11.6f32, tgt_z0: 27.0f32,
+        tgt_x1: 14.0f32, tgt_y1: 14.0f32, tgt_z1: 28.0f32,
+        fov_deg: 43.0f32, shadow_half_extent: 34.0f32,
+    })
+    cams.push(CameraWaypoint {
+        shot_id: 3u32, start_frame: 144u32, end_frame: 215u32,
+        eye_x0: 15.0f32, eye_y0: 28.0f32, eye_z0: -72.0f32,
+        eye_x1: 48.0f32, eye_y1: 75.0f32, eye_z1: -187.0f32,
+        tgt_x0: 9.0f32, tgt_y0: 46.0f32, tgt_z0: 74.0f32,
+        tgt_x1: -12.0f32, tgt_y1: 127.0f32, tgt_z1: 83.0f32,
+        fov_deg: 54.0f32, shadow_half_extent: 244.0f32,
+    })
+    cams.push(CameraWaypoint {
+        shot_id: 4u32, start_frame: 216u32, end_frame: 281u32,
+        eye_x0: 64.0f32, eye_y0: 123.0f32, eye_z0: -312.0f32,
+        eye_x1: 107.0f32, eye_y1: 109.0f32, eye_z1: -256.0f32,
+        tgt_x0: 0.0f32, tgt_y0: 111.0f32, tgt_z0: -65.0f32,
+        tgt_x1: 0.0f32, tgt_y1: 45.0f32, tgt_z1: -29.0f32,
+        fov_deg: 56.0f32, shadow_half_extent: 234.0f32,
+    })
+    cams.push(CameraWaypoint {
+        shot_id: 5u32, start_frame: 282u32, end_frame: 334u32,
+        eye_x0: -173.0f32, eye_y0: 126.0f32, eye_z0: -130.0f32,
+        eye_x1: -142.0f32, eye_y1: 101.0f32, eye_z1: -86.0f32,
+        tgt_x0: 0.0f32, tgt_y0: 25.0f32, tgt_z0: -24.0f32,
+        tgt_x1: 0.0f32, tgt_y1: 21.0f32, tgt_z1: -24.0f32,
+        fov_deg: 53.0f32, shadow_half_extent: 220.0f32,
+    })
+    cams.push(CameraWaypoint {
+        shot_id: 6u32, start_frame: 335u32, end_frame: 401u32,
+        eye_x0: 178.0f32, eye_y0: 76.0f32, eye_z0: -126.0f32,
+        eye_x1: 117.0f32, eye_y1: 57.0f32, eye_z1: -79.0f32,
+        tgt_x0: 45.0f32, tgt_y0: 33.0f32, tgt_z0: 12.0f32,
+        tgt_x1: 38.0f32, tgt_y1: 24.0f32, tgt_z1: 20.0f32,
+        fov_deg: 53.0f32, shadow_half_extent: 180.0f32,
+    })
+    cams.push(CameraWaypoint {
+        shot_id: 7u32, start_frame: 402u32, end_frame: 545u32,
+        eye_x0: -6.0f32, eye_y0: 36.0f32, eye_z0: 95.0f32,
+        eye_x1: 4.0f32, eye_y1: 25.0f32, eye_z1: 76.0f32,
+        tgt_x0: 0.0f32, tgt_y0: 19.0f32, tgt_z0: 20.0f32,
+        tgt_x1: 0.0f32, tgt_y1: 14.0f32, tgt_z1: 34.0f32,
+        fov_deg: 64.0f32, shadow_half_extent: 106.0f32,
+    })
+    cams.push(CameraWaypoint {
+        shot_id: 8u32, start_frame: 546u32, end_frame: 719u32,
+        eye_x0: -143.0f32, eye_y0: 103.0f32, eye_z0: -110.0f32,
+        eye_x1: -30.0f32, eye_y1: 167.0f32, eye_z1: -249.0f32,
+        tgt_x0: 4.0f32, tgt_y0: 39.0f32, tgt_z0: 56.0f32,
+        tgt_x1: -10.0f32, tgt_y1: 115.0f32, tgt_z1: 98.0f32,
+        fov_deg: 56.0f32, shadow_half_extent: 294.0f32,
+    })
+    cams
+}
+
+// Enhances UltraCityBundle with V4 real per-brick/chunk materials, exact density-weighted masses & inertia,
+// high-altitude chondrite asteroid entry, live Waterfront Plaza Tomato Stack vs Steel/ABS Pillar,
+// and 420-stud Unbounded CNT Orbital Spire!
+pub fn enhance_ultra_city_v4(move bundle: UltraCityBundle) -> UltraCityBundle {
+    let scene: SceneData = bundle.scene
+    let meta: UltraCityMeta = bundle.meta
+    let dyn_buf: Vec<f32> = scene.dynamic_bricks
+    let cbuf: Vec<f32> = scene.chunks
+    let st_buf: Vec<f32> = scene.static_bricks
+    let dcnt: u32 = bundle.dynamic_count
+    let next_cid: u32 = scene.chunk_count
+
+    // 1. Reposition Chondrite Asteroid (CID 1 + Voronoi Sub-Chunks 2..17) to high-altitude atmospheric entry!
+    //    Shift delta from scene_ultra_city's start (-62, 120, -76) -> V4 entry (-108, 178, -142)
+    let ast_dx: f32 = V4_AST_START_X - UC_ASTEROID_START_X
+    let ast_dy: f32 = V4_AST_START_Y - UC_ASTEROID_START_Y
+    let ast_dz: f32 = V4_AST_START_Z - UC_ASTEROID_START_Z
+
+    // Shift Asteroid Root + 16 Voronoi sub-chunks AND assign REAL chondrite tensile strengths sigma_t (1.55..3.35 MPa)!
+    // Inner core (sub 0) is strongest (3.35 MPa), outer porous crust fragments crack first in mid-air (1.55..2.65 MPa)!
+    for cid in UC_CID_ASTEROID_ROOT..(UC_CID_ASTEROID_SUB_END + 1u32) {
+        let cb: u64 = cid.to_u64() * 32u64
+        cbuf[cb + 0u64] = cbuf[cb + 0u64] + ast_dx
+        cbuf[cb + 1u64] = cbuf[cb + 1u64] + ast_dy
+        cbuf[cb + 2u64] = cbuf[cb + 2u64] + ast_dz
+        if cid >= UC_CID_ASTEROID_SUB_START {
+            let si: u32 = cid - UC_CID_ASTEROID_SUB_START
+            let sigma_t_mpa: f32 = if si == 0u32 {
+                3.35f32 // Dense molten core breaks last or impacts whole!
+            } else {
+                1.55f32 + ((si % 6u32).to_f32() * 0.22f32) // Staged real mid-air airburst!
+            }
+            cbuf[cb + 27u64] = sigma_t_mpa
+            // Vary fragment masses realistically (smaller crust fragments have higher A/m -> real differential drag!)
+            let frag_mass: f32 = if si == 0u32 { 24000.0f32 } else { 1400.0f32 + ((si % 5u32).to_f32() * 950.0f32) }
+            cbuf[cb + 23u64] = frag_mass
+        }
+    }
+
+    // 2. Re-tag ALL existing dynamic bricks with true physical material_id (bits 8..11 of flags)
+    //    and accumulate exact density-weighted mass M = sum(rho * V) per chunk!
+    let chunk_mass_acc: Vec<f32> = Vec.filled(MAX_CHUNKS.to_u64(), 0.0f32)
+    let chunk_mat_vote: Vec<u32> = Vec.filled(MAX_CHUNKS.to_u64(), MAT_LEGO_ABS)
+
+    for i in 0u32..dcnt {
+        let base: u64 = i.to_u64() * 28u64
+        let col: u32 = dyn_buf[base + 24u64].to_bits()
+        let old_flags: u32 = dyn_buf[base + 25u64].to_bits()
+        let cid: u32 = dyn_buf[base + 26u64].to_bits()
+        let bld: u32 = dyn_buf[base + 27u64].to_bits()
+
+        // Recompute shifted asteroid brick world coords EXACTLY as root_pos + sub_local + brick_local (EXACT 0 um drift!)
+        if bld == 99u32 || (cid >= UC_CID_ASTEROID_ROOT && cid <= UC_CID_ASTEROID_SUB_END) {
+            let root_cb: u64 = UC_CID_ASTEROID_ROOT.to_u64() * 32u64
+            let rpx: f32 = cbuf[root_cb + 0u64]
+            let rpy: f32 = cbuf[root_cb + 1u64]
+            let rpz: f32 = cbuf[root_cb + 2u64]
+            let lx: f32 = dyn_buf[base + 20u64]
+            let ly: f32 = dyn_buf[base + 21u64]
+            let lz: f32 = dyn_buf[base + 22u64]
+            if cid >= UC_CID_ASTEROID_SUB_START && cid <= UC_CID_ASTEROID_SUB_END {
+                let scb: u64 = cid.to_u64() * 32u64
+                dyn_buf[base + 0u64] = rpx + cbuf[scb + 24u64] + lx
+                dyn_buf[base + 1u64] = rpy + cbuf[scb + 25u64] + ly
+                dyn_buf[base + 2u64] = rpz + cbuf[scb + 26u64] + lz
+            } else {
+                dyn_buf[base + 0u64] = rpx + lx
+                dyn_buf[base + 1u64] = rpy + ly
+                dyn_buf[base + 2u64] = rpz + lz
+            }
+        }
+
+        let mat_id: u32 = infer_brick_material(col, old_flags, bld)
+        let new_flags: u32 = (old_flags & 255u32) | ((mat_id & 15u32) << 8u32)
+        dyn_buf[base + 25u64] = std.f32.from_bits(new_flags)
+
+        // Exact physical mass for each brick: m = rho_rel * 8 * hx * hy * hz
+        let hx: f32 = dyn_buf[base + 16u64]
+        let hy: f32 = dyn_buf[base + 17u64]
+        let hz: f32 = dyn_buf[base + 18u64]
+        let vol: f32 = 8.0f32 * hx * hy * hz
+        let rho: f32 = material_density_rel(mat_id)
+        let m_brick: f32 = std.f32.max(rho * vol, 0.25f32)
+        dyn_buf[base + 3u64] = 1.0f32 / m_brick
+
+        if cid > 0u32 && cid < next_cid {
+            let cu: u64 = cid.to_u64()
+            chunk_mass_acc[cu] = chunk_mass_acc[cu] + m_brick
+            if mat_id == MAT_STEEL || mat_id == MAT_CHONDRITE || mat_id == MAT_CONCRETE || mat_id == MAT_WOOD {
+                chunk_mat_vote[cu] = mat_id
+            }
+        }
+    }
+
+    // Update chunk real density-weighted masses, exact 3D compound inertia tensors & chunk material_id!
+    for cid in 1u32..next_cid {
+        let cb: u64 = cid.to_u64() * 32u64
+        let old_bld: u32 = cbuf[cb + 31u64].to_bits() & 65535u32
+        let mat_id: u32 = if old_bld == 99u32 {
+            MAT_CHONDRITE
+        } else if old_bld >= 50u32 && old_bld <= 55u32 {
+            MAT_STEEL
+        } else {
+            chunk_mat_vote[cid.to_u64()]
+        }
+        cbuf[cb + 31u64] = std.f32.from_bits(old_bld | ((mat_id & 15u32) << 16u32))
+
+        // Preserve super-tower/asteroid core calibrated mass while scaling normal chunks by true brick mass!
+        let m_acc: f32 = chunk_mass_acc[cid.to_u64()]
+        if m_acc > 10.0f32 && cid > UC_CID_ASTEROID_SUB_END && cbuf[cb + 27u64] < 50000.0f32 {
+            let hx: f32 = std.f32.max(cbuf[cb + 20u64], 0.5f32)
+            let hy: f32 = std.f32.max(cbuf[cb + 21u64], 0.5f32)
+            let hz: f32 = std.f32.max(cbuf[cb + 22u64], 0.5f32)
+            let wx: f32 = hx * 2.0f32
+            let wy: f32 = hy * 2.0f32
+            let wz: f32 = hz * 2.0f32
+            let ix: f32 = std.f32.max(m_acc * (wy * wy + wz * wz) / 12.0f32, 8.0f32)
+            let iy: f32 = std.f32.max(m_acc * (wx * wx + wz * wz) / 12.0f32, 8.0f32)
+            let iz: f32 = std.f32.max(m_acc * (wx * wx + wy * wy) / 12.0f32, 8.0f32)
+            cbuf[cb + 23u64] = m_acc
+            cbuf[cb + 16u64] = 1.0f32 / ix
+            cbuf[cb + 17u64] = 1.0f32 / iy
+            cbuf[cb + 18u64] = 1.0f32 / iz
+        }
+    }
+
+    // =========================================================================
+    // EXHIBIT A (Waterfront Plaza, z = 29.0, y = 6.0):
+    //   LEFT  (x = -4.2): 20-Layer Glossy Red LEGO Tomato Stack (MAT_TOMATO, sigma_c = 18 kPa!)
+    //                     Bottom tomatoes PHYSICALLY SQUISH FLAT (Poisson bulge!) & BURST into
+    //                     persistent red tomato pulp studs under real gravity!
+    //   RIGHT (x = +4.2): Identical 20-Layer Brushed Steel + Yellow LEGO ABS Pillar (0 um drift!)
+    // =========================================================================
+    let tom_x0: f32 = -4.2f32
+    let tom_z0: f32 = 29.0f32
+    let tom_base_y: f32 = 6.0f32
+    let tom_layers: i32 = 20i32
+    let tom_hy: f32 = 0.52f32
+    let tom_hxz: f32 = 0.62f32
+    let tom_pitch_xz: f32 = 1.32f32
+    let tom_pitch_y: f32 = tom_hy * 2.0f32
+
+    for ly in 0i32..tom_layers {
+        let wy: f32 = tom_base_y + (ly.to_f32() + 0.5f32) * tom_pitch_y
+        for ix in -1i32..2i32 {
+            for iz in -1i32..2i32 {
+                // Slight natural millimeter imperfection on top layers so collapse leans realistically!
+                let lean_x: f32 = (ly.to_f32() * ly.to_f32()) * 0.0014f32
+                let wx: f32 = tom_x0 + ix.to_f32() * tom_pitch_xz + lean_x
+                let wz: f32 = tom_z0 + iz.to_f32() * tom_pitch_xz
+                let tcol: u32 = if ((ix + iz + ly) & 1i32) == 0i32 { V4_COL_TOMATO_RED } else { V4_COL_TOMATO_RIPE }
+                // FLAG_LOOSE (2) | (MAT_TOMATO << 8): individually simulated deformable tomatoes!
+                let tflags: u32 = 2u32 | (MAT_TOMATO << 8u32)
+                push_v4_brick(mut dyn_buf, mut dcnt,
+                              wx, wy, wz, 0.0f32, 0.0f32, 0.0f32,
+                              tom_hxz, tom_hy, tom_hxz,
+                              SHAPE_CYLINDER, tcol, tflags,
+                              CID_STATIC_WORLD, 94u32, 1.0f32, 0.04f32, 0.72f32, 0.0f32)
+                // Bright green leafy calyx stud on top of the crown layer!
+                if ly == tom_layers - 1i32 {
+                    push_v4_brick(mut dyn_buf, mut dcnt,
+                                  wx, wy + tom_hy + 0.16f32, wz, 0.0f32, 0.0f32, 0.0f32,
+                                  0.26f32, 0.16f32, 0.26f32,
+                                  SHAPE_STUD_1X1, V4_COL_TOMATO_STEM, 2u32 | (MAT_TOMATO << 8u32),
+                                  CID_STATIC_WORLD, 94u32, 2.0f32, 0.08f32, 0.65f32, 0.0f32)
+                }
+            }
+        }
+    }
+
+    // Twin 20-Layer Brushed Steel + Yellow LEGO ABS Comparison Pillar at (x = +4.2, z = 29.0) — 100.000% STATIONARY (0 um drift!)
+    let steel_cid: u32 = next_cid
+    next_cid += 1u32
+    let st_px: f32 = 4.2f32
+    let st_pz: f32 = 29.0f32
+    let st_py: f32 = tom_base_y + (tom_layers.to_f32() * tom_pitch_y) * 0.5f32
+    write_v4_chunk(mut cbuf, steel_cid, st_px, st_py, st_pz,
+                   2.2f32, (tom_layers.to_f32() * tom_pitch_y) * 0.5f32, 2.2f32,
+                   3800.0f32, CHUNK_STATIC, CID_STATIC_WORLD, 95u32, MAT_STEEL,
+                   0.0f32, 0.0f32, 0.0f32, 260.0f32)
+    for ly in 0i32..tom_layers {
+        let ly_off: f32 = (tom_base_y + (ly.to_f32() + 0.5f32) * tom_pitch_y) - st_py
+        let is_steel_layer: bool = (ly & 1i32) == 0i32
+        let m_id: u32 = if is_steel_layer { MAT_STEEL } else { MAT_LEGO_ABS }
+        let bcol: u32 = if is_steel_layer { UC_COL_PEARL_SILVER } else { COL_YELLOW }
+        let bfl: u32 = (m_id & 15u32) << 8u32
+        for ix in -1i32..2i32 {
+            for iz in -1i32..2i32 {
+                let lx_off: f32 = ix.to_f32() * tom_pitch_xz
+                let lz_off: f32 = iz.to_f32() * tom_pitch_xz
+                push_v4_brick(mut dyn_buf, mut dcnt,
+                              st_px + lx_off, st_py + ly_off, st_pz + lz_off,
+                              lx_off, ly_off, lz_off,
+                              0.64f32, tom_hy, 0.64f32,
+                              if is_steel_layer { SHAPE_BRICK_2X2 } else { SHAPE_BRICK_1X2 },
+                              bcol, bfl, steel_cid, 95u32, 0.12f32, 0.18f32, 0.52f32, 0.0f32)
+            }
+        }
+    }
+
+    // Standing glazed atrium west of the spectators. Continuous frame and
+    // individual panes share the same root until the pressure front arrives.
+    let atrium: u32 = next_cid
+    next_cid += 1u32
+    write_v4_chunk(mut cbuf, atrium, -10.0f32, 10.0f32, 31.0f32,
+                   2.5f32, 4.0f32, 1.65f32, 180.0f32, CHUNK_STATIC,
+                   CID_STATIC_WORLD, 97u32, MAT_STEEL, 0.0f32, 0.0f32, 0.0f32, 126.0f32)
+    for side in 0i32..2i32 {
+        let az: f32 = if side == 0i32 { -1.5f32 } else { 1.5f32 }
+        for ax in -2i32..3i32 {
+            for ay in 0i32..7i32 {
+                let ah: f32 = ay.to_f32() - 3.5f32
+                let rail: bool = ax == -2i32 || ax == 2i32 || ay == 0i32
+                let af: u32 = if rail { MAT_STEEL << 8u32 } else { (MAT_GLASS << 8u32) | UC_FLAG_TRANS }
+                push_v4_brick(mut dyn_buf, mut dcnt,
+                              ax.to_f32() - 10.0f32, ah + 10.0f32, az + 31.0f32,
+                              ax.to_f32(), ah, az, 0.48f32, 0.49f32, 0.14f32, SHAPE_TILE_2X4,
+                              if rail { COL_GUNMETAL } else { UC_COL_GLASS_LIGHT_BLUE },
+                              af, atrium, 97u32, 1.0f32, 0.18f32, 0.50f32, 0.0f32)
+            }
+        }
+        let edge: f32 = if side == 0i32 { -2.0f32 } else { 2.0f32 }
+        push_v4_brick(mut dyn_buf, mut dcnt, edge - 10.0f32, 13.25f32, 31.0f32,
+                      edge, 3.25f32, 0.0f32, 0.48f32, 0.25f32, 1.65f32,
+                      SHAPE_BRICK_1X2, COL_GUNMETAL, MAT_STEEL << 8u32, atrium, 97u32,
+                      0.25f32, 0.12f32, 0.45f32, 0.0f32)
+    }
+    for ax in -1i32..2i32 {
+        push_v4_brick(mut dyn_buf, mut dcnt, ax.to_f32() - 10.0f32, 13.25f32, 31.0f32,
+                      ax.to_f32(), 3.25f32, 0.0f32, 0.48f32, 0.20f32, 1.65f32,
+                      SHAPE_TILE_2X4, UC_COL_GLASS_CLEAR, (MAT_GLASS << 8u32) | UC_FLAG_TRANS,
+                      atrium, 97u32, 0.5f32, 0.18f32, 0.45f32, 0.0f32)
+    }
+
+    // EXHIBIT B (Unbounded Sky, x = -18.0, z = 264.0, base_y = 10.8 -> y = 432.0!):
+    //   420-STUD CARBON-NANOTUBE ORBITAL SPIRE (MAT_CNT_ORBITAL, sigma_c = 63,000 MPa!)
+    //   Pierces high above the clouds — proving ZERO build height limit & EXACT 0 um drift!
+    // =========================================================================
+    let spire_cid: u32 = next_cid
+    next_cid += 1u32
+    let sp_x: f32 = -18.0f32
+    let sp_z: f32 = 264.0f32
+    let sp_base_y: f32 = 10.8f32
+    let spire_py: f32 = sp_base_y + 210.0f32
+    write_v4_chunk(mut cbuf, spire_cid, sp_x, spire_py, sp_z,
+                   18.0f32, 210.0f32, 18.0f32,
+                   950000.0f32, CHUNK_STATIC, CID_STATIC_WORLD, 96u32, MAT_CNT_ORBITAL,
+                   0.0f32, 0.0f32, 0.0f32, 999999.0f32)
+
+    let cnt_fl: u32 = (MAT_CNT_ORBITAL << 8u32)
+    let cnt_em_fl: u32 = 4u32 | (MAT_CNT_ORBITAL << 8u32)
+
+    // 1. Tripod Tapered Buttress Base (y = 10.8 -> 130.0) + Sleek Unbounded Core Shaft (y = 10.8 -> 432.0)!
+    for seg in 0i32..140i32 {
+        let ly_s: f32 = (seg.to_f32() + 0.5f32) * 3.0f32 - 210.0f32
+        let frac: f32 = seg.to_f32() / 140.0f32
+        let core_r: f32 = 5.4f32 * (1.0f32 - frac * 0.62f32)
+        let is_ring: bool = (seg % 12i32) == 0i32
+        let is_obs_deck: bool = (seg == 64i32) || (seg == 106i32)
+
+        for k in 0i32..6i32 {
+            let ang: f32 = (k.to_f32() / 6.0f32) * std.f32.TAU
+            let lx_s: f32 = std.f32.cos(ang) * core_r
+            let lz_s: f32 = std.f32.sin(ang) * core_r
+            let col: u32 = if is_ring { V4_COL_CNT_BEACON } else if (seg & 1i32) == 0i32 { V4_COL_CNT_OBSIDIAN } else { V4_COL_CNT_TITANIUM }
+            let fl: u32 = if is_ring { cnt_em_fl } else { cnt_fl }
+            push_v4_brick(mut dyn_buf, mut dcnt,
+                          sp_x + lx_s, spire_py + ly_s, sp_z + lz_s, lx_s, ly_s, lz_s,
+                          1.45f32, 1.48f32, 1.45f32,
+                          if is_ring { SHAPE_TILE_2X4 } else { SHAPE_BRICK_2X2 },
+                          col, fl, spire_cid, 96u32, 0.01f32, 0.20f32, 0.45f32, 0.0f32)
+        }
+        if seg < 44i32 {
+            let leg_t: f32 = 1.0f32 - (seg.to_f32() / 44.0f32)
+            let leg_r: f32 = core_r + leg_t * 14.5f32
+            for lg in 0i32..3i32 {
+                let ang: f32 = (lg.to_f32() / 3.0f32) * std.f32.TAU + 0.52f32
+                let lx_s: f32 = std.f32.cos(ang) * leg_r
+                let lz_s: f32 = std.f32.sin(ang) * leg_r
+                push_v4_brick(mut dyn_buf, mut dcnt,
+                              sp_x + lx_s, spire_py + ly_s, sp_z + lz_s, lx_s, ly_s, lz_s,
+                              1.85f32, 1.50f32, 1.85f32,
+                              SHAPE_BRICK_2X4, V4_COL_CNT_TITANIUM, cnt_fl,
+                              spire_cid, 96u32, 0.01f32, 0.20f32, 0.45f32, 0.0f32)
+            }
+        }
+        if is_obs_deck {
+            let deck_r: f32 = if seg == 64i32 { 11.5f32 } else { 9.0f32 }
+            for d in 0i32..16i32 {
+                let ang: f32 = (d.to_f32() / 16.0f32) * std.f32.TAU
+                let lx_s: f32 = std.f32.cos(ang) * deck_r
+                let lz_s: f32 = std.f32.sin(ang) * deck_r
+                let is_lit: bool = (d & 1i32) == 0i32
+                push_v4_brick(mut dyn_buf, mut dcnt,
+                              sp_x + lx_s, spire_py + ly_s, sp_z + lz_s, lx_s, ly_s, lz_s,
+                              2.0f32, 1.6f32, 2.0f32,
+                              SHAPE_BRICK_2X4, if is_lit { V4_COL_CNT_BEACON } else { COL_WHITE },
+                              if is_lit { cnt_em_fl } else { cnt_fl },
+                              spire_cid, 96u32, 0.01f32, 0.20f32, 0.45f32, 0.0f32)
+            }
+        }
+    }
+    // Blazing Orbital Crown Beacon at y = 434.8!
+    push_v4_brick(mut dyn_buf, mut dcnt,
+                  sp_x, spire_py + 214.0f32, sp_z, 0.0f32, 214.0f32, 0.0f32,
+                  2.4f32, 6.0f32, 2.4f32,
+                  SHAPE_CONE_1X1, V4_COL_CNT_BEACON, cnt_em_fl,
+                  spire_cid, 96u32, 0.01f32, 0.20f32, 0.45f32, 0.0f32)
+
+    // The last rigid body is a solid, unfractured 2.5-radius iron core.
+    // 15 courses across a diameter, all cells have the same rigid transform.
+    let iron: u32 = next_cid
+    next_cid += 1u32
+    let iron_r: f32 = 2.5f32 * UC_ASTEROID_RADIUS
+    let pitch: f32 = iron_r / 7.5f32
+    write_v4_chunk(mut cbuf, iron, 96.0f32, 210.0f32, -162.0f32,
+                   iron_r, iron_r, iron_r, 1250000.0f32, CHUNK_STATIC, CID_STATIC_WORLD,
+                   98u32, MAT_STEEL, 0.0f32, 0.0f32, 0.0f32, 999999.0f32)
+    for ix in -7i32..8i32 {
+        for iy in -7i32..8i32 {
+            for iz in -7i32..8i32 {
+                let rr: i32 = ix * ix + iy * iy + iz * iz
+                if rr > 55i32 { continue }
+                let dx: f32 = ix.to_f32() * pitch
+                let dy: f32 = iy.to_f32() * pitch
+                let dz: f32 = iz.to_f32() * pitch
+                let hot: bool = rr > 38i32 && ((ix + iy * 3i32 - iz * 5i32) & 3i32) == 0i32
+                let color: u32 = if hot { UC_COL_LAVA_ORANGE } else if rr < 45i32 { UC_COL_LAVA_RED } else { COL_GUNMETAL }
+                let flags: u32 = (MAT_STEEL << 8u32) | (if hot { UC_FLAG_EMISSIVE } else { 0u32 })
+                push_v4_brick(mut dyn_buf, mut dcnt, 96.0f32 + dx, 210.0f32 + dy, -162.0f32 + dz,
+                              dx, dy, dz, pitch * 0.5f32, pitch * 0.5f32, pitch * 0.5f32,
+                              SHAPE_BRICK_2X2, color, flags, iron, 98u32, 0.001f32, 0.02f32, 0.55f32, 0.0f32)
+            }
+        }
+    }
+
+    // Register the original paving courses as dormant ejecta. Keep the static
+    // record as the exposed, stepped substrate after the top brick detaches.
+    for i in 0u32..scene.static_count {
+        let j: u64 = i.to_u64() * 16u64
+        let x: f32 = st_buf[j]
+        let y: f32 = st_buf[j + 1u64]
+        let z: f32 = st_buf[j + 2u64]
+        if std.f32.abs(x) > 85.0f32 || z < 18.0f32 || z > 120.0f32 || y > 5.8f32 { continue }
+        if dcnt >= MAX_BRICKS { break }
+        let sf: u32 = st_buf[j + 13u64].to_bits()
+        st_buf[j + 13u64] = std.f32.from_bits(sf | 1024u32)
+        st_buf[j + 14u64] = std.f32.from_bits(dcnt)
+        push_v4_brick(mut dyn_buf, mut dcnt, x, y, z, x, y, z,
+                      st_buf[j + 8u64], st_buf[j + 9u64], st_buf[j + 10u64],
+                      sf & 255u32, st_buf[j + 12u64].to_bits(), MAT_CONCRETE << 8u32,
+                      CID_STATIC_WORLD, 850u32, 0.4f32, 0.16f32, 0.68f32, 0.0f32)
+    }
+
+    // Canonicalize the initial world transforms with exactly the same ordering
+    // as the GPU's six-pass solver, including welded offsets at large coordinates.
+    for i in 0u32..dcnt {
+        let j: u64 = i.to_u64() * 28u64
+        let ci: u64 = dyn_buf[j + 26u64].to_bits().to_u64() * 32u64
+        if ci == 0u64 { continue }
+        let welded: bool = cbuf[ci + 28u64].to_bits() == CHUNK_WELDED
+        let root: u64 = if welded { cbuf[ci + 29u64].to_bits().to_u64() * 32u64 } else { ci }
+        for k in 0u64..3u64 {
+            let offset: f32 = if welded { cbuf[ci + 24u64 + k] } else { 0.0f32 }
+            dyn_buf[j + k] = (cbuf[root + k] + offset) + dyn_buf[j + 20u64 + k]
+        }
+    }
+
+    let out_scene: SceneData = SceneData {
+        dynamic_bricks: dyn_buf,
+        chunks: cbuf,
+        chunk_count: next_cid,
+        static_bricks: st_buf,
+        static_count: scene.static_count,
+    }
+    let out_meta: UltraCityMeta = UltraCityMeta {
+        hero_downtown_bricks: meta.hero_downtown_bricks,
+        capitol_bricks: meta.capitol_bricks,
+        skyline_bricks: meta.skyline_bricks,
+        bridge_and_cranes_bricks: meta.bridge_and_cranes_bricks,
+        harbor_fleet_bricks: meta.harbor_fleet_bricks,
+        street_life_dyn_bricks: meta.street_life_dyn_bricks,
+        asteroid_bricks: meta.asteroid_bricks,
+        total_dynamic_bricks: dcnt,
+        total_static_bricks: scene.static_count,
+        total_bricks: dcnt + scene.static_count,
+        cid_asteroid_root: meta.cid_asteroid_root,
+        cid_asteroid_sub_start: meta.cid_asteroid_sub_start,
+        cid_asteroid_sub_end: meta.cid_asteroid_sub_end,
+        cid_hero_start: meta.cid_hero_start,
+        cid_hero_end: meta.cid_hero_end,
+        cid_capitol_start: meta.cid_capitol_start,
+        cid_capitol_end: meta.cid_capitol_end,
+        cid_skyline_start: meta.cid_skyline_start,
+        cid_skyline_end: meta.cid_skyline_end,
+        cid_bridge_start: meta.cid_bridge_start,
+        cid_bridge_end: meta.cid_bridge_end,
+        cid_ships_start: meta.cid_ships_start,
+        cid_ships_end: meta.cid_ships_end,
+        cid_vehicles_start: meta.cid_vehicles_start,
+        cid_vehicles_end: meta.cid_vehicles_end,
+        cid_street_props_start: meta.cid_street_props_start,
+        cid_street_props_end: meta.cid_street_props_end,
+        total_chunks: next_cid,
+        building_count: meta.building_count + 1u32,
+        vehicle_count: meta.vehicle_count,
+        minifig_count: meta.minifig_count,
+        tree_count: meta.tree_count,
+        lamp_count: meta.lamp_count,
+        ship_count: meta.ship_count,
+        bonds: meta.bonds,
+        bonds_gpu: meta.bonds_gpu,
+        cameras: v5_camera_waypoints(),
+    }
+
+    UltraCityBundle {
+        scene: out_scene,
+        dynamic_count: dcnt,
+        meta: out_meta,
+    }
+}

@@ -1,0 +1,556 @@
+// Everbrick — Pure Blood Master Builder Movement & Zero-Stuck Parkour Engine
+//
+// Zero-dependency Blood 0.0.23 module implementing:
+//   1. Self-healing Depenetration & Beveled Corner-Slide (NEVER stays wedged!)
+//   2. Manual Crouch + Automatic Smart-Duck under low overhangs (4.55 -> 2.15 studs)
+//   3. Automatic 2-brick Step-Up, Parkour Vault (1.2-2.6 studs) & Roof Mantle (2.6-5.8 studs)
+//   4. Power Slide (Sprint + Crouch) & Slide-Jump Super Launch
+//   5. Coyote Time (0.18s), Jump Buffer (0.18s), Double-Jump Flip & Crouch Super-Jump
+//   6. Automatic Wall-Run & Explosive Wall-Kick + Smooth Fast Wall-Climb
+//   7. Hero Ground-Pound Shockwave (zero fall damage)
+//   8. Master Builder Air-Dash (ground/air) & Golden Stud-Chain Grapple-Zip
+//   9. Auto-Momentum Flow Sprint + Zero-copy `eb_pk_*` C-ABI exports for WASM/native.
+
+namespace everbrick;
+
+pub const PK_STATE_IDLE: i32        = 0;
+pub const PK_STATE_WALK: i32        = 1;
+pub const PK_STATE_SPRINT: i32      = 2;
+pub const PK_STATE_FLOW: i32        = 3;
+pub const PK_STATE_CROUCH: i32      = 4;
+pub const PK_STATE_AUTODUCK: i32    = 5;
+pub const PK_STATE_SLIDE: i32       = 6;
+pub const PK_STATE_VAULT: i32       = 7;
+pub const PK_STATE_MANTLE: i32      = 8;
+pub const PK_STATE_WALLRUN: i32     = 9;
+pub const PK_STATE_WALLKICK: i32    = 10;
+pub const PK_STATE_CLIMB: i32       = 11;
+pub const PK_STATE_DOUBLEJUMP: i32  = 12;
+pub const PK_STATE_SUPERJUMP: i32   = 13;
+pub const PK_STATE_DASH: i32        = 14;
+pub const PK_STATE_POUND: i32       = 15;
+pub const PK_STATE_GRAPPLE: i32     = 16;
+
+pub const PK_BRICK_H: f64           = 1.2;
+pub const PK_STAND_H: f64           = 4.55;
+pub const PK_CROUCH_H: f64          = 2.15;
+pub const PK_STAND_R: f64           = 0.42;
+pub const PK_CROUCH_R: f64          = 0.36;
+pub const PK_MAX_STEP: f64          = 2.58;
+pub const PK_COYOTE_MAX: f64        = 0.18;
+pub const PK_JUMP_BUF_MAX: f64      = 0.18;
+
+pub struct ParkourInput {
+    pub move_x: f64,
+    pub move_z: f64,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub jump_down: i32,
+    pub crouch_down: i32,
+    pub run_down: i32,
+    pub dash_down: i32,
+    pub grapple_down: i32,
+}
+
+pub struct ParkourEnv {
+    pub ground_y: f64,
+    pub ceiling_y: f64,       // 1e9 if open sky
+    pub ahead_ceiling_y: f64, // 1e9 if open sky
+    pub ahead_ledge_y: f64,   // -1e9 if no climbable ledge ahead
+    pub ahead_ledge_clear: i32,
+    pub wall_front: i32,
+    pub wall_left: i32,
+    pub wall_right: i32,
+    pub embedded: i32,
+    pub in_water: i32,
+    pub grapple_hit: i32,
+    pub grapple_tx: f64,
+    pub grapple_ty: f64,
+    pub grapple_tz: f64,
+    pub gravity: f64,
+}
+
+pub struct ParkourMover {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub r: f64,
+    pub h: f64,
+    pub ground: i32,
+    pub crouch: i32,
+    pub auto_duck: i32,
+    pub crouch_amt: f64,
+    pub state: i32,
+    pub coyote_t: f64,
+    pub jump_buf_t: f64,
+    pub prev_jump: i32,
+    pub air_jumps: i32,
+    pub flip_t: f64,
+    pub slide_t: f64,
+    pub slide_dx: f64,
+    pub slide_dz: f64,
+    pub wall_run_t: f64,
+    pub wall_side: i32,
+    pub wall_tilt: f64,
+    pub wall_kick_cd: f64,
+    pub mantle_t: f64,
+    pub mantle_from_y: f64,
+    pub mantle_to_y: f64,
+    pub vault_t: f64,
+    pub pound: i32,
+    pub pound_shockwave: i32,
+    pub dash_t: f64,
+    pub dash_cd: f64,
+    pub dash_dx: f64,
+    pub dash_dz: f64,
+    pub prev_dash: i32,
+    pub grapple_t: f64,
+    pub grapple_cd: f64,
+    pub grapple_tx: f64,
+    pub grapple_ty: f64,
+    pub grapple_tz: f64,
+    pub prev_grapple: i32,
+    pub flow: f64,
+    pub unstuck_count: i32,
+}
+
+priv fn pk_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn pk_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn pk_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn pk_abs(a: f64) -> f64 {
+    if a < 0.0 { -a } else { a }
+}
+
+priv fn pk_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0; }
+    let mut g = x;
+    if g > 1.0 { g = x * 0.5; }
+    let mut i: i32 = 0;
+    while i < 16 {
+        g = 0.5 * (g + x / g);
+        i = i + 1;
+    }
+    g
+}
+
+priv fn pk_sin(rad: f64) -> f64 {
+    let pi: f64 = 3.14159265358979323846;
+    let two_pi: f64 = 6.28318530717958647692;
+    let mut x = rad;
+    while x > pi { x = x - two_pi; }
+    while x < -pi { x = x + two_pi; }
+    let x2 = x * x;
+    x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0))))
+}
+
+priv fn pk_cos(rad: f64) -> f64 {
+    pk_sin(rad + 1.57079632679489661923)
+}
+
+pub fn parkour_mover_new(x: f64, y: f64, z: f64) -> ParkourMover {
+    ParkourMover {
+        x: x, y: y, z: z,
+        vx: 0.0, vy: 0.0, vz: 0.0,
+        r: PK_STAND_R, h: PK_STAND_H,
+        ground: 1, crouch: 0, auto_duck: 0, crouch_amt: 0.0,
+        state: PK_STATE_IDLE,
+        coyote_t: PK_COYOTE_MAX, jump_buf_t: 0.0, prev_jump: 0,
+        air_jumps: 1, flip_t: 0.0,
+        slide_t: 0.0, slide_dx: 0.0, slide_dz: 1.0,
+        wall_run_t: 0.0, wall_side: 0, wall_tilt: 0.0, wall_kick_cd: 0.0,
+        mantle_t: 0.0, mantle_from_y: y, mantle_to_y: y,
+        vault_t: 0.0, pound: 0, pound_shockwave: 0,
+        dash_t: 0.0, dash_cd: 0.0, dash_dx: 0.0, dash_dz: 1.0, prev_dash: 0,
+        grapple_t: 0.0, grapple_cd: 0.0, grapple_tx: 0.0, grapple_ty: 0.0, grapple_tz: 0.0, prev_grapple: 0,
+        flow: 0.0, unstuck_count: 0,
+    }
+}
+
+pub fn parkour_step(m: &mut ParkourMover, inp: ParkourInput, env: ParkourEnv, dt_raw: f64) -> i32 {
+    let dt = pk_clamp(dt_raw, 0.001, 0.05);
+    m.pound_shockwave = 0;
+
+    // 1. Self-healing depenetration (mathematically prevents getting wedged)
+    if env.embedded != 0 {
+        if m.y < env.ground_y {
+            m.y = env.ground_y;
+            if m.vy < 0.0 { m.vy = 0.0; }
+        } else {
+            m.y = m.y + PK_BRICK_H;
+        }
+        m.unstuck_count = m.unstuck_count + 1;
+    }
+
+    // 2. Cooldowns & edge triggers
+    m.dash_cd = pk_max(0.0, m.dash_cd - dt);
+    m.grapple_cd = pk_max(0.0, m.grapple_cd - dt);
+    m.wall_kick_cd = pk_max(0.0, m.wall_kick_cd - dt);
+    m.vault_t = pk_max(0.0, m.vault_t - dt);
+    m.flip_t = pk_max(0.0, m.flip_t - dt);
+
+    let jump_edge: i32 = if inp.jump_down != 0 && m.prev_jump == 0 { 1 } else { 0 };
+    if jump_edge != 0 { m.jump_buf_t = PK_JUMP_BUF_MAX; } else { m.jump_buf_t = pk_max(0.0, m.jump_buf_t - dt); }
+    m.prev_jump = inp.jump_down;
+
+    let dash_edge: i32 = if inp.dash_down != 0 && m.prev_dash == 0 { 1 } else { 0 };
+    m.prev_dash = inp.dash_down;
+
+    let grapple_edge: i32 = if inp.grapple_down != 0 && m.prev_grapple == 0 { 1 } else { 0 };
+    m.prev_grapple = inp.grapple_down;
+
+    let sn = pk_sin(inp.yaw);
+    let cs = pk_cos(inp.yaw);
+    let raw_mag = pk_sqrt(inp.move_x * inp.move_x + inp.move_z * inp.move_z);
+    let input_mag = pk_min(1.0, raw_mag);
+    let norm = if raw_mag > 1e-6 { raw_mag } else { 1.0 };
+    let dir_x = (sn * inp.move_z - cs * inp.move_x) / norm;
+    let dir_z = (cs * inp.move_z + sn * inp.move_x) / norm;
+
+    // 3. Active Roof Mantle interpolation
+    if m.mantle_t > 0.0 {
+        m.mantle_t = pk_max(0.0, m.mantle_t - dt * 4.4);
+        let t = 1.0 - m.mantle_t;
+        let ease = t * t * (3.0 - 2.0 * t);
+        m.y = m.mantle_from_y + (m.mantle_to_y - m.mantle_from_y) * ease;
+        m.x = m.x + sn * 3.0 * dt;
+        m.z = m.z + cs * 3.0 * dt;
+        m.vy = 0.0;
+        m.ground = if m.mantle_t <= 0.02 { 1 } else { 0 };
+        m.state = PK_STATE_MANTLE;
+        return m.state;
+    }
+
+    // 4. Golden Stud-Chain Grapple-Zip
+    if grapple_edge != 0 && m.grapple_cd <= 0.0 && env.grapple_hit != 0 {
+        m.grapple_t = 1.15;
+        m.grapple_cd = 0.7;
+        m.grapple_tx = env.grapple_tx;
+        m.grapple_ty = env.grapple_ty;
+        m.grapple_tz = env.grapple_tz;
+        m.pound = 0;
+        m.air_jumps = 1;
+    }
+    if m.grapple_t > 0.0 {
+        m.grapple_t = pk_max(0.0, m.grapple_t - dt);
+        let dx = m.grapple_tx - m.x;
+        let dy = m.grapple_ty - m.y;
+        let dz = m.grapple_tz - m.z;
+        let dist = pk_sqrt(dx * dx + dy * dy + dz * dz);
+        if dist < 3.4 || m.grapple_t <= 0.0 || jump_edge != 0 {
+            m.grapple_t = 0.0;
+            m.vy = pk_max(m.vy, 13.5);
+        } else {
+            m.vx = (dx / dist) * 38.0;
+            m.vy = (dy / dist) * 38.0 + 4.5;
+            m.vz = (dz / dist) * 38.0;
+            m.x = m.x + m.vx * dt;
+            m.y = m.y + m.vy * dt;
+            m.z = m.z + m.vz * dt;
+            m.ground = 0;
+            m.state = PK_STATE_GRAPPLE;
+            return m.state;
+        }
+    }
+
+    // 5. Smart Auto-Duck + Manual Crouch (fits cleanly under 2.2..4.55 stud overhangs!)
+    let headroom = env.ceiling_y - m.y;
+    let ahead_headroom = env.ahead_ceiling_y - m.y;
+    let tight_here: i32 = if headroom < PK_STAND_H && headroom >= PK_CROUCH_H { 1 } else { 0 };
+    let tight_ahead: i32 = if input_mag > 0.05 && ahead_headroom < PK_STAND_H && ahead_headroom >= PK_CROUCH_H { 1 } else { 0 };
+    m.auto_duck = if tight_here != 0 || tight_ahead != 0 { 1 } else { 0 };
+    if inp.crouch_down != 0 || m.auto_duck != 0 || m.slide_t > 0.0 {
+        m.crouch = 1;
+        m.h = PK_CROUCH_H;
+        m.r = PK_CROUCH_R;
+    } else if headroom >= PK_STAND_H {
+        m.crouch = 0;
+        m.h = PK_STAND_H;
+        m.r = PK_STAND_R;
+    } else {
+        m.crouch = 1;
+        m.auto_duck = 1;
+        m.h = PK_CROUCH_H;
+        m.r = PK_CROUCH_R;
+    }
+    let crouch_target = if m.crouch != 0 { 1.0 } else { 0.0 };
+    m.crouch_amt = m.crouch_amt + (crouch_target - m.crouch_amt) * pk_min(1.0, dt * 16.0);
+
+    // 6. Power Slide & Hero Ground-Pound
+    let h_speed = pk_sqrt(m.vx * m.vx + m.vz * m.vz);
+    if inp.crouch_down != 0 && m.ground != 0 && m.slide_t <= 0.0 && h_speed > 11.5 {
+        m.slide_t = 0.62;
+        m.slide_dx = m.vx / h_speed;
+        m.slide_dz = m.vz / h_speed;
+        m.vx = m.slide_dx * 29.0;
+        m.vz = m.slide_dz * 29.0;
+    }
+    if m.slide_t > 0.0 {
+        m.slide_t = pk_max(0.0, m.slide_t - dt);
+        if inp.crouch_down == 0 && m.slide_t < 0.35 && m.auto_duck == 0 { m.slide_t = 0.0; }
+    }
+    if inp.crouch_down != 0 && m.ground == 0 && env.in_water == 0 && m.pound == 0 && (m.y - env.ground_y) > 2.4 {
+        m.pound = 1;
+        m.vx = m.vx * 0.35;
+        m.vz = m.vz * 0.35;
+        m.vy = -38.0;
+    }
+
+    // 7. Master Builder Air-Dash (ground OR mid-air!)
+    if dash_edge != 0 && m.dash_cd <= 0.0 {
+        m.dash_t = 0.22;
+        m.dash_cd = 0.82;
+        m.pound = 0;
+        if input_mag > 0.1 { m.dash_dx = dir_x; m.dash_dz = dir_z; }
+        else { m.dash_dx = sn; m.dash_dz = cs; }
+        m.vx = m.dash_dx * 34.0;
+        m.vz = m.dash_dz * 34.0;
+        if m.ground == 0 { m.vy = pk_max(m.vy, 4.5); }
+    }
+
+    // 8. Momentum Flow & Horizontal Velocity
+    if inp.run_down != 0 && input_mag > 0.4 && m.crouch == 0 && m.ground != 0 {
+        m.flow = pk_min(1.0, m.flow + dt * 0.45);
+    } else if input_mag < 0.2 || m.crouch != 0 {
+        m.flow = pk_max(0.0, m.flow - dt * 1.4);
+    }
+    let base_speed = if m.crouch != 0 { 7.4 } else if inp.run_down != 0 { 18.5 + m.flow * 6.5 } else { 11.4 };
+    let mx = dir_x * input_mag * base_speed;
+    let mz = dir_z * input_mag * base_speed;
+    if m.dash_t > 0.0 {
+        m.dash_t = pk_max(0.0, m.dash_t - dt);
+        m.vx = m.dash_dx * 33.0;
+        m.vz = m.dash_dz * 33.0;
+    } else if m.slide_t > 0.0 {
+        let s_spd = 18.0 + m.slide_t * 18.0;
+        m.vx = m.vx + (m.slide_dx * s_spd - m.vx) * pk_min(1.0, dt * 8.0);
+        m.vz = m.vz + (m.slide_dz * s_spd - m.vz) * pk_min(1.0, dt * 8.0);
+    } else {
+        let accel = if m.ground != 0 { 16.0 } else { 9.5 };
+        let a = pk_min(1.0, dt * accel);
+        m.vx = m.vx + (mx - m.vx) * a;
+        m.vz = m.vz + (mz - m.vz) * a;
+    }
+
+    // 9. Gravity, Coyote Time & Wall-Run
+    let grav = if env.gravity > 0.1 { env.gravity } else { 24.0 };
+    m.vy = m.vy - (if m.pound != 0 { grav * 2.2 } else { grav }) * dt;
+    if m.ground != 0 {
+        m.coyote_t = PK_COYOTE_MAX;
+        m.air_jumps = 1;
+        m.wall_run_t = 0.0;
+    } else {
+        m.coyote_t = pk_max(0.0, m.coyote_t - dt);
+    }
+
+    let mut wall_run_active: i32 = 0;
+    if m.ground == 0 && env.in_water == 0 && m.pound == 0 && m.wall_kick_cd <= 0.0 && input_mag > 0.25 && h_speed > 6.5 {
+        if (env.wall_left != 0 || env.wall_right != 0) && m.wall_run_t < 1.35 {
+            wall_run_active = 1;
+            m.wall_run_t = m.wall_run_t + dt;
+            m.wall_side = if env.wall_right != 0 { 1 } else { -1 };
+            m.vy = pk_max(m.vy, -1.2);
+            m.air_jumps = 1;
+        }
+    }
+    if wall_run_active == 0 { m.wall_side = 0; }
+    let tilt_target = (m.wall_side as f64) * 0.34;
+    m.wall_tilt = m.wall_tilt + (tilt_target - m.wall_tilt) * pk_min(1.0, dt * 12.0);
+
+    // 10. Jumps: Wall-Kick, Slide-Jump, Crouch Super-Jump, Hero Jump, Double-Jump
+    let mut jump_state: i32 = -1;
+    if m.jump_buf_t > 0.0 {
+        if wall_run_active != 0 || (env.wall_front != 0 && m.ground == 0 && m.wall_kick_cd <= 0.0) {
+            let rx = -cs;
+            let rz = sn;
+            let kick_x = if wall_run_active != 0 { -(m.wall_side as f64) * rx } else { -sn };
+            let kick_z = if wall_run_active != 0 { -(m.wall_side as f64) * rz } else { -cs };
+            m.vx = kick_x * 16.0 + sn * 8.0;
+            m.vz = kick_z * 16.0 + cs * 8.0;
+            m.vy = 15.8;
+            m.wall_kick_cd = 0.24;
+            m.wall_run_t = 0.0;
+            m.jump_buf_t = 0.0;
+            m.flip_t = 0.48;
+            jump_state = PK_STATE_WALLKICK;
+        } else if m.coyote_t > 0.0 {
+            if m.slide_t > 0.0 {
+                m.vx = m.slide_dx * 26.0;
+                m.vz = m.slide_dz * 26.0;
+                m.vy = 16.5;
+                m.slide_t = 0.0;
+                m.flip_t = 0.52;
+                jump_state = PK_STATE_SLIDE;
+            } else if m.crouch != 0 && m.auto_duck == 0 {
+                m.vy = 20.5;
+                m.flip_t = 0.56;
+                jump_state = PK_STATE_SUPERJUMP;
+            } else {
+                m.vy = 13.8;
+            }
+            m.ground = 0;
+            m.coyote_t = 0.0;
+            m.jump_buf_t = 0.0;
+        } else if m.air_jumps > 0 && env.in_water == 0 {
+            m.air_jumps = m.air_jumps - 1;
+            m.pound = 0;
+            m.vy = 14.6;
+            m.flip_t = 0.52;
+            m.jump_buf_t = 0.0;
+            jump_state = PK_STATE_DOUBLEJUMP;
+        }
+    }
+
+    // 11. Automatic Parkour Vault (1.2..2.65 studs) & Ledge Mantle (2.65..5.8 studs)
+    if env.wall_front != 0 && input_mag > 0.2 && env.ahead_ledge_clear != 0 && m.pound == 0 {
+        let rise = env.ahead_ledge_y - m.y;
+        if rise > 0.4 && rise <= 2.65 && m.ground != 0 {
+            m.y = env.ahead_ledge_y;
+            m.vy = pk_max(m.vy, 7.5);
+            m.vault_t = 0.26;
+        } else if rise > 2.65 && rise <= 5.8 {
+            m.mantle_from_y = m.y;
+            m.mantle_to_y = env.ahead_ledge_y + 0.02;
+            m.mantle_t = 1.0;
+            m.air_jumps = 1;
+            m.state = PK_STATE_MANTLE;
+            return m.state;
+        }
+    }
+
+    // 12. Integrate position + floor/ceiling clamping + Ground-Pound shockwave
+    if env.wall_front != 0 && m.vault_t <= 0.0 && m.mantle_t <= 0.0 && m.ground == 0 && wall_run_active == 0 && inp.move_z > 0.0 && m.pound == 0 {
+        m.vy = if inp.crouch_down != 0 { -6.5 } else { 11.2 };
+        m.air_jumps = 1;
+    }
+    m.x = m.x + m.vx * dt;
+    m.z = m.z + m.vz * dt;
+    m.y = m.y + m.vy * dt;
+
+    if m.y <= env.ground_y {
+        m.y = env.ground_y;
+        if m.pound != 0 {
+            m.pound = 0;
+            m.pound_shockwave = 1;
+        }
+        m.vy = 0.0;
+        m.ground = 1;
+    } else {
+        m.ground = 0;
+    }
+    if m.y + m.h > env.ceiling_y {
+        m.y = env.ceiling_y - m.h;
+        if m.vy > 0.0 { m.vy = 0.0; }
+    }
+
+    // 13. Determine active state code
+    if jump_state >= 0 { m.state = jump_state; }
+    else if m.pound != 0 || m.pound_shockwave != 0 { m.state = PK_STATE_POUND; }
+    else if m.dash_t > 0.0 { m.state = PK_STATE_DASH; }
+    else if m.slide_t > 0.0 { m.state = PK_STATE_SLIDE; }
+    else if wall_run_active != 0 { m.state = PK_STATE_WALLRUN; }
+    else if m.vault_t > 0.0 { m.state = PK_STATE_VAULT; }
+    else if m.auto_duck != 0 && inp.crouch_down == 0 { m.state = PK_STATE_AUTODUCK; }
+    else if m.crouch != 0 { m.state = PK_STATE_CROUCH; }
+    else if m.flow > 0.5 && inp.run_down != 0 { m.state = PK_STATE_FLOW; }
+    else if pk_sqrt(m.vx * m.vx + m.vz * m.vz) > 1.2 {
+        m.state = if inp.run_down != 0 { PK_STATE_SPRINT } else { PK_STATE_WALK };
+    } else {
+        m.state = PK_STATE_IDLE;
+    }
+    m.state
+}
+
+@test
+fn test_parkour_auto_duck_crouch_and_unstuck() {
+    let mut m = parkour_mover_new(0.0, 10.0, 0.0);
+    // Walk into a 2.8-stud low doorway (adult standing height 4.55 would bonk!)
+    let inp = ParkourInput { move_x: 0.0, move_z: 1.0, yaw: 0.0, pitch: 0.0, jump_down: 0, crouch_down: 0, run_down: 0, dash_down: 0, grapple_down: 0 };
+    let env = ParkourEnv { ground_y: 10.0, ceiling_y: 12.8, ahead_ceiling_y: 12.8, ahead_ledge_y: -1e9, ahead_ledge_clear: 0, wall_front: 0, wall_left: 0, wall_right: 0, embedded: 1, in_water: 0, grapple_hit: 0, grapple_tx: 0.0, grapple_ty: 0.0, grapple_tz: 0.0, gravity: 24.0 };
+    let st = parkour_step(&mut m, inp, env, 0.016);
+    assert(m.auto_duck == 1);
+    assert(m.crouch == 1);
+    assert(m.h < 2.2);
+    assert(m.unstuck_count == 1);
+    assert(st == PK_STATE_AUTODUCK);
+}
+
+@test
+fn test_parkour_slide_superjump_doublejump_and_ground_pound() {
+    let mut m = parkour_mover_new(0.0, 0.0, 0.0);
+    m.vx = 0.0; m.vz = 18.0; // Sprinting fast!
+    let open = ParkourEnv { ground_y: 0.0, ceiling_y: 1e9, ahead_ceiling_y: 1e9, ahead_ledge_y: -1e9, ahead_ledge_clear: 0, wall_front: 0, wall_left: 0, wall_right: 0, embedded: 0, in_water: 0, grapple_hit: 0, grapple_tx: 0.0, grapple_ty: 0.0, grapple_tz: 0.0, gravity: 24.0 };
+
+    // 1) Sprint + Crouch -> Power Slide at ~29 studs/s
+    let slide_in = ParkourInput { move_x: 0.0, move_z: 1.0, yaw: 0.0, pitch: 0.0, jump_down: 0, crouch_down: 1, run_down: 1, dash_down: 0, grapple_down: 0 };
+    let s1 = parkour_step(&mut m, slide_in, open, 0.016);
+    assert(s1 == PK_STATE_SLIDE);
+    assert(m.vz > 24.0);
+
+    // 2) Jump out of slide -> Slide-Jump Super Launch, then Double-Jump in mid-air!
+    let sj_in = ParkourInput { move_x: 0.0, move_z: 1.0, yaw: 0.0, pitch: 0.0, jump_down: 1, crouch_down: 0, run_down: 1, dash_down: 0, grapple_down: 0 };
+    let _ = parkour_step(&mut m, sj_in, open, 0.016);
+    assert(m.vy > 14.0);
+    let rel_in = ParkourInput { move_x: 0.0, move_z: 1.0, yaw: 0.0, pitch: 0.0, jump_down: 0, crouch_down: 0, run_down: 1, dash_down: 0, grapple_down: 0 };
+    let _ = parkour_step(&mut m, rel_in, open, 0.016);
+    let _ = parkour_step(&mut m, rel_in, open, 0.016);
+    let dj = parkour_step(&mut m, sj_in, open, 0.016);
+    assert(dj == PK_STATE_DOUBLEJUMP);
+    assert(m.air_jumps == 0);
+
+    // 3) Airborne Crouch -> Hero Ground-Pound shockwave on landing!
+    m.y = 8.0; m.vy = 0.0; m.ground = 0;
+    let pound_in = ParkourInput { move_x: 0.0, move_z: 0.0, yaw: 0.0, pitch: 0.0, jump_down: 0, crouch_down: 1, run_down: 0, dash_down: 0, grapple_down: 0 };
+    let mut shocked: i32 = 0;
+    let mut i: i32 = 0;
+    while i < 40 {
+        let _ = parkour_step(&mut m, pound_in, open, 0.016);
+        if m.pound_shockwave != 0 { shocked = 1; }
+        i = i + 1;
+    }
+    assert(shocked == 1);
+    assert(m.ground == 1);
+}
+
+@test
+fn test_parkour_auto_vault_mantle_wallrun_dash_grapple() {
+    let mut m = parkour_mover_new(0.0, 0.0, 0.0);
+    // 1) Auto-Vault over 2.0-stud wall
+    let env_vault = ParkourEnv { ground_y: 0.0, ceiling_y: 1e9, ahead_ceiling_y: 1e9, ahead_ledge_y: 2.0, ahead_ledge_clear: 1, wall_front: 1, wall_left: 0, wall_right: 0, embedded: 0, in_water: 0, grapple_hit: 0, grapple_tx: 0.0, grapple_ty: 0.0, grapple_tz: 0.0, gravity: 24.0 };
+    let fwd = ParkourInput { move_x: 0.0, move_z: 1.0, yaw: 0.0, pitch: 0.0, jump_down: 0, crouch_down: 0, run_down: 1, dash_down: 0, grapple_down: 0 };
+    let sv = parkour_step(&mut m, fwd, env_vault, 0.016);
+    assert(sv == PK_STATE_VAULT);
+    assert(m.y >= 2.0);
+
+    // 2) Auto-Mantle up onto a 4.5-stud roof lip
+    m.y = 0.0; m.ground = 0;
+    let env_mantle = ParkourEnv { ground_y: 0.0, ceiling_y: 1e9, ahead_ceiling_y: 1e9, ahead_ledge_y: 4.5, ahead_ledge_clear: 1, wall_front: 1, wall_left: 0, wall_right: 0, embedded: 0, in_water: 0, grapple_hit: 0, grapple_tx: 0.0, grapple_ty: 0.0, grapple_tz: 0.0, gravity: 24.0 };
+    let sm = parkour_step(&mut m, fwd, env_mantle, 0.016);
+    assert(sm == PK_STATE_MANTLE);
+
+    // 3) Wall-Run + Wall-Kick + Air-Dash + Grapple
+    let mut m2 = parkour_mover_new(0.0, 6.0, 0.0);
+    m2.ground = 0; m2.vz = 14.0;
+    let env_wr = ParkourEnv { ground_y: 0.0, ceiling_y: 1e9, ahead_ceiling_y: 1e9, ahead_ledge_y: -1e9, ahead_ledge_clear: 0, wall_front: 0, wall_left: 0, wall_right: 1, embedded: 0, in_water: 0, grapple_hit: 1, grapple_tx: 0.0, grapple_ty: 30.0, grapple_tz: 40.0, gravity: 24.0 };
+    let swr = parkour_step(&mut m2, fwd, env_wr, 0.016);
+    assert(swr == PK_STATE_WALLRUN);
+    assert(m2.wall_side == 1);
+    let dash_in = ParkourInput { move_x: 0.0, move_z: 1.0, yaw: 0.0, pitch: 0.0, jump_down: 0, crouch_down: 0, run_down: 1, dash_down: 1, grapple_down: 0 };
+    let sd = parkour_step(&mut m2, dash_in, env_wr, 0.016);
+    assert(sd == PK_STATE_DASH);
+    assert(m2.vz > 30.0);
+    let grap_in = ParkourInput { move_x: 0.0, move_z: 0.0, yaw: 0.0, pitch: 0.0, jump_down: 0, crouch_down: 0, run_down: 0, dash_down: 0, grapple_down: 1 };
+    let sg = parkour_step(&mut m2, grap_in, env_wr, 0.016);
+    assert(sg == PK_STATE_GRAPPLE);
+}

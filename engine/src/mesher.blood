@@ -1,0 +1,383 @@
+namespace everbrick
+
+// Complete LEGO Brick-Only Chunk Mesher in Blood.
+// Zero heap allocations — writes directly into caller-provided typed GPU output buffers:
+//   out_pos   : f32[max_verts * 3]  (vertex xyz)
+//   out_nrm   : i8[max_verts * 3]   (snorm8 normals * 127)
+//   out_col   : f32[max_verts * 3]  (linear RGB)
+//   out_aux   : f32[max_verts * 2]  (glow/window flag, baked AO * sky)
+//   out_bond  : u8[max_verts]       (running-bond piece code for seam shader)
+//   out_idx   : u32[max_indices]    (triangle indices)
+//   out_studs : f32[max_studs * 5]  (x, y, z, mat_id, ao_tint)
+//   out_counts: u32[4]              ([vert_count, idx_count, stud_count, overflow_flag])
+
+@inline(always)
+priv fn pad_get(pad: [u8], x: i32, y: i32, z: i32) -> u8 {
+    let idx: u64 = ((y + 1) * 324 + (z + 1) * 18 + (x + 1)).to_u64()
+    if idx < pad.len() { pad[idx] } else { 0u8 }
+}
+
+@inline(always)
+priv fn pt_get(pt: [u8], x: i32, z: i32) -> i32 {
+    let idx: u64 = ((z + 1) * 18 + (x + 1)).to_u64()
+    if idx < pt.len() { pt[idx].to_i32() } else { 0 }
+}
+
+@inline(always)
+priv fn face_n_x(f: u32) -> i32 { match f { 0u32 => 1, 1u32 => -1, _ => 0 } }
+@inline(always)
+priv fn face_n_y(f: u32) -> i32 { match f { 2u32 => 1, 3u32 => -1, _ => 0 } }
+@inline(always)
+priv fn face_n_z(f: u32) -> i32 { match f { 4u32 => 1, 5u32 => -1, _ => 0 } }
+
+@inline(always)
+priv fn ramp_dx(dir: u32) -> f64 { match dir { 1u32 => 1.0, 2u32 => -1.0, _ => 0.0 } }
+@inline(always)
+priv fn ramp_dz(dir: u32) -> f64 { match dir { 3u32 => 1.0, 4u32 => -1.0, _ => 0.0 } }
+
+@inline(always)
+priv fn round_i8_norm(v: f64) -> i8 {
+    let scaled: i32 = round_i32(v * 127.0)
+    let clamped: i32 = if scaled < -127 { -127 } else if scaled > 127 { 127 } else { scaled }
+    clamped.to_i8()
+}
+
+/// Emit exact non-degenerate clipped wall polygon between two adjacent slope/brick cells.
+/// Returns vertex count written to `wx/wy/wz` (0, 3, or 4).
+priv fn wall_profile_verts(
+    nx: i32,
+    nz: i32,
+    dir: u32,
+    other: u32,
+    mut wx: [f64; 4],
+    mut wy: [f64; 4],
+    mut wz: [f64; 4],
+) -> u32 {
+    let dx0: f64 = if nx != 0 { if nx > 0 { 1.0 } else { 0.0 } } else { 0.0 }
+    let dz0: f64 = if nz != 0 { if nz > 0 { 1.0 } else { 0.0 } } else { 0.0 }
+    let dx1: f64 = if nx != 0 { if nx > 0 { 1.0 } else { 0.0 } } else { 1.0 }
+    let dz1: f64 = if nz != 0 { if nz > 0 { 1.0 } else { 0.0 } } else { 1.0 }
+
+    let lo_h: f64 = if other == 5u32 { 0.0 } else { profile_impl(other, dx0 - nx.to_f64(), dz0 - nz.to_f64()) }
+    let hi_h: f64 = profile_impl(dir, dx0, dz0)
+    let end_h: f64 = profile_impl(dir, dx1, dz1)
+    let bot_h: f64 = if other == 5u32 { 0.0 } else { profile_impl(other, dx1 - nx.to_f64(), dz1 - nz.to_f64()) }
+
+    let a: f64 = hi_h - lo_h
+    let b: f64 = end_h - bot_h
+    let n: u32 = 0u32
+
+    if a > 0.0 {
+        wx[0] = dx0
+        wy[0] = lo_h
+        wz[0] = dz0
+        wx[1] = dx0
+        wy[1] = hi_h
+        wz[1] = dz0
+        n = 2u32
+    } else if b > 0.0 {
+        let t: f64 = if a < 0.0 { 0.5 } else { 0.0 }
+        let mx: f64 = if nx != 0 { if nx > 0 { 1.0 } else { 0.0 } } else { t }
+        let mz: f64 = if nz != 0 { if nz > 0 { 1.0 } else { 0.0 } } else { t }
+        wx[0] = mx
+        wy[0] = profile_impl(dir, mx, mz)
+        wz[0] = mz
+        n = 1u32
+    }
+
+    if b > 0.0 {
+        let i0: u64 = n.to_u64()
+        wx[i0] = dx1
+        wy[i0] = end_h
+        wz[i0] = dz1
+        wx[i0 + 1u64] = dx1
+        wy[i0 + 1u64] = bot_h
+        wz[i0 + 1u64] = dz1
+        n += 2u32
+    } else if a > 0.0 {
+        let t: f64 = if b < 0.0 { 0.5 } else { 1.0 }
+        let mx: f64 = if nx != 0 { if nx > 0 { 1.0 } else { 0.0 } } else { t }
+        let mz: f64 = if nz != 0 { if nz > 0 { 1.0 } else { 0.0 } } else { t }
+        let i0: u64 = n.to_u64()
+        wx[i0] = mx
+        wy[i0] = profile_impl(dir, mx, mz)
+        wz[i0] = mz
+        n += 1u32
+    }
+
+    if (nx < 0 || nz > 0) && n >= 2u32 {
+        // Reverse winding so normal faces outward
+        let lo_i: u64 = 0u64
+        let hi_i: u64 = (n - 1u32).to_u64()
+        while lo_i < hi_i {
+            let tx: f64 = wx[lo_i]
+            let ty: f64 = wy[lo_i]
+            let tz: f64 = wz[lo_i]
+            wx[lo_i] = wx[hi_i]
+            wy[lo_i] = wy[hi_i]
+            wz[lo_i] = wz[hi_i]
+            wx[hi_i] = tx
+            wy[hi_i] = ty
+            wz[hi_i] = tz
+            lo_i += 1u64
+            hi_i -= 1u64
+        }
+    }
+    n
+}
+
+@export("eb_mesh_chunk")
+pub fn eb_mesh_chunk(
+    cx: i32,
+    cz: i32,
+    seed: i32,
+    max_t: i32,
+    pad: [u8],
+    pt: [u8],
+    c_top: [u8],
+    bond_arr: [u8],
+    mut out_pos: [f32],
+    mut out_nrm: [i8],
+    mut out_col: [f32],
+    mut out_aux: [f32],
+    mut out_bond: [u8],
+    mut out_idx: [u32],
+    mut out_studs: [f32],
+    mut out_counts: [u32],
+) -> u32 {
+    if out_counts.len() < 4u64 || c_top.len() < 256u64 || bond_arr.len() < 256u64 { return 0u32 }
+    let max_verts: u64 = out_bond.len()
+    let max_idx: u64 = out_idx.len()
+    let max_studs: u64 = out_studs.len() / 5u64
+    if out_pos.len() < max_verts * 3u64 || out_nrm.len() < max_verts * 3u64 || out_col.len() < max_verts * 3u64 || out_aux.len() < max_verts * 2u64 {
+        return 0u32
+    }
+
+    let ox: i32 = cx * 16
+    let oz: i32 = cz * 16
+    let unit_slope: f64 = fast_hypot2(BRICK_H, 1.0)
+    let v_cnt: u64 = 0u64
+    let i_cnt: u64 = 0u64
+    let s_cnt: u64 = 0u64
+    let overflow: u32 = 0u32
+
+    let wx_arr: [f64; 4] = [0.0; 4]
+    let wy_arr: [f64; 4] = [0.0; 4]
+    let wz_arr: [f64; 4] = [0.0; 4]
+    let ao_arr: [i32; 4] = [0; 4]
+
+    let lim_y: i32 = if max_t >= WORLD_H { WORLD_H - 1 } else { max_t }
+    for y in 0i32..=lim_y {
+        let y_base: i32 = (y + 1) * 324
+        let yf: f64 = y.to_f64() * BRICK_H
+        for z in 0i32..16i32 {
+            let yz_base: i32 = y_base + (z + 1) * 18
+            for x in 0i32..16i32 {
+                let q_i: u64 = (yz_base + x + 1).to_u64()
+                if q_i >= pad.len() { continue }
+                let id: u8 = pad[q_i]
+                if id == 0u8 { continue }
+                let dir: u32 = mat_ramp(id)
+
+                // Fast interior occlusion cull
+                if dir == 0u32 && q_i >= 324u64 && q_i + 324u64 < pad.len() {
+                    let p_xp: u8 = pad[q_i + 1u64]
+                    let p_xm: u8 = pad[q_i - 1u64]
+                    let p_zp: u8 = pad[q_i + 18u64]
+                    let p_zm: u8 = pad[q_i - 18u64]
+                    let p_yp: u8 = pad[q_i + 324u64]
+                    let p_ym: u8 = pad[q_i - 324u64]
+                    if p_xp != 0u8 && p_xm != 0u8 && p_zp != 0u8 && p_zm != 0u8 && p_yp != 0u8 && p_ym != 0u8
+                        && mat_ramp(p_xp) == 0u32 && mat_ramp(p_xm) == 0u32 && mat_ramp(p_zp) == 0u32
+                        && mat_ramp(p_zm) == 0u32 && mat_ramp(p_ym) == 0u32
+                    {
+                        continue
+                    }
+                }
+
+                let cr: f32 = mat_r(id)
+                let cg: f32 = mat_g(id)
+                let cb: f32 = mat_b(id)
+                let gl: f32 = if mat_is_window(id) {
+                    if hash_seed((ox + x) >> 1, y, (oz + z) >> 1, seed) < 0.45 { -1.0f32 } else { -0.01f32 }
+                } else {
+                    mat_glow(id)
+                }
+                let sx: f64 = ramp_dx(dir)
+                let sz: f64 = ramp_dz(dir)
+                let col_k: u64 = (z * 16 + x).to_u64()
+                let piece: u8 = if y == c_top[col_k].to_i32() { bond_arr[col_k] } else { 0u8 }
+
+                for f in 0u32..6u32 {
+                    let nx: i32 = face_n_x(f)
+                    let ny: i32 = face_n_y(f)
+                    let nz: i32 = face_n_z(f)
+                    let ax: i32 = x + nx
+                    let ay: i32 = y + ny
+                    let az: i32 = z + nz
+                    let adj: u8 = pad_get(pad, ax, ay, az)
+                    let adj_dir: u32 = mat_ramp(adj)
+
+                    if dir != 0u32 && (nx.to_f64() * sx + nz.to_f64() * sz) < -0.5 { continue }
+                    if adj != 0u8 && !(dir != 0u32 && f == 2u32) && !(adj_dir != 0u32 && f != 2u32) { continue }
+                    if y == 0 && f == 3u32 { continue }
+
+                    let depth: i32 = pt_get(pt, ax, az) - ay
+                    let sky: f64 = if depth < 0 { 1.0 } else {
+                        let s: f64 = 0.62 - depth.to_f64() * 0.035
+                        if s < 0.1 { 0.1 } else { s }
+                    }
+                    let base_v: u32 = v_cnt.to_u32()
+
+                    // Clipped wall polygon when either cell is a slope on a horizontal face
+                    if ny == 0 && (dir != 0u32 || adj_dir != 0u32) {
+                        let other_dir: u32 = if adj != 0u8 { adj_dir } else { 5u32 }
+                        let wn: u32 = wall_profile_verts(nx, nz, dir, other_dir, mut wx_arr, mut wy_arr, mut wz_arr)
+                        if wn < 3u32 { continue }
+                        let need_idx: u64 = if wn == 4u32 { 6u64 } else { 3u64 }
+                        if v_cnt + wn.to_u64() > max_verts || i_cnt + need_idx > max_idx {
+                            overflow = 1u32
+                            continue
+                        }
+                        let below_solid: bool = pad_get(pad, ax, ay - 1, az) != 0u8
+                        let nx8: i8 = round_i8_norm(nx.to_f64())
+                        let nz8: i8 = round_i8_norm(nz.to_f64())
+                        for wi in 0u32..wn {
+                            let wiu: u64 = wi.to_u64()
+                            let h_w: f64 = wy_arr[wiu]
+                            let p3: u64 = v_cnt * 3u64
+                            let p2: u64 = v_cnt * 2u64
+                            out_pos[p3] = (x.to_f64() + wx_arr[wiu]).to_f32()
+                            out_pos[p3 + 1u64] = (yf + h_w).to_f32()
+                            out_pos[p3 + 2u64] = (z.to_f64() + wz_arr[wiu]).to_f32()
+                            out_nrm[p3] = nx8
+                            out_nrm[p3 + 1u64] = 0i8
+                            out_nrm[p3 + 2u64] = nz8
+                            out_col[p3] = cr
+                            out_col[p3 + 1u64] = cg
+                            out_col[p3 + 2u64] = cb
+                            let ao_w: f64 = if below_solid { sky * (0.8 + 0.2 * h_w / BRICK_H) } else { sky }
+                            out_aux[p2] = gl
+                            out_aux[p2 + 1u64] = ao_w.to_f32()
+                            out_bond[v_cnt] = piece
+                            v_cnt += 1u64
+                        }
+                        out_idx[i_cnt] = base_v
+                        out_idx[i_cnt + 1u64] = base_v + 1u32
+                        out_idx[i_cnt + 2u64] = base_v + 2u32
+                        i_cnt += 3u64
+                        if wn == 4u32 {
+                            out_idx[i_cnt] = base_v
+                            out_idx[i_cnt + 1u64] = base_v + 2u32
+                            out_idx[i_cnt + 2u64] = base_v + 3u32
+                            i_cnt += 3u64
+                        }
+                        continue
+                    }
+
+                    if v_cnt + 4u64 > max_verts || i_cnt + 6u64 > max_idx {
+                        overflow = 1u32
+                        continue
+                    }
+
+                    let ux: i32 = if f < 2u32 { 0 } else if f < 4u32 { 0 } else { 1 }
+                    let uy: i32 = if f < 2u32 { 1 } else { 0 }
+                    let uz: i32 = if f < 2u32 { 0 } else if f < 4u32 { 1 } else { 0 }
+                    let vx: i32 = if f < 2u32 { 0 } else if f < 4u32 { 1 } else { 0 }
+                    let vy: i32 = if f < 4u32 { 0 } else { 1 }
+                    let vz: i32 = if f < 2u32 { 1 } else { 0 }
+
+                    let n_out_x: i8 = if dir != 0u32 && f == 2u32 { round_i8_norm(-sx * BRICK_H / unit_slope) } else { round_i8_norm(nx.to_f64()) }
+                    let n_out_y: i8 = if dir != 0u32 && f == 2u32 { round_i8_norm(1.0 / unit_slope) } else { round_i8_norm(ny.to_f64()) }
+                    let n_out_z: i8 = if dir != 0u32 && f == 2u32 { round_i8_norm(-sz * BRICK_H / unit_slope) } else { round_i8_norm(nz.to_f64()) }
+
+                    let max_ao: i32 = 0
+                    for q in 0u64..4u64 {
+                        let s: i32 = if q == 1u64 || q == 2u64 { 1 } else { 0 }
+                        let t: i32 = if q > 1u64 { 1 } else { 0 }
+                        let su: i32 = s * 2 - 1
+                        let sv: i32 = t * 2 - 1
+                        let a_hit: i32 = if pad_get(pad, ax + ux * su, ay + uy * su, az + uz * su) != 0u8 { 1 } else { 0 }
+                        let b_hit: i32 = if pad_get(pad, ax + vx * sv, ay + vy * sv, az + vz * sv) != 0u8 { 1 } else { 0 }
+                        let d_hit: i32 = if pad_get(pad, ax + ux * su + vx * sv, ay + uy * su + vy * sv, az + uz * su + vz * sv) != 0u8 { 1 } else { 0 }
+                        let occ: i32 = if a_hit != 0 && b_hit != 0 { 3 } else { a_hit + b_hit + d_hit }
+                        ao_arr[q] = occ
+                        if occ > max_ao { max_ao = occ }
+
+                        let bx_c: i32 = (if nx > 0 { 1 } else { 0 }) + ux * s + vx * t
+                        let by_c: i32 = (if ny > 0 { 1 } else { 0 }) + uy * s + vy * t
+                        let bz_c: i32 = (if nz > 0 { 1 } else { 0 }) + uz * s + vz * t
+                        let rise: f64 = if dir != 0u32 { profile_impl(dir, bx_c.to_f64(), bz_c.to_f64()) } else { BRICK_H }
+
+                        let p3: u64 = v_cnt * 3u64
+                        let p2: u64 = v_cnt * 2u64
+                        out_pos[p3] = (x + bx_c).to_f32()
+                        out_pos[p3 + 1u64] = (yf + by_c.to_f64() * rise).to_f32()
+                        out_pos[p3 + 2u64] = (z + bz_c).to_f32()
+                        out_nrm[p3] = n_out_x
+                        out_nrm[p3 + 1u64] = n_out_y
+                        out_nrm[p3 + 2u64] = n_out_z
+                        out_col[p3] = cr
+                        out_col[p3 + 1u64] = cg
+                        out_col[p3 + 2u64] = cb
+                        out_aux[p2] = gl
+                        out_aux[p2 + 1u64] = ((1.0 - occ.to_f64() * 0.2) * sky).to_f32()
+                        out_bond[v_cnt] = piece
+                        v_cnt += 1u64
+                    }
+
+                    let flip: bool = (f & 1u32) == 1u32
+                    if ao_arr[0] + ao_arr[2] > ao_arr[1] + ao_arr[3] {
+                        if flip {
+                            out_idx[i_cnt] = base_v
+                            out_idx[i_cnt + 1u64] = base_v + 3u32
+                            out_idx[i_cnt + 2u64] = base_v + 1u32
+                            out_idx[i_cnt + 3u64] = base_v + 1u32
+                            out_idx[i_cnt + 4u64] = base_v + 3u32
+                            out_idx[i_cnt + 5u64] = base_v + 2u32
+                        } else {
+                            out_idx[i_cnt] = base_v
+                            out_idx[i_cnt + 1u64] = base_v + 1u32
+                            out_idx[i_cnt + 2u64] = base_v + 3u32
+                            out_idx[i_cnt + 3u64] = base_v + 1u32
+                            out_idx[i_cnt + 4u64] = base_v + 2u32
+                            out_idx[i_cnt + 5u64] = base_v + 3u32
+                        }
+                    } else if flip {
+                        out_idx[i_cnt] = base_v
+                        out_idx[i_cnt + 1u64] = base_v + 2u32
+                        out_idx[i_cnt + 2u64] = base_v + 1u32
+                        out_idx[i_cnt + 3u64] = base_v
+                        out_idx[i_cnt + 4u64] = base_v + 3u32
+                        out_idx[i_cnt + 5u64] = base_v + 2u32
+                    } else {
+                        out_idx[i_cnt] = base_v
+                        out_idx[i_cnt + 1u64] = base_v + 1u32
+                        out_idx[i_cnt + 2u64] = base_v + 2u32
+                        out_idx[i_cnt + 3u64] = base_v
+                        out_idx[i_cnt + 4u64] = base_v + 2u32
+                        out_idx[i_cnt + 5u64] = base_v + 3u32
+                    }
+                    i_cnt += 6u64
+
+                    // Emit authentic LEGO stud on exposed top face of studded bricks
+                    if f == 2u32 && !mat_is_smooth(id) && depth < 0 && s_cnt < max_studs {
+                        let sp: u64 = s_cnt * 5u64
+                        out_studs[sp] = x.to_f32() + 0.5f32
+                        out_studs[sp + 1u64] = ((y + 1).to_f64() * BRICK_H).to_f32()
+                        out_studs[sp + 2u64] = z.to_f32() + 0.5f32
+                        out_studs[sp + 3u64] = id.to_f32()
+                        out_studs[sp + 4u64] = (1.0 - max_ao.to_f64() * 0.12).to_f32()
+                        s_cnt += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    out_counts[0] = v_cnt.to_u32()
+    out_counts[1] = i_cnt.to_u32()
+    out_counts[2] = s_cnt.to_u32()
+    out_counts[3] = overflow
+    1u32
+}

@@ -1,0 +1,2357 @@
+namespace everbrick
+
+// ============================================================================
+// Pure-Blood Adult LEGO Minifigure Wardrobe, Zero-Special-Handling Unified
+// 12-Part Brick Body & Procedural 64x64 RGBA8 Pad-Print Texture Synthesizer
+// ============================================================================
+//
+// ZERO SPECIAL CHARACTER HANDLING:
+//   Every single part of the adult minifigure is emitted as a standard rigid
+//   LEGO brick record (`pos, quat, half_extents, shape_id, color_rgb, tex_id,
+//   clutch_force, ldraw_id, part_flags`) consumed identically by BOTH the
+//   `gpu_blood` Vulkan renderer AND `everbrick.wasm` physics/web runtime.
+//
+// EXACT 1:1 REAL-WORLD OFFICIAL LEGO LDRAW MINIFIGURE METROLOGY (NO baby proportions!):
+//   - 1 LDU = 0.400 mm | 1 stud pitch = 20 LDU = 8.000 mm | 1 brick = 24 LDU = 9.600 mm
+//   - Total adult height (sole to top of hollow head stud, without hat): 40.000 mm = 100.0 LDU = 5.000 studs
+//   - 3815.dat Pelvis / Hips:  15.8 x 4.6 x 7.8 mm w/ 0.6 mm center leg divider (bottom & rear anti-stud clutch 2.2 N)
+//   - 3817.dat / 3816.dat Adult Legs: 7.6 mm wide x 14.2 mm tall x 8.0 mm deep each + 3.2 mm (1-plate) foot toe
+//                                     (hip hinge -75..+95 deg, foot anti-stud clutch 2.0 N)
+//   - 973.dat  Tapered Trapezoidal Torso: waist 15.8 mm -> shoulder 12.4 mm x 12.8 mm tall x 7.8 mm deep
+//   - 3819.dat / 3818.dat Articulated Arms: rounded shoulder + 28.0 deg forward-bent elbow + wrist cuff
+//   - 3820.dat Rotating Wrist C-Claw Hands: flat-sided extruded C-claw (3.180 mm inner grip ID,
+//                                           5.300 mm OD, 4.200 mm flat claw width, 15.0 deg forward tilt!)
+//   - 3626c.dat Adult Cylindrical Head: 10.0 mm OD x 8.5 mm tall + 4.800 mm OD x 1.700 mm hollow top stud
+//   - Detachable Headgear Brick (12 shapes, 1.8 N top-stud clutch; pops off on heavy impact!)
+//   - Detachable Back Gear Brick (8 neck-bracket/stud attachments, 2.2 N clutch)
+//   - Detachable Handheld Item Brick (8 real 3.180 mm bar-gripped items, 2.4 N bar-clip clutch)
+//
+// COMBINATORICS:
+//   16 Iconic Adult Presets + Full Independent Mix-and-Match:
+//   12 Faces x 16 Torsos x 12 Headgear x 10 Leg Styles x 8 Back Gear x 8 Held Items
+//   = 1,474,560 Authentic LEGO Minifigure Combinations!
+//
+// ZERO `i64`/`u64` IN ANY `@export("eb_mf_*")` SIGNATURE (WASM32 & C FFI safe!).
+
+// ----------------------------------------------------------------------------
+// 1. Canonical Metrology, Counts, Clutch Forces & ID Constants
+// ----------------------------------------------------------------------------
+
+pub const MFW_VERSION: u32 = 100u32
+
+pub const MFW_PRESET_COUNT: u32 = 16u32
+pub const MFW_FACE_COUNT: u32 = 12u32
+pub const MFW_TORSO_COUNT: u32 = 16u32
+pub const MFW_HEADGEAR_COUNT: u32 = 12u32
+pub const MFW_LEG_STYLE_COUNT: u32 = 10u32
+pub const MFW_BACKGEAR_COUNT: u32 = 8u32
+pub const MFW_HELD_COUNT: u32 = 8u32
+pub const MFW_SKIN_TONE_COUNT: u32 = 4u32
+
+pub const MFW_TOTAL_COMBINATIONS: u32 = 1474560u32
+
+pub const MFW_PART_COUNT: u32 = 12u32
+pub const MFW_PART_STRIDE: u32 = 16u32
+pub const MFW_PART_BUF_LEN: u32 = 192u32
+
+pub const MFW_TEX_DIM: u32 = 64u32
+pub const MFW_TEX_BYTES: u32 = 16384u32
+
+pub const MFW_CUSTOM_TAG: u32 = 0x80000000u32
+
+// Exact real-world LEGO metrology (mm, LDU, studs; 1 stud = 8.000 mm = 20.0 LDU)
+pub const MFW_LDU_TO_MM: f64 = 0.400
+pub const MFW_STUD_MM: f64 = 8.000
+pub const MFW_MM_TO_STUD: f64 = 0.125
+
+pub const MFW_ADULT_HEIGHT_MM: f64 = 40.000
+pub const MFW_ADULT_HEIGHT_LDU: f64 = 100.000
+pub const MFW_ADULT_HEIGHT_STUDS: f64 = 5.000
+pub const MFW_FOUR_BRICKS_MM: f64 = 38.400
+
+pub const MFW_LEG_HEIGHT_MM: f64 = 14.200
+pub const MFW_LEG_WIDTH_MM: f64 = 7.600
+pub const MFW_LEG_DEPTH_MM: f64 = 8.000
+pub const MFW_LEG_FOOT_TOE_MM: f64 = 3.200
+pub const MFW_HIP_PIVOT_Y_MM: f64 = 11.800
+pub const MFW_LEG_MIN_DEG: f64 = -75.0
+pub const MFW_LEG_MAX_DEG: f64 = 95.0
+
+pub const MFW_PELVIS_HEIGHT_MM: f64 = 4.600
+pub const MFW_PELVIS_WIDTH_MM: f64 = 15.800
+pub const MFW_PELVIS_DEPTH_MM: f64 = 7.800
+pub const MFW_PELVIS_DIVIDER_MM: f64 = 0.600
+
+pub const MFW_TORSO_WAIST_MM: f64 = 15.800
+pub const MFW_TORSO_SHOULDER_MM: f64 = 12.400
+pub const MFW_TORSO_HEIGHT_MM: f64 = 12.800
+pub const MFW_TORSO_DEPTH_MM: f64 = 7.800
+
+pub const MFW_ARM_ELBOW_BEND_DEG: f64 = 28.0
+pub const MFW_HAND_CLAW_MM: f64 = 3.180
+pub const MFW_HAND_CLAW_OD_MM: f64 = 5.300
+pub const MFW_HAND_CLAW_WIDTH_MM: f64 = 4.200
+pub const MFW_HAND_FORWARD_TILT_DEG: f64 = 15.0
+
+pub const MFW_HEAD_OD_MM: f64 = 10.000
+pub const MFW_HEAD_HEIGHT_MM: f64 = 8.500
+pub const MFW_TOP_STUD_MM: f64 = 4.800
+pub const MFW_TOP_STUD_H_MM: f64 = 1.700
+
+// Physical clutch retention forces (Newtons)
+pub const MFW_CLUTCH_PELVIS_SEAT_N: f64 = 2.2
+pub const MFW_CLUTCH_FOOT_N: f64 = 2.0
+pub const MFW_CLUTCH_TORSO_HIP_N: f64 = 3.5
+pub const MFW_CLUTCH_SHOULDER_N: f64 = 1.5
+pub const MFW_CLUTCH_WRIST_N: f64 = 1.6
+pub const MFW_CLUTCH_NECK_N: f64 = 2.0
+pub const MFW_CLUTCH_HEADGEAR_N: f64 = 1.8
+pub const MFW_CLUTCH_BACKGEAR_N: f64 = 2.2
+pub const MFW_CLUTCH_BAR_CLIP_N: f64 = 2.4
+
+// 12 Rigid Brick Body Part Slots
+pub const MFW_SLOT_PELVIS: u32 = 0u32
+pub const MFW_SLOT_LEG_L: u32 = 1u32
+pub const MFW_SLOT_LEG_R: u32 = 2u32
+pub const MFW_SLOT_TORSO: u32 = 3u32
+pub const MFW_SLOT_ARM_L: u32 = 4u32
+pub const MFW_SLOT_ARM_R: u32 = 5u32
+pub const MFW_SLOT_HAND_L: u32 = 6u32
+pub const MFW_SLOT_HAND_R: u32 = 7u32
+pub const MFW_SLOT_HEAD: u32 = 8u32
+pub const MFW_SLOT_HEADGEAR: u32 = 9u32
+pub const MFW_SLOT_BACKGEAR: u32 = 10u32
+pub const MFW_SLOT_HELD: u32 = 11u32
+
+// Authentic LDraw Design Part IDs
+pub const MFW_LDRAW_PELVIS: u32 = 3815u32
+pub const MFW_LDRAW_LEG_R: u32 = 3816u32
+pub const MFW_LDRAW_LEG_L: u32 = 3817u32
+pub const MFW_LDRAW_TORSO: u32 = 973u32
+pub const MFW_LDRAW_ARM_R: u32 = 3818u32
+pub const MFW_LDRAW_ARM_L: u32 = 3819u32
+pub const MFW_LDRAW_HAND: u32 = 3820u32
+pub const MFW_LDRAW_HEAD: u32 = 3626u32
+
+// Standard `gpu_blood` BrickMeshPack Shape IDs (0..11, ZERO special renderer handling!)
+pub const MFW_SHAPE_BRICK_2X4: u32 = 0u32
+pub const MFW_SHAPE_BRICK_2X2: u32 = 1u32
+pub const MFW_SHAPE_BRICK_1X2: u32 = 2u32
+pub const MFW_SHAPE_TILE_2X4: u32 = 3u32
+pub const MFW_SHAPE_SLOPE_45: u32 = 4u32
+pub const MFW_SHAPE_SLOPE_33: u32 = 5u32
+pub const MFW_SHAPE_CURVED_WEDGE: u32 = 6u32
+pub const MFW_SHAPE_CHEESE_SLOPE: u32 = 7u32
+pub const MFW_SHAPE_FOAM_PLATE: u32 = 8u32
+pub const MFW_SHAPE_STUD_1X1: u32 = 9u32
+pub const MFW_SHAPE_CONE_1X1: u32 = 10u32
+pub const MFW_SHAPE_CYLINDER: u32 = 11u32
+
+// Part Flags bitmask
+pub const MFW_FLAG_ACTIVE: u32 = 1u32
+pub const MFW_FLAG_BOTTOM_ANTISTUD: u32 = 2u32
+pub const MFW_FLAG_REAR_ANTISTUD: u32 = 4u32
+pub const MFW_FLAG_TOP_STUD: u32 = 8u32
+pub const MFW_FLAG_BAR_CLIP: u32 = 16u32
+pub const MFW_FLAG_DETACHED: u32 = 32u32
+pub const MFW_FLAG_METALLIC: u32 = 64u32
+pub const MFW_FLAG_EMISSIVE: u32 = 128u32
+
+// Texture ID Encoding Ranges
+pub const MFW_TEX_NONE: u32 = 0u32
+pub const MFW_TEX_FACE_BASE: u32 = 1u32
+pub const MFW_TEX_TORSO_BASE: u32 = 101u32
+pub const MFW_TEX_LEG_BASE: u32 = 201u32
+
+// 16 Iconic Adult Presets
+pub const MFW_PRESET_BUILDER: u32 = 0u32
+pub const MFW_PRESET_CLASSIC_SPACE: u32 = 1u32
+pub const MFW_PRESET_CROWN_KNIGHT: u32 = 2u32
+pub const MFW_PRESET_FIGHTER_PILOT: u32 = 3u32
+pub const MFW_PRESET_DEEP_SEA_DIVER: u32 = 4u32
+pub const MFW_PRESET_FIREFIGHTER: u32 = 5u32
+pub const MFW_PRESET_POLICE_OFFICER: u32 = 6u32
+pub const MFW_PRESET_NINJA_SAMURAI: u32 = 7u32
+pub const MFW_PRESET_CYBERPUNK_HACKER: u32 = 8u32
+pub const MFW_PRESET_PIRATE_CAPTAIN: u32 = 9u32
+pub const MFW_PRESET_MASTER_CHEF: u32 = 10u32
+pub const MFW_PRESET_RACE_DRIVER: u32 = 11u32
+pub const MFW_PRESET_ARCHITECT_SCIENTIST: u32 = 12u32
+pub const MFW_PRESET_ARCTIC_EXPLORER: u32 = 13u32
+pub const MFW_PRESET_VITRUVIAN_EMPEROR: u32 = 14u32
+pub const MFW_PRESET_HARBOR_CAPTAIN: u32 = 15u32
+
+// 12 Authentic LEGO Face Prints
+pub const MFW_FACE_CLASSIC_GRIN: u32 = 0u32
+pub const MFW_FACE_AVIATOR_SMIRK: u32 = 1u32
+pub const MFW_FACE_KNIGHT_BEARD: u32 = 2u32
+pub const MFW_FACE_MOUSTACHE_GOGGLES: u32 = 3u32
+pub const MFW_FACE_PIRATE_EYEPATCH: u32 = 4u32
+pub const MFW_FACE_CYBERPUNK_HUD: u32 = 5u32
+pub const MFW_FACE_CHEF_MOUSTACHE: u32 = 6u32
+pub const MFW_FACE_GLASSES_SMILE: u32 = 7u32
+pub const MFW_FACE_NINJA_HEADBAND: u32 = 8u32
+pub const MFW_FACE_SCUBA_GOGGLES: u32 = 9u32
+pub const MFW_FACE_PILOT_VISOR: u32 = 10u32
+pub const MFW_FACE_ROYAL_STOIC: u32 = 11u32
+
+// 16 Authentic LEGO Torso Prints
+pub const MFW_TORSO_OVERALLS: u32 = 0u32
+pub const MFW_TORSO_CLASSIC_SPACE: u32 = 1u32
+pub const MFW_TORSO_KNIGHT_CHAINMAIL: u32 = 2u32
+pub const MFW_TORSO_FLIGHT_JACKET: u32 = 3u32
+pub const MFW_TORSO_FIREFIGHTER_COAT: u32 = 4u32
+pub const MFW_TORSO_POLICE_UNIFORM: u32 = 5u32
+pub const MFW_TORSO_NINJA_GI: u32 = 6u32
+pub const MFW_TORSO_CYBERPUNK_CIRCUIT: u32 = 7u32
+pub const MFW_TORSO_PIRATE_COAT: u32 = 8u32
+pub const MFW_TORSO_CHEF_COAT: u32 = 9u32
+pub const MFW_TORSO_RACING_SUIT: u32 = 10u32
+pub const MFW_TORSO_LAB_COAT: u32 = 11u32
+pub const MFW_TORSO_ARCTIC_PARKA: u32 = 12u32
+pub const MFW_TORSO_VITRUVIAN_TOGA: u32 = 13u32
+pub const MFW_TORSO_WETSUIT: u32 = 14u32
+pub const MFW_TORSO_HARBOR_SWEATER: u32 = 15u32
+
+// 12 Detachable Headgear Brick Shapes (1.8 N top-stud clutch)
+pub const MFW_HEADGEAR_CLASSIC_CAP: u32 = 0u32
+pub const MFW_HEADGEAR_HARD_HAT: u32 = 1u32
+pub const MFW_HEADGEAR_SPACE_HELMET: u32 = 2u32
+pub const MFW_HEADGEAR_KNIGHT_HELMET: u32 = 3u32
+pub const MFW_HEADGEAR_FIRE_HELMET: u32 = 4u32
+pub const MFW_HEADGEAR_POLICE_CAP: u32 = 5u32
+pub const MFW_HEADGEAR_PIRATE_TRICORN: u32 = 6u32
+pub const MFW_HEADGEAR_CHEF_TOQUE: u32 = 7u32
+pub const MFW_HEADGEAR_RACING_HELMET: u32 = 8u32
+pub const MFW_HEADGEAR_SPIKY_HAIR: u32 = 9u32
+pub const MFW_HEADGEAR_PONYTAIL_HAIR: u32 = 10u32
+pub const MFW_HEADGEAR_EMPEROR_CROWN: u32 = 11u32
+
+// 10 Adult Leg Styles
+pub const MFW_LEG_DENIM: u32 = 0u32
+pub const MFW_LEG_SPACE_SUIT: u32 = 1u32
+pub const MFW_LEG_PLATE_GREAVES: u32 = 2u32
+pub const MFW_LEG_FLIGHT_CARGO: u32 = 3u32
+pub const MFW_LEG_WETSUIT_ARCTIC: u32 = 4u32
+pub const MFW_LEG_TURNOUT_HIVIS: u32 = 5u32
+pub const MFW_LEG_NAVY_SLACKS: u32 = 6u32
+pub const MFW_LEG_SHINOBI_WRAPS: u32 = 7u32
+pub const MFW_LEG_CYBER_TECHWEAR: u32 = 8u32
+pub const MFW_LEG_ROYAL_IVORY: u32 = 9u32
+
+// 8 Detachable Back Gear Bricks (2.2 N neck-bracket/stud clutch)
+pub const MFW_BACK_NONE: u32 = 0u32
+pub const MFW_BACK_SPACE_TANKS: u32 = 1u32
+pub const MFW_BACK_BACKPACK: u32 = 2u32
+pub const MFW_BACK_ROYAL_CAPE: u32 = 3u32
+pub const MFW_BACK_JETPACK: u32 = 4u32
+pub const MFW_BACK_SCUBA_TANK: u32 = 5u32
+pub const MFW_BACK_SAMURAI_QUIVER: u32 = 6u32
+pub const MFW_BACK_HOLO_PACK: u32 = 7u32
+
+// 8 Detachable Handheld Item Bricks (2.4 N 3.180 mm bar-clip grip)
+pub const MFW_HELD_NONE: u32 = 0u32
+pub const MFW_HELD_WRENCH: u32 = 1u32
+pub const MFW_HELD_PLASMA_BLASTER: u32 = 2u32
+pub const MFW_HELD_KNIGHT_SWORD: u32 = 3u32
+pub const MFW_HELD_WALKIE_TALKIE: u32 = 4u32
+pub const MFW_HELD_FOOD_APPLE: u32 = 5u32
+pub const MFW_HELD_FLASHLIGHT: u32 = 6u32
+pub const MFW_HELD_FLAG: u32 = 7u32
+
+// Authentic LEGO ABS Colors (0xRRGGBB)
+pub const MFW_COL_YELLOW: u32 = 0xF2CD37u32
+pub const MFW_COL_LIGHT_NOUGAT: u32 = 0xF6D7B3u32
+pub const MFW_COL_MED_NOUGAT: u32 = 0xCC702Au32
+pub const MFW_COL_DARK_SKIN: u32 = 0x6C4026u32
+pub const MFW_COL_BRIGHT_RED: u32 = 0xC91A09u32
+pub const MFW_COL_DARK_RED: u32 = 0x720E0Fu32
+pub const MFW_COL_BRIGHT_BLUE: u32 = 0x0055BFu32
+pub const MFW_COL_DARK_BLUE: u32 = 0x0A3463u32
+pub const MFW_COL_MED_AZURE: u32 = 0x36AEBFu32
+pub const MFW_COL_WHITE: u32 = 0xF4F4F4u32
+pub const MFW_COL_IVORY: u32 = 0xF8F5EEu32
+pub const MFW_COL_BLACK: u32 = 0x1B2A34u32
+pub const MFW_COL_CHARCOAL: u32 = 0x22262Eu32
+pub const MFW_COL_LBG: u32 = 0xA0A5A9u32
+pub const MFW_COL_DBG: u32 = 0x6C6E68u32
+pub const MFW_COL_PEARL_GOLD: u32 = 0xE4AD00u32
+pub const MFW_COL_PEARL_SILVER: u32 = 0xB8BDC2u32
+pub const MFW_COL_DARK_BROWN: u32 = 0x352100u32
+pub const MFW_COL_REDDISH_BROWN: u32 = 0x582A12u32
+pub const MFW_COL_TAN: u32 = 0xE4CD9Eu32
+pub const MFW_COL_ORANGE: u32 = 0xFE8A18u32
+pub const MFW_COL_OLIVE: u32 = 0x5B6342u32
+pub const MFW_COL_PURPLE: u32 = 0x81007Bu32
+pub const MFW_COL_CYAN_GLOW: u32 = 0x00E5FFu32
+pub const MFW_COL_MAGENTA_GLOW: u32 = 0xE4007Cu32
+pub const MFW_COL_NEON_LIME: u32 = 0xD4F51Au32
+pub const MFW_COL_GREEN: u32 = 0x237841u32
+
+// ----------------------------------------------------------------------------
+// 2. Self-Contained Math, Quaternion & 2D Vector-SDF Helpers
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct MfwVec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@derive(Copy)
+pub struct MfwQuat {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub w: f64
+}
+
+@derive(Copy)
+pub struct MfwWardrobeSpec {
+    pub face_id: u32
+    pub torso_id: u32
+    pub headgear_id: u32
+    pub leg_style: u32
+    pub backgear_id: u32
+    pub held_id: u32
+    pub skin_tone: u32
+    pub skin_rgb: u32
+    pub torso_rgb: u32
+    pub arms_rgb: u32
+    pub legs_rgb: u32
+    pub headgear_rgb: u32
+    pub backgear_rgb: u32
+    pub held_rgb: u32
+}
+
+priv struct MfwAttachGeom {
+    pub ox: f64
+    pub oy: f64
+    pub oz: f64
+    pub hx: f64
+    pub hy: f64
+    pub hz: f64
+    pub shape_id: u32
+    pub ldraw_id: u32
+    pub default_rgb: u32
+    pub extra_flags: u32
+    pub pitch_rad: f64
+}
+
+@inline(always)
+priv fn mfw_clean(v: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { 0.0 }
+}
+
+@inline(always)
+priv fn mfw_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn mfw_abs(v: f64) -> f64 {
+    std.f64.abs(v)
+}
+
+@inline(always)
+priv fn mfw_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn mfw_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn mfw_deg2rad(deg: f64) -> f64 {
+    deg * (std.f64.PI / 180.0)
+}
+
+@inline(always)
+priv fn mfw_v3(x: f64, y: f64, z: f64) -> MfwVec3 {
+    MfwVec3 { x, y, z }
+}
+
+@inline(always)
+priv fn mfw_v3_add(a: MfwVec3, b: MfwVec3) -> MfwVec3 {
+    MfwVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@inline(always)
+priv fn mfw_q_id() -> MfwQuat {
+    MfwQuat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+@inline(always)
+priv fn mfw_q_norm(q: MfwQuat) -> MfwQuat {
+    let lsq: f64 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if lsq > 1.0e-18 && std.f64.is_finite(lsq) {
+        let inv: f64 = 1.0 / std.f64.sqrt(lsq)
+        MfwQuat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+    } else {
+        mfw_q_id()
+    }
+}
+
+@inline(always)
+priv fn mfw_q_mul(a: MfwQuat, b: MfwQuat) -> MfwQuat {
+    MfwQuat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+@inline(always)
+priv fn mfw_q_axis_x(rad: f64) -> MfwQuat {
+    let h: f64 = rad * 0.5
+    MfwQuat { x: std.f64.sin(h), y: 0.0, z: 0.0, w: std.f64.cos(h) }
+}
+
+@inline(always)
+priv fn mfw_q_axis_y(rad: f64) -> MfwQuat {
+    let h: f64 = rad * 0.5
+    MfwQuat { x: 0.0, y: std.f64.sin(h), z: 0.0, w: std.f64.cos(h) }
+}
+
+@inline(always)
+priv fn mfw_q_axis_z(rad: f64) -> MfwQuat {
+    let h: f64 = rad * 0.5
+    MfwQuat { x: 0.0, y: 0.0, z: std.f64.sin(h), w: std.f64.cos(h) }
+}
+
+@inline(always)
+priv fn mfw_q_rot(q: MfwQuat, v: MfwVec3) -> MfwVec3 {
+    let tx: f64 = 2.0 * (q.y * v.z - q.z * v.y)
+    let ty: f64 = 2.0 * (q.z * v.x - q.x * v.z)
+    let tz: f64 = 2.0 * (q.x * v.y - q.y * v.x)
+    MfwVec3 {
+        x: v.x + q.w * tx + (q.y * tz - q.z * ty),
+        y: v.y + q.w * ty + (q.z * tx - q.x * tz),
+        z: v.z + q.w * tz + (q.x * ty - q.y * tx),
+    }
+}
+
+// 2D Signed-Distance-Field Primitives for Crisp Pad-Print Vector Decals
+@inline(always)
+priv fn mfw_sd_circle(px: f64, py: f64, cx: f64, cy: f64, r: f64) -> f64 {
+    let dx: f64 = px - cx
+    let dy: f64 = py - cy
+    std.f64.sqrt(dx * dx + dy * dy) - r
+}
+
+@inline(always)
+priv fn mfw_sd_ellipse(px: f64, py: f64, cx: f64, cy: f64, rx: f64, ry: f64) -> f64 {
+    let ux: f64 = (px - cx) / mfw_max(rx, 0.001)
+    let uy: f64 = (py - cy) / mfw_max(ry, 0.001)
+    let d: f64 = std.f64.sqrt(ux * ux + uy * uy)
+    (d - 1.0) * mfw_min(rx, ry)
+}
+
+@inline(always)
+priv fn mfw_sd_rbox(px: f64, py: f64, cx: f64, cy: f64, hx: f64, hy: f64, rad: f64) -> f64 {
+    let qx: f64 = mfw_abs(px - cx) - (hx - rad)
+    let qy: f64 = mfw_abs(py - cy) - (hy - rad)
+    let ox: f64 = mfw_max(qx, 0.0)
+    let oy: f64 = mfw_max(qy, 0.0)
+    std.f64.sqrt(ox * ox + oy * oy) + mfw_min(mfw_max(qx, qy), 0.0) - rad
+}
+
+@inline(always)
+priv fn mfw_sd_seg(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64, r: f64) -> f64 {
+    let pax: f64 = px - ax
+    let pay: f64 = py - ay
+    let bax: f64 = bx - ax
+    let bay: f64 = by - ay
+    let denom: f64 = bax * bax + bay * bay
+    let h: f64 = if denom > 1.0e-9 {
+        mfw_clamp((pax * bax + pay * bay) / denom, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let dx: f64 = pax - bax * h
+    let dy: f64 = pay - bay * h
+    std.f64.sqrt(dx * dx + dy * dy) - r
+}
+
+@inline(always)
+priv fn mfw_sd_arc_smile(px: f64, py: f64, cx: f64, cy: f64, rad: f64, half_span_x: f64, thick: f64) -> f64 {
+    // Lower circular arc centered at (cx, cy), spanning |px - cx| <= half_span_x and py >= cy
+    let dx: f64 = px - cx
+    let dy: f64 = py - cy
+    let clamped_x: f64 = mfw_clamp(dx, -half_span_x, half_span_x)
+    let end_y: f64 = std.f64.sqrt(mfw_max(0.0, rad * rad - clamped_x * clamped_x))
+    if mfw_abs(dx) <= half_span_x && dy >= 0.0 {
+        mfw_abs(std.f64.sqrt(dx * dx + dy * dy) - rad) - thick
+    } else {
+        let ex: f64 = dx - clamped_x
+        let ey: f64 = dy - end_y
+        std.f64.sqrt(ex * ex + ey * ey) - thick
+    }
+}
+
+@inline(always)
+priv fn mfw_sd_tri(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    let e0x: f64 = bx - ax
+    let e0y: f64 = by - ay
+    let e1x: f64 = cx - bx
+    let e1y: f64 = cy - by
+    let e2x: f64 = ax - cx
+    let e2y: f64 = ay - cy
+
+    let v0x: f64 = px - ax
+    let v0y: f64 = py - ay
+    let v1x: f64 = px - bx
+    let v1y: f64 = py - by
+    let v2x: f64 = px - cx
+    let v2y: f64 = py - cy
+
+    let d0: f64 = mfw_sd_seg(px, py, ax, ay, bx, by, 0.0)
+    let d1: f64 = mfw_sd_seg(px, py, bx, by, cx, cy, 0.0)
+    let d2: f64 = mfw_sd_seg(px, py, cx, cy, ax, ay, 0.0)
+    let dist: f64 = mfw_min(d0, mfw_min(d1, d2))
+
+    let c0: f64 = e0x * v0y - e0y * v0x
+    let c1: f64 = e1x * v1y - e1y * v1x
+    let c2: f64 = e2x * v2y - e2y * v2x
+    let inside: bool = (c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0) || (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0)
+    if inside { -dist } else { dist }
+}
+
+@inline(always)
+priv fn mfw_sd_star5(px: f64, py: f64, cx: f64, cy: f64, r_out: f64, r_in: f64) -> f64 {
+    let dx: f64 = px - cx
+    let dy: f64 = py - cy
+    let r: f64 = std.f64.sqrt(dx * dx + dy * dy)
+    let ang: f64 = std.f64.atan2(dy, dx) + std.f64.PI * 0.5
+    let sector: f64 = (2.0 * std.f64.PI) / 5.0
+    let a: f64 = ang - std.f64.floor(ang / sector) * sector
+    let half_s: f64 = sector * 0.5
+    let folded: f64 = mfw_abs(a - half_s) / half_s
+    let target_r: f64 = r_in + (r_out - r_in) * (1.0 - folded)
+    r - target_r
+}
+
+// ----------------------------------------------------------------------------
+// 3. Wardrobe Presets (16), Mix-and-Match Combinatorics (1,474,560) & Gear Specs
+// ----------------------------------------------------------------------------
+
+pub fn mfw_skin_tone_rgb(skin_tone: u32) -> u32 {
+    match skin_tone % MFW_SKIN_TONE_COUNT {
+        0u32 => MFW_COL_YELLOW,
+        1u32 => MFW_COL_LIGHT_NOUGAT,
+        2u32 => MFW_COL_MED_NOUGAT,
+        _ => MFW_COL_DARK_SKIN,
+    }
+}
+
+pub fn mfw_leg_style_rgb(leg_style: u32) -> u32 {
+    match leg_style % MFW_LEG_STYLE_COUNT {
+        0u32 => MFW_COL_BRIGHT_BLUE,
+        1u32 => MFW_COL_BRIGHT_BLUE,
+        2u32 => MFW_COL_DBG,
+        3u32 => MFW_COL_OLIVE,
+        4u32 => MFW_COL_BLACK,
+        5u32 => MFW_COL_BLACK,
+        6u32 => MFW_COL_DARK_BLUE,
+        7u32 => MFW_COL_BLACK,
+        8u32 => MFW_COL_CHARCOAL,
+        _ => MFW_COL_IVORY,
+    }
+}
+
+pub fn mfw_torso_default_rgb(torso_id: u32) -> u32 {
+    match torso_id % MFW_TORSO_COUNT {
+        0u32 => MFW_COL_BRIGHT_RED,
+        1u32 => MFW_COL_BRIGHT_BLUE,
+        2u32 => MFW_COL_DBG,
+        3u32 => MFW_COL_DARK_BROWN,
+        4u32 => MFW_COL_BLACK,
+        5u32 => MFW_COL_DARK_BLUE,
+        6u32 => MFW_COL_BLACK,
+        7u32 => MFW_COL_CHARCOAL,
+        8u32 => MFW_COL_BRIGHT_RED,
+        9u32 => MFW_COL_WHITE,
+        10u32 => MFW_COL_WHITE,
+        11u32 => MFW_COL_WHITE,
+        12u32 => MFW_COL_ORANGE,
+        13u32 => MFW_COL_IVORY,
+        14u32 => MFW_COL_BLACK,
+        _ => MFW_COL_DARK_BLUE,
+    }
+}
+
+priv fn mfw_headgear_geom(headgear_id: u32) -> MfwAttachGeom {
+    match headgear_id % MFW_HEADGEAR_COUNT {
+        // 0: Classic Cap (3624.dat)
+        0u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.16, oz: 0.14, hx: 0.68, hy: 0.28, hz: 0.80,
+            shape_id: MFW_SHAPE_CURVED_WEDGE, ldraw_id: 3624u32,
+            default_rgb: MFW_COL_BRIGHT_RED, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 1: Hard Hat (3833.dat)
+        1u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.20, oz: 0.04, hx: 0.72, hy: 0.34, hz: 0.78,
+            shape_id: MFW_SHAPE_CYLINDER, ldraw_id: 3833u32,
+            default_rgb: MFW_COL_YELLOW, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 2: Space Visor Helmet (2446.dat)
+        2u32 => MfwAttachGeom {
+            ox: 0.0, oy: -0.10, oz: 0.0, hx: 0.76, hy: 0.62, hz: 0.76,
+            shape_id: MFW_SHAPE_CYLINDER, ldraw_id: 2446u32,
+            default_rgb: MFW_COL_BRIGHT_BLUE, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 3: Knight Visored Helmet (3844.dat)
+        3u32 => MfwAttachGeom {
+            ox: 0.0, oy: -0.06, oz: 0.04, hx: 0.78, hy: 0.66, hz: 0.80,
+            shape_id: MFW_SHAPE_CYLINDER, ldraw_id: 3844u32,
+            default_rgb: MFW_COL_PEARL_SILVER, extra_flags: MFW_FLAG_METALLIC, pitch_rad: 0.0,
+        },
+        // 4: Firefighter Helmet (3834.dat)
+        4u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.18, oz: -0.06, hx: 0.74, hy: 0.36, hz: 0.86,
+            shape_id: MFW_SHAPE_CURVED_WEDGE, ldraw_id: 3834u32,
+            default_rgb: MFW_COL_BRIGHT_RED, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 5: Police Peaked Cap (11258.dat)
+        5u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.18, oz: 0.10, hx: 0.72, hy: 0.30, hz: 0.82,
+            shape_id: MFW_SHAPE_CURVED_WEDGE, ldraw_id: 11258u32,
+            default_rgb: MFW_COL_WHITE, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 6: Pirate Tricorn (2544.dat)
+        6u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.24, oz: 0.02, hx: 0.96, hy: 0.40, hz: 0.92,
+            shape_id: MFW_SHAPE_SLOPE_33, ldraw_id: 2544u32,
+            default_rgb: MFW_COL_BLACK, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 7: Chef Toque (3898.dat)
+        7u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.44, oz: 0.0, hx: 0.74, hy: 0.56, hz: 0.74,
+            shape_id: MFW_SHAPE_CYLINDER, ldraw_id: 3898u32,
+            default_rgb: MFW_COL_WHITE, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 8: Racing Full-Face Helmet (50665.dat)
+        8u32 => MfwAttachGeom {
+            ox: 0.0, oy: -0.08, oz: 0.04, hx: 0.76, hy: 0.64, hz: 0.80,
+            shape_id: MFW_SHAPE_CYLINDER, ldraw_id: 50665u32,
+            default_rgb: MFW_COL_BRIGHT_RED, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 9: Spiky Hair (98385.dat)
+        9u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.14, oz: -0.02, hx: 0.70, hy: 0.36, hz: 0.72,
+            shape_id: MFW_SHAPE_CHEESE_SLOPE, ldraw_id: 98385u32,
+            default_rgb: MFW_COL_BLACK, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 10: Ponytail / Long Hair (87990.dat)
+        10u32 => MfwAttachGeom {
+            ox: 0.0, oy: -0.06, oz: -0.18, hx: 0.72, hy: 0.58, hz: 0.78,
+            shape_id: MFW_SHAPE_CURVED_WEDGE, ldraw_id: 87990u32,
+            default_rgb: MFW_COL_REDDISH_BROWN, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 11: Emperor Gold Crown (71015.dat)
+        _ => MfwAttachGeom {
+            ox: 0.0, oy: 0.24, oz: 0.0, hx: 0.72, hy: 0.36, hz: 0.72,
+            shape_id: MFW_SHAPE_CONE_1X1, ldraw_id: 71015u32,
+            default_rgb: MFW_COL_PEARL_GOLD, extra_flags: MFW_FLAG_METALLIC, pitch_rad: 0.0,
+        },
+    }
+}
+
+priv fn mfw_backgear_geom(backgear_id: u32) -> MfwAttachGeom {
+    match backgear_id % MFW_BACKGEAR_COUNT {
+        // 0: None
+        0u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.0, oz: 0.0, hx: 0.0, hy: 0.0, hz: 0.0,
+            shape_id: 0u32, ldraw_id: 0u32, default_rgb: 0u32, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 1: Classic Space Oxygen Air Tanks (3838.dat)
+        1u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.04, oz: -0.68, hx: 0.58, hy: 0.68, hz: 0.26,
+            shape_id: MFW_SHAPE_CYLINDER, ldraw_id: 3838u32,
+            default_rgb: MFW_COL_BRIGHT_BLUE, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 2: Explorer Backpack (2524.dat)
+        2u32 => MfwAttachGeom {
+            ox: 0.0, oy: -0.02, oz: -0.74, hx: 0.66, hy: 0.72, hz: 0.32,
+            shape_id: MFW_SHAPE_BRICK_2X2, ldraw_id: 2524u32,
+            default_rgb: MFW_COL_REDDISH_BROWN, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 3: Royal Cape (522.dat)
+        3u32 => MfwAttachGeom {
+            ox: 0.0, oy: -0.58, oz: -0.64, hx: 0.84, hy: 1.32, hz: 0.06,
+            shape_id: MFW_SHAPE_TILE_2X4, ldraw_id: 522u32,
+            default_rgb: MFW_COL_PURPLE, extra_flags: 0u32, pitch_rad: 0.14,
+        },
+        // 4: Jetpack Thrusters (64802.dat)
+        4u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.08, oz: -0.72, hx: 0.72, hy: 0.76, hz: 0.30,
+            shape_id: MFW_SHAPE_CYLINDER, ldraw_id: 64802u32,
+            default_rgb: MFW_COL_PEARL_SILVER, extra_flags: MFW_FLAG_METALLIC | MFW_FLAG_EMISSIVE, pitch_rad: 0.0,
+        },
+        // 5: Scuba Tank (30091.dat)
+        5u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.02, oz: -0.70, hx: 0.54, hy: 0.74, hz: 0.28,
+            shape_id: MFW_SHAPE_CYLINDER, ldraw_id: 30091u32,
+            default_rgb: MFW_COL_YELLOW, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 6: Samurai Quiver (4498.dat)
+        6u32 => MfwAttachGeom {
+            ox: 0.12, oy: 0.12, oz: -0.68, hx: 0.34, hy: 0.92, hz: 0.22,
+            shape_id: MFW_SHAPE_CONE_1X1, ldraw_id: 4498u32,
+            default_rgb: MFW_COL_DARK_BROWN, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 7: Cyberpunk Holo-Pack (92590.dat)
+        _ => MfwAttachGeom {
+            ox: 0.0, oy: 0.14, oz: -0.72, hx: 0.88, hy: 0.74, hz: 0.22,
+            shape_id: MFW_SHAPE_SLOPE_45, ldraw_id: 92590u32,
+            default_rgb: MFW_COL_CYAN_GLOW, extra_flags: MFW_FLAG_EMISSIVE, pitch_rad: 0.0,
+        },
+    }
+}
+
+priv fn mfw_held_geom(held_id: u32) -> MfwAttachGeom {
+    match held_id % MFW_HELD_COUNT {
+        // 0: None
+        0u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.0, oz: 0.0, hx: 0.0, hy: 0.0, hz: 0.0,
+            shape_id: 0u32, ldraw_id: 0u32, default_rgb: 0u32, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 1: Wrench (4006.dat)
+        1u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.0, oz: 0.56, hx: 0.18, hy: 0.16, hz: 0.74,
+            shape_id: MFW_SHAPE_BRICK_1X2, ldraw_id: 4006u32,
+            default_rgb: MFW_COL_PEARL_SILVER, extra_flags: MFW_FLAG_METALLIC, pitch_rad: 0.0,
+        },
+        // 2: Plasma Blaster (58247.dat)
+        2u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.12, oz: 0.54, hx: 0.18, hy: 0.30, hz: 0.66,
+            shape_id: MFW_SHAPE_SLOPE_45, ldraw_id: 58247u32,
+            default_rgb: MFW_COL_CHARCOAL, extra_flags: MFW_FLAG_EMISSIVE, pitch_rad: 0.0,
+        },
+        // 3: Knight Sword (3847.dat)
+        3u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.24, oz: 0.92, hx: 0.16, hy: 0.22, hz: 1.24,
+            shape_id: MFW_SHAPE_CHEESE_SLOPE, ldraw_id: 3847u32,
+            default_rgb: MFW_COL_PEARL_SILVER, extra_flags: MFW_FLAG_METALLIC, pitch_rad: -0.22,
+        },
+        // 4: Walkie-Talkie (3962.dat)
+        4u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.18, oz: 0.22, hx: 0.16, hy: 0.42, hz: 0.18,
+            shape_id: MFW_SHAPE_BRICK_1X2, ldraw_id: 3962u32,
+            default_rgb: MFW_COL_BLACK, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 5: Apple / Baguette (33051.dat)
+        5u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.14, oz: 0.28, hx: 0.26, hy: 0.26, hz: 0.26,
+            shape_id: MFW_SHAPE_STUD_1X1, ldraw_id: 33051u32,
+            default_rgb: MFW_COL_BRIGHT_RED, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+        // 6: Flashlight (3959.dat)
+        6u32 => MfwAttachGeom {
+            ox: 0.0, oy: 0.0, oz: 0.44, hx: 0.16, hy: 0.16, hz: 0.56,
+            shape_id: MFW_SHAPE_CYLINDER, ldraw_id: 3959u32,
+            default_rgb: MFW_COL_DBG, extra_flags: MFW_FLAG_EMISSIVE, pitch_rad: 0.0,
+        },
+        // 7: Flag (2335.dat + 3957.dat pole)
+        _ => MfwAttachGeom {
+            ox: 0.0, oy: 0.78, oz: 0.34, hx: 0.12, hy: 1.18, hz: 0.56,
+            shape_id: MFW_SHAPE_TILE_2X4, ldraw_id: 2335u32,
+            default_rgb: MFW_COL_PEARL_GOLD, extra_flags: 0u32, pitch_rad: 0.0,
+        },
+    }
+}
+
+pub fn mfw_preset_get_impl(preset_id: u32) -> MfwWardrobeSpec {
+    match preset_id % MFW_PRESET_COUNT {
+        // 0: Builder
+        0u32 => MfwWardrobeSpec {
+            face_id: MFW_FACE_MOUSTACHE_GOGGLES, torso_id: MFW_TORSO_OVERALLS,
+            headgear_id: MFW_HEADGEAR_HARD_HAT, leg_style: MFW_LEG_DENIM,
+            backgear_id: MFW_BACK_BACKPACK, held_id: MFW_HELD_WRENCH, skin_tone: 0u32,
+            skin_rgb: MFW_COL_YELLOW, torso_rgb: MFW_COL_BRIGHT_RED, arms_rgb: MFW_COL_BRIGHT_RED,
+            legs_rgb: MFW_COL_BRIGHT_BLUE, headgear_rgb: MFW_COL_YELLOW,
+            backgear_rgb: MFW_COL_REDDISH_BROWN, held_rgb: MFW_COL_PEARL_SILVER,
+        },
+        // 1: Classic Space
+        1u32 => MfwWardrobeSpec {
+            face_id: MFW_FACE_CLASSIC_GRIN, torso_id: MFW_TORSO_CLASSIC_SPACE,
+            headgear_id: MFW_HEADGEAR_SPACE_HELMET, leg_style: MFW_LEG_SPACE_SUIT,
+            backgear_id: MFW_BACK_SPACE_TANKS, held_id: MFW_HELD_PLASMA_BLASTER, skin_tone: 0u32,
+            skin_rgb: MFW_COL_YELLOW, torso_rgb: MFW_COL_BRIGHT_BLUE, arms_rgb: MFW_COL_BRIGHT_BLUE,
+            legs_rgb: MFW_COL_BRIGHT_BLUE, headgear_rgb: MFW_COL_BRIGHT_BLUE,
+            backgear_rgb: MFW_COL_BRIGHT_BLUE, held_rgb: MFW_COL_LBG,
+        },
+        // 2: Crown Knight
+        2u32 => MfwWardrobeSpec {
+            face_id: MFW_FACE_KNIGHT_BEARD, torso_id: MFW_TORSO_KNIGHT_CHAINMAIL,
+            headgear_id: MFW_HEADGEAR_KNIGHT_HELMET, leg_style: MFW_LEG_PLATE_GREAVES,
+            backgear_id: MFW_BACK_ROYAL_CAPE, held_id: MFW_HELD_KNIGHT_SWORD, skin_tone: 0u32,
+            skin_rgb: MFW_COL_YELLOW, torso_rgb: MFW_COL_DBG, arms_rgb: MFW_COL_DARK_BLUE,
+            legs_rgb: MFW_COL_DBG, headgear_rgb: MFW_COL_PEARL_SILVER,
+            backgear_rgb: MFW_COL_DARK_BLUE, held_rgb: MFW_COL_PEARL_SILVER,
+        },
+        // 3: Fighter Pilot
+        3u32 => MfwWardrobeSpec {
+            face_id: MFW_FACE_PILOT_VISOR, torso_id: MFW_TORSO_FLIGHT_JACKET,
+            headgear_id: MFW_HEADGEAR_RACING_HELMET, leg_style: MFW_LEG_FLIGHT_CARGO,
+            backgear_id: MFW_BACK_JETPACK, held_id: MFW_HELD_WALKIE_TALKIE, skin_tone: 0u32,
+            skin_rgb: MFW_COL_YELLOW, torso_rgb: MFW_COL_DARK_BROWN, arms_rgb: MFW_COL_DARK_BROWN,
+            legs_rgb: MFW_COL_OLIVE, headgear_rgb: MFW_COL_WHITE,
+            backgear_rgb: MFW_COL_PEARL_SILVER, held_rgb: MFW_COL_BLACK,
+        },
+        // 4: Deep-Sea Diver
+        4u32 => MfwWardrobeSpec {
+            face_id: MFW_FACE_SCUBA_GOGGLES, torso_id: MFW_TORSO_WETSUIT,
+            headgear_id: MFW_HEADGEAR_SPACE_HELMET, leg_style: MFW_LEG_WETSUIT_ARCTIC,
+            backgear_id: MFW_BACK_SCUBA_TANK, held_id: MFW_HELD_FLASHLIGHT, skin_tone: 0u32,
+            skin_rgb: MFW_COL_YELLOW, torso_rgb: MFW_COL_BLACK, arms_rgb: MFW_COL_YELLOW,
+            legs_rgb: MFW_COL_BLACK, headgear_rgb: MFW_COL_YELLOW,
+            backgear_rgb: MFW_COL_YELLOW, held_rgb: MFW_COL_DBG,
+        },
+        // 5: Firefighter
+        5u32 => MfwWardrobeSpec {
+            face_id: MFW_FACE_MOUSTACHE_GOGGLES, torso_id: MFW_TORSO_FIREFIGHTER_COAT,
+            headgear_id: MFW_HEADGEAR_FIRE_HELMET, leg_style: MFW_LEG_TURNOUT_HIVIS,
+            backgear_id: MFW_BACK_SPACE_TANKS, held_id: MFW_HELD_FLASHLIGHT, skin_tone: 0u32,
+            skin_rgb: MFW_COL_YELLOW, torso_rgb: MFW_COL_BLACK, arms_rgb: MFW_COL_BLACK,
+            legs_rgb: MFW_COL_BLACK, headgear_rgb: MFW_COL_BRIGHT_RED,
+            backgear_rgb: MFW_COL_YELLOW, held_rgb: MFW_COL_BRIGHT_RED,
+        },
+        // 6: Police Officer
+        6u32 => MfwWardrobeSpec {
+            face_id: MFW_FACE_AVIATOR_SMIRK, torso_id: MFW_TORSO_POLICE_UNIFORM,
+            headgear_id: MFW_HEADGEAR_POLICE_CAP, leg_style: MFW_LEG_NAVY_SLACKS,
+            backgear_id: MFW_BACK_NONE, held_id: MFW_HELD_WALKIE_TALKIE, skin_tone: 0u32,
+            skin_rgb: MFW_COL_YELLOW, torso_rgb: MFW_COL_DARK_BLUE, arms_rgb: MFW_COL_DARK_BLUE,
+            legs_rgb: MFW_COL_DARK_BLUE, headgear_rgb: MFW_COL_WHITE,
+            backgear_rgb: 0u32, held_rgb: MFW_COL_BLACK,
+        },
+        // 7: Ninja / Samurai
+        7u32 => MfwWardrobeSpec {
+            face_id: MFW_FACE_NINJA_HEADBAND, torso_id: MFW_TORSO_NINJA_GI,
+            headgear_id: MFW_HEADGEAR_SPIKY_HAIR, leg_style: MFW_LEG_SHINOBI_WRAPS,
+            backgear_id: MFW_BACK_SAMURAI_QUIVER, held_id: MFW_HELD_KNIGHT_SWORD, skin_tone: 0u32,
+            skin_rgb: MFW_COL_YELLOW, torso_rgb: MFW_COL_BLACK, arms_rgb: MFW_COL_BLACK,
+            legs_rgb: MFW_COL_BLACK, headgear_rgb: MFW_COL_BLACK,
+            backgear_rgb: MFW_COL_DARK_BROWN, held_rgb: MFW_COL_PEARL_SILVER,
+        },
+        // 8: Cyberpunk Hacker
+        8u32 => MfwWardrobeSpec {
+            face_id: MFW_FACE_CYBERPUNK_HUD, torso_id: MFW_TORSO_CYBERPUNK_CIRCUIT,
+            headgear_id: MFW_HEADGEAR_SPIKY_HAIR, leg_style: MFW_LEG_CYBER_TECHWEAR,
+            backgear_id: MFW_BACK_HOLO_PACK, held_id: MFW_HELD_PLASMA_BLASTER, skin_tone: 0u32,
+            skin_rgb: MFW_COL_YELLOW, torso_rgb: MFW_COL_CHARCOAL, arms_rgb: MFW_COL_CHARCOAL,
+            legs_rgb: MFW_COL_CHARCOAL, headgear_rgb: MFW_COL_MAGENTA_GLOW,
+            backgear_rgb: MFW_COL_CYAN_GLOW, held_rgb: MFW_COL_CYAN_GLOW,
+        },
+        // 9: Pirate Captain
+        9u32 => MfwWardrobeSpec {
+            face_id: MFW_FACE_PIRATE_EYEPATCH, torso_id: MFW_TORSO_PIRATE_COAT,
+            headgear_id: MFW_HEADGEAR_PIRATE_TRICORN, leg_style: MFW_LEG_DENIM,
+            backgear_id: MFW_BACK_ROYAL_CAPE, held_id: MFW_HELD_KNIGHT_SWORD, skin_tone: 0u32,
+            skin_rgb: MFW_COL_YELLOW, torso_rgb: MFW_COL_BRIGHT_RED, arms_rgb: MFW_COL_BRIGHT_RED,
+            legs_rgb: MFW_COL_DARK_BROWN, headgear_rgb: MFW_COL_BLACK,
+            backgear_rgb: MFW_COL_DARK_RED, held_rgb: MFW_COL_PEARL_GOLD,
+        },
+        // 10: Master Chef
+        10u32 => MfwWardrobeSpec {
+            face_id: MFW_FACE_CHEF_MOUSTACHE, torso_id: MFW_TORSO_CHEF_COAT,
+            headgear_id: MFW_HEADGEAR_CHEF_TOQUE, leg_style: MFW_LEG_ROYAL_IVORY,
+            backgear_id: MFW_BACK_NONE, held_id: MFW_HELD_FOOD_APPLE, skin_tone: 0u32,
+            skin_rgb: MFW_COL_YELLOW, torso_rgb: MFW_COL_WHITE, arms_rgb: MFW_COL_WHITE,
+            legs_rgb: MFW_COL_CHARCOAL, headgear_rgb: MFW_COL_WHITE,
+            backgear_rgb: 0u32, held_rgb: MFW_COL_BRIGHT_RED,
+        },
+        // 11: Race Driver
+        11u32 => MfwWardrobeSpec {
+            face_id: MFW_FACE_AVIATOR_SMIRK, torso_id: MFW_TORSO_RACING_SUIT,
+            headgear_id: MFW_HEADGEAR_RACING_HELMET, leg_style: MFW_LEG_SPACE_SUIT,
+            backgear_id: MFW_BACK_NONE, held_id: MFW_HELD_FLAG, skin_tone: 0u32,
+            skin_rgb: MFW_COL_YELLOW, torso_rgb: MFW_COL_WHITE, arms_rgb: MFW_COL_BRIGHT_RED,
+            legs_rgb: MFW_COL_WHITE, headgear_rgb: MFW_COL_BRIGHT_RED,
+            backgear_rgb: 0u32, held_rgb: MFW_COL_WHITE,
+        },
+        // 12: Architect / Scientist
+        12u32 => MfwWardrobeSpec {
+            face_id: MFW_FACE_GLASSES_SMILE, torso_id: MFW_TORSO_LAB_COAT,
+            headgear_id: MFW_HEADGEAR_PONYTAIL_HAIR, leg_style: MFW_LEG_NAVY_SLACKS,
+            backgear_id: MFW_BACK_BACKPACK, held_id: MFW_HELD_NONE, skin_tone: 0u32,
+            skin_rgb: MFW_COL_YELLOW, torso_rgb: MFW_COL_WHITE, arms_rgb: MFW_COL_WHITE,
+            legs_rgb: MFW_COL_DARK_BLUE, headgear_rgb: MFW_COL_REDDISH_BROWN,
+            backgear_rgb: MFW_COL_TAN, held_rgb: 0u32,
+        },
+        // 13: Arctic Explorer
+        13u32 => MfwWardrobeSpec {
+            face_id: MFW_FACE_CLASSIC_GRIN, torso_id: MFW_TORSO_ARCTIC_PARKA,
+            headgear_id: MFW_HEADGEAR_CLASSIC_CAP, leg_style: MFW_LEG_WETSUIT_ARCTIC,
+            backgear_id: MFW_BACK_BACKPACK, held_id: MFW_HELD_FLASHLIGHT, skin_tone: 0u32,
+            skin_rgb: MFW_COL_YELLOW, torso_rgb: MFW_COL_ORANGE, arms_rgb: MFW_COL_ORANGE,
+            legs_rgb: MFW_COL_DARK_BLUE, headgear_rgb: MFW_COL_ORANGE,
+            backgear_rgb: MFW_COL_DARK_BLUE, held_rgb: MFW_COL_LBG,
+        },
+        // 14: Vitruvian Emperor
+        14u32 => MfwWardrobeSpec {
+            face_id: MFW_FACE_ROYAL_STOIC, torso_id: MFW_TORSO_VITRUVIAN_TOGA,
+            headgear_id: MFW_HEADGEAR_EMPEROR_CROWN, leg_style: MFW_LEG_ROYAL_IVORY,
+            backgear_id: MFW_BACK_ROYAL_CAPE, held_id: MFW_HELD_FLAG, skin_tone: 0u32,
+            skin_rgb: MFW_COL_YELLOW, torso_rgb: MFW_COL_IVORY, arms_rgb: MFW_COL_IVORY,
+            legs_rgb: MFW_COL_IVORY, headgear_rgb: MFW_COL_PEARL_GOLD,
+            backgear_rgb: MFW_COL_PURPLE, held_rgb: MFW_COL_PEARL_GOLD,
+        },
+        // 15: Harbor Captain
+        _ => MfwWardrobeSpec {
+            face_id: MFW_FACE_KNIGHT_BEARD, torso_id: MFW_TORSO_HARBOR_SWEATER,
+            headgear_id: MFW_HEADGEAR_POLICE_CAP, leg_style: MFW_LEG_NAVY_SLACKS,
+            backgear_id: MFW_BACK_NONE, held_id: MFW_HELD_WALKIE_TALKIE, skin_tone: 0u32,
+            skin_rgb: MFW_COL_YELLOW, torso_rgb: MFW_COL_DARK_BLUE, arms_rgb: MFW_COL_DARK_BLUE,
+            legs_rgb: MFW_COL_DARK_BLUE, headgear_rgb: MFW_COL_WHITE,
+            backgear_rgb: 0u32, held_rgb: MFW_COL_BLACK,
+        },
+    }
+}
+
+pub fn mfw_pack_custom_skin_impl(
+    face_id: u32,
+    torso_id: u32,
+    headgear_id: u32,
+    leg_style: u32,
+    backgear_id: u32,
+    held_id: u32,
+    skin_tone: u32,
+) -> u32 {
+    let f: u32 = face_id % MFW_FACE_COUNT
+    let t: u32 = torso_id % MFW_TORSO_COUNT
+    let h: u32 = headgear_id % MFW_HEADGEAR_COUNT
+    let l: u32 = leg_style % MFW_LEG_STYLE_COUNT
+    let b: u32 = backgear_id % MFW_BACKGEAR_COUNT
+    let g: u32 = held_id % MFW_HELD_COUNT
+    let s: u32 = skin_tone % MFW_SKIN_TONE_COUNT
+    MFW_CUSTOM_TAG
+        | f
+        | (t << 4u32)
+        | (h << 8u32)
+        | (l << 12u32)
+        | (b << 16u32)
+        | (g << 19u32)
+        | (s << 22u32)
+}
+
+pub fn mfw_pack_custom_impl(
+    face_id: u32,
+    torso_id: u32,
+    headgear_id: u32,
+    leg_style: u32,
+    backgear_id: u32,
+    held_id: u32,
+) -> u32 {
+    mfw_pack_custom_skin_impl(face_id, torso_id, headgear_id, leg_style, backgear_id, held_id, 0u32)
+}
+
+pub fn mfw_from_combo_index_impl(combo_idx: u32) -> u32 {
+    let idx: u32 = combo_idx % MFW_TOTAL_COMBINATIONS
+    let held_id: u32 = idx % MFW_HELD_COUNT
+    let r0: u32 = idx / MFW_HELD_COUNT
+    let backgear_id: u32 = r0 % MFW_BACKGEAR_COUNT
+    let r1: u32 = r0 / MFW_BACKGEAR_COUNT
+    let leg_style: u32 = r1 % MFW_LEG_STYLE_COUNT
+    let r2: u32 = r1 / MFW_LEG_STYLE_COUNT
+    let headgear_id: u32 = r2 % MFW_HEADGEAR_COUNT
+    let r3: u32 = r2 / MFW_HEADGEAR_COUNT
+    let torso_id: u32 = r3 % MFW_TORSO_COUNT
+    let face_id: u32 = (r3 / MFW_TORSO_COUNT) % MFW_FACE_COUNT
+    mfw_pack_custom_impl(face_id, torso_id, headgear_id, leg_style, backgear_id, held_id)
+}
+
+pub fn mfw_to_combo_index_impl(spec: MfwWardrobeSpec) -> u32 {
+    let c0: u32 = (spec.face_id % MFW_FACE_COUNT) * MFW_TORSO_COUNT + (spec.torso_id % MFW_TORSO_COUNT)
+    let c1: u32 = c0 * MFW_HEADGEAR_COUNT + (spec.headgear_id % MFW_HEADGEAR_COUNT)
+    let c2: u32 = c1 * MFW_LEG_STYLE_COUNT + (spec.leg_style % MFW_LEG_STYLE_COUNT)
+    let c3: u32 = c2 * MFW_BACKGEAR_COUNT + (spec.backgear_id % MFW_BACKGEAR_COUNT)
+    c3 * MFW_HELD_COUNT + (spec.held_id % MFW_HELD_COUNT)
+}
+
+pub fn mfw_resolve_wardrobe_impl(preset_or_custom_id: u32) -> MfwWardrobeSpec {
+    if (preset_or_custom_id & MFW_CUSTOM_TAG) == 0u32 {
+        return mfw_preset_get_impl(preset_or_custom_id)
+    }
+    let face_id: u32 = (preset_or_custom_id & 15u32) % MFW_FACE_COUNT
+    let torso_id: u32 = ((preset_or_custom_id >> 4u32) & 15u32) % MFW_TORSO_COUNT
+    let headgear_id: u32 = ((preset_or_custom_id >> 8u32) & 15u32) % MFW_HEADGEAR_COUNT
+    let leg_style: u32 = ((preset_or_custom_id >> 12u32) & 15u32) % MFW_LEG_STYLE_COUNT
+    let backgear_id: u32 = ((preset_or_custom_id >> 16u32) & 7u32) % MFW_BACKGEAR_COUNT
+    let held_id: u32 = ((preset_or_custom_id >> 19u32) & 7u32) % MFW_HELD_COUNT
+    let skin_tone: u32 = ((preset_or_custom_id >> 22u32) & 3u32) % MFW_SKIN_TONE_COUNT
+    let torso_col: u32 = mfw_torso_default_rgb(torso_id)
+    let hg: MfwAttachGeom = mfw_headgear_geom(headgear_id)
+    let bg: MfwAttachGeom = mfw_backgear_geom(backgear_id)
+    let hd: MfwAttachGeom = mfw_held_geom(held_id)
+    MfwWardrobeSpec {
+        face_id,
+        torso_id,
+        headgear_id,
+        leg_style,
+        backgear_id,
+        held_id,
+        skin_tone,
+        skin_rgb: mfw_skin_tone_rgb(skin_tone),
+        torso_rgb: torso_col,
+        arms_rgb: torso_col,
+        legs_rgb: mfw_leg_style_rgb(leg_style),
+        headgear_rgb: hg.default_rgb,
+        backgear_rgb: bg.default_rgb,
+        held_rgb: hd.default_rgb,
+    }
+}
+
+pub fn mfw_preset_spec_impl(preset_or_custom_id: u32, mut out_spec: [u32]) -> u32 {
+    if out_spec.len() < 14u64 { return 0u32 }
+    let s: MfwWardrobeSpec = mfw_resolve_wardrobe_impl(preset_or_custom_id)
+    out_spec[0u64] = s.face_id
+    out_spec[1u64] = s.torso_id
+    out_spec[2u64] = s.headgear_id
+    out_spec[3u64] = s.leg_style
+    out_spec[4u64] = s.backgear_id
+    out_spec[5u64] = s.held_id
+    out_spec[6u64] = s.skin_rgb
+    out_spec[7u64] = s.torso_rgb
+    out_spec[8u64] = s.arms_rgb
+    out_spec[9u64] = s.legs_rgb
+    out_spec[10u64] = s.headgear_rgb
+    out_spec[11u64] = s.backgear_rgb
+    out_spec[12u64] = s.held_rgb
+    out_spec[13u64] = s.skin_tone
+    14u32
+}
+
+// ----------------------------------------------------------------------------
+// 4. Pure-Blood Procedural 64x64 RGBA8 Pad-Print Texture Engine
+// ----------------------------------------------------------------------------
+
+@inline(always)
+priv fn mfw_rgb_r(rgb: u32) -> f64 { ((rgb >> 16u32) & 255u32).to_f64() }
+
+@inline(always)
+priv fn mfw_rgb_g(rgb: u32) -> f64 { ((rgb >> 8u32) & 255u32).to_f64() }
+
+@inline(always)
+priv fn mfw_rgb_b(rgb: u32) -> f64 { (rgb & 255u32).to_f64() }
+
+@inline(always)
+priv fn mfw_u8_clamp(v: f64) -> u8 {
+    let c: f64 = mfw_clamp(v + 0.5, 0.0, 255.0)
+    c.to_i32().to_u8()
+}
+
+@inline(always)
+priv fn mfw_cov(sd: f64) -> f64 {
+    mfw_clamp(0.5 - sd * 1.15, 0.0, 1.0)
+}
+
+@inline(always)
+priv fn mfw_paint_over(
+    mut r: f64,
+    mut g: f64,
+    mut b: f64,
+    rgb: u32,
+    alpha: f64,
+) {
+    let a: f64 = mfw_clamp(alpha, 0.0, 1.0)
+    if a <= 0.0 { return }
+    let inv: f64 = 1.0 - a
+    r = r * inv + mfw_rgb_r(rgb) * a
+    g = g * inv + mfw_rgb_g(rgb) * a
+    b = b * inv + mfw_rgb_b(rgb) * a
+}
+
+@inline(always)
+priv fn mfw_paint_sd(
+    mut r: f64,
+    mut g: f64,
+    mut b: f64,
+    sd: f64,
+    rgb: u32,
+    opacity: f64,
+) {
+    let c: f64 = mfw_cov(sd) * opacity
+    if c > 0.001 {
+        mfw_paint_over(mut r, mut g, mut b, rgb, c)
+    }
+}
+
+priv fn mfw_eval_face_pixel(face_id: u32, skin_rgb: u32, px: f64, py: f64) -> u32 {
+    // Subtle authentic cylindrical LEGO ABS vertical sheen (bright upper cheek, gentle chin curve)
+    let sheen: f64 = 1.0 + 0.03 * (1.0 - mfw_abs(py - 28.0) / 36.0) - 0.04 * (mfw_abs(px - 32.0) / 34.0)
+    let r: f64 = mfw_rgb_r(skin_rgb) * sheen
+    let g: f64 = mfw_rgb_g(skin_rgb) * sheen
+    let b: f64 = mfw_rgb_b(skin_rgb) * sheen
+
+    let fid: u32 = face_id % MFW_FACE_COUNT
+    let ink: u32 = 0x14171Cu32
+    let white: u32 = 0xFFFFFFu32
+    let brown: u32 = 0x5A3519u32
+    let gold: u32 = 0xF2C22Eu32
+
+    if fid == MFW_FACE_CLASSIC_GRIN {
+        // 0: Classic iconic LEGO grin: crisp black vertical-oval eyes + white glints + curved smile
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 23.0, 27.0, 2.7, 3.6), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 41.0, 27.0, 2.7, 3.6), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 22.1, 25.4, 1.15), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 40.1, 25.4, 1.15), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_arc_smile(px, py, 32.0, 31.5, 11.5, 8.8, 1.25), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 22.5, 38.2, 24.0, 39.2, 0.7), ink, 0.8)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 41.5, 38.2, 40.0, 39.2, 0.7), ink, 0.8)
+    } else if fid == MFW_FACE_AVIATOR_SMIRK {
+        // 1: Cool Aviator Sunglasses + confident smirk
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 18.0, 19.5, 27.5, 18.5, 1.1), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 36.5, 18.5, 46.0, 19.5, 1.1), ink, 1.0)
+        // Metallic silver frame + double bridge
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 23.0, 27.5, 7.6, 5.4, 3.2), 0xC8D0D8u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 41.0, 27.5, 7.6, 5.4, 3.2), 0xC8D0D8u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 29.0, 24.0, 35.0, 24.0, 0.9), 0xC8D0D8u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 30.0, 26.2, 34.0, 26.2, 0.7), 0xC8D0D8u32, 1.0)
+        // Dark reflective lenses + crisp diagonal sky reflection streak
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 23.0, 27.7, 6.4, 4.3, 2.6), 0x16222Eu32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 41.0, 27.7, 6.4, 4.3, 2.6), 0x16222Eu32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 19.0, 29.5, 24.5, 24.8, 1.0), 0x7CE4FFu32, 0.75)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 37.0, 29.5, 42.5, 24.8, 1.0), 0x7CE4FFu32, 0.75)
+        // Asymmetric cool smirk
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 26.5, 42.2, 35.5, 41.2, 1.15), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 35.5, 41.2, 41.5, 38.2, 1.15), ink, 1.0)
+    } else if fid == MFW_FACE_KNIGHT_BEARD {
+        // 2: Determined Knight w/ sculpted beard & furrowed brows
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 23.5, 26.5, 2.6, 3.2), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 40.5, 26.5, 2.6, 3.2), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 22.8, 25.3, 1.0), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 39.8, 25.3, 1.0), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 18.0, 20.0, 28.0, 22.6, 1.45), brown, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 46.0, 20.0, 36.0, 22.6, 1.45), brown, 1.0)
+        // Full beard wrap + moustache + heroic mouth opening
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 45.5, 16.5, 9.0, 6.5), brown, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 17.5, 36.5, 18.5, 45.0, 2.6), brown, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 46.5, 36.5, 45.5, 45.0, 2.6), brown, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 41.2, 7.5, 2.4, 1.8), skin_rgb, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 22.0, 38.0, 31.0, 36.4, 1.9), brown, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 42.0, 38.0, 33.0, 36.4, 1.9), brown, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 26.8, 41.5, 37.2, 41.2, 1.0), ink, 1.0)
+    } else if fid == MFW_FACE_MOUSTACHE_GOGGLES {
+        // 3: Builder/Firefighter Moustache + Clear Safety Goggles
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 26.5, 24.0, 2.4, 1.0), 0x2B3038u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 26.8, 17.5, 6.4, 3.6), 0xB8C2CCu32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 26.8, 15.6, 4.9, 2.8), 0xC6ECFFu32, 0.55)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 24.0, 26.8, 2.4, 3.0), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 40.0, 26.8, 2.4, 3.0), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 23.2, 25.6, 0.95), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 39.2, 25.6, 0.95), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 19.5, 29.0, 25.0, 24.0, 0.9), white, 0.7)
+        // Bushy chevron moustache + warm smile
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 21.5, 39.5, 31.5, 36.2, 2.4), brown, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 42.5, 39.5, 32.5, 36.2, 2.4), brown, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_arc_smile(px, py, 32.0, 35.0, 10.0, 6.2, 1.1), ink, 1.0)
+    } else if fid == MFW_FACE_PIRATE_EYEPATCH {
+        // 4: Pirate Eyepatch + diagonal scar + rugged stubble beard + gold tooth grin
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 12.0, 14.0, 52.0, 34.0, 1.4), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 23.5, 26.8, 5.4, 5.0, 2.6), ink, 1.0)
+        // Exposed fierce right eye + crimson cheek scar
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 40.5, 26.8, 2.6, 3.2), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 39.8, 25.6, 1.0), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 36.0, 21.5, 45.5, 19.5, 1.4), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 43.0, 31.0, 48.0, 37.5, 0.9), 0xB82020u32, 0.95)
+        // Stubble chin & toothy rogue grin with gold tooth
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 47.0, 13.5, 6.5, 4.5), 0x302620u32, 0.85)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 40.8, 8.8, 2.8, 1.6), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 40.6, 7.6, 1.6, 0.9), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 35.5, 40.6, 1.4, 1.5, 0.3), gold, 1.0)
+    } else if fid == MFW_FACE_CYBERPUNK_HUD {
+        // 5: Cyberpunk Glowing Cyan HUD Visor + magenta reticle + cheek cyberline
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 26.5, 22.0, 6.4, 2.4), 0x181C24u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 26.5, 19.6, 4.4, 1.6), 0x00E5FFu32, 0.95)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 14.0, 25.0, 50.0, 25.0, 0.65), 0xB8FFFFu32, 0.9)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 41.0, 26.5, 2.4), 0xFF1E8Au32, 0.85)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 41.0, 26.5, 1.1), white, 1.0)
+        // Cybernetic cheek trace & confident smirk
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 15.0, 35.0, 22.0, 38.5, 0.8), 0x00C8E0u32, 0.9)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 25.5, 41.5, 38.5, 39.8, 1.15), ink, 1.0)
+    } else if fid == MFW_FACE_CHEF_MOUSTACHE {
+        // 6: Rosy Chef Moustache + rosy cheeks + joyful grin
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 19.0, 35.5, 3.8, 2.5), 0xF28484u32, 0.65)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 45.0, 35.5, 3.8, 2.5), 0xF28484u32, 0.65)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 23.5, 26.0, 2.6, 3.4), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 40.5, 26.0, 2.6, 3.4), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 22.7, 24.7, 1.1), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 39.7, 24.7, 1.1), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 19.0, 19.5, 27.5, 18.8, 1.1), brown, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 36.5, 18.8, 45.0, 19.5, 1.1), brown, 1.0)
+        // Grand curled French chef handlebar moustache
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 26.0, 37.0, 6.2, 2.4), brown, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 38.0, 37.0, 6.2, 2.4), brown, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 19.5, 35.4, 2.0), brown, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 44.5, 35.4, 2.0), brown, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_arc_smile(px, py, 32.0, 35.5, 9.8, 6.5, 1.2), ink, 1.0)
+    } else if fid == MFW_FACE_GLASSES_SMILE {
+        // 7: Scholar Round Glasses + friendly broad smile
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 18.5, 18.5, 27.0, 17.5, 0.95), brown, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 37.0, 17.5, 45.5, 18.5, 0.95), brown, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 23.0, 27.5, 6.8), 0x2A221Cu32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 41.0, 27.5, 6.8), 0x2A221Cu32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 23.0, 27.5, 5.2), skin_rgb, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 41.0, 27.5, 5.2), skin_rgb, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 23.0, 27.5, 5.0), 0xE0F6FFu32, 0.30)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 41.0, 27.5, 5.0), 0xE0F6FFu32, 0.30)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 29.0, 27.0, 35.0, 27.0, 1.0), 0x2A221Cu32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 23.0, 27.5, 2.3, 3.0), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 41.0, 27.5, 2.3, 3.0), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 22.2, 26.2, 0.95), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 40.2, 26.2, 0.95), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_arc_smile(px, py, 32.0, 33.5, 11.2, 8.2, 1.2), ink, 1.0)
+    } else if fid == MFW_FACE_NINJA_HEADBAND {
+        // 8: Fierce Ninja Headband + lower mask + intense narrowed eyes
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 9.5, 32.0, 11.5, 0.0), 0x1A222Au32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 16.0, 32.0, 3.2, 0.0), MFW_COL_BRIGHT_RED, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 16.0, 7.5, 2.4, 0.8), 0xC8D0D8u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 49.0, 32.0, 15.5, 0.0), 0x1A222Au32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 12.0, 40.0, 52.0, 44.5, 1.0), 0x2C3642u32, 1.0)
+        // Intense eyes with slanted fierce brows
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 23.5, 27.5, 2.8, 2.6), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 40.5, 27.5, 2.8, 2.6), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 22.8, 26.8, 1.0), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 39.8, 26.8, 1.0), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 17.5, 22.2, 28.5, 25.0, 1.4), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 46.5, 22.2, 35.5, 25.0, 1.4), ink, 1.0)
+    } else if fid == MFW_FACE_SCUBA_GOGGLES {
+        // 9: Scuba Dive Mask Goggles + Aqua Tint + Breathing Regulator
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 26.5, 25.0, 2.5, 0.8), 0x1B2228u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 26.5, 17.2, 7.6, 5.2), 0xF2C82Eu32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 26.5, 15.0, 5.8, 4.0), 0x1B2228u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 26.5, 13.6, 4.6, 3.2), 0x5EE0FFu32, 0.72)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 24.2, 26.5, 2.2, 2.7), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 39.8, 26.5, 2.2, 2.7), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 23.5, 25.4, 0.9), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 39.1, 25.4, 0.9), white, 1.0)
+        // Regulator mouthpiece & hoses
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 12.0, 46.0, 27.0, 43.0, 1.9), 0x1B2228u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 52.0, 46.0, 37.0, 43.0, 1.9), 0x1B2228u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 32.0, 43.0, 5.2), 0x1B2228u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 32.0, 43.0, 2.6), 0xF2C82Eu32, 1.0)
+    } else if fid == MFW_FACE_PILOT_VISOR {
+        // 10: Fighter Pilot Amber-Gold Visor + Boom Mic + Confident Grin
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 25.0, 21.5, 8.2, 4.4), 0x1E262Eu32, 1.0)
+        let visor_col: u32 = if py < 24.5 { 0xFFD966u32 } else { 0xD98A18u32 }
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 25.0, 19.2, 6.2, 3.4), visor_col, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 17.0, 22.0, 30.0, 20.5, 1.2), 0xFFF5CCu32, 0.8)
+        // Chinstrap + boom mic + grin
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 12.0, 36.0, 26.0, 43.5, 1.3), 0x222830u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 27.5, 44.0, 2.3), 0x222830u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_arc_smile(px, py, 32.5, 34.5, 10.0, 6.5, 1.1), ink, 1.0)
+    } else {
+        // 11: Royal Stoic — stately silver-gray brows, noble eyes, dignified stoic mouth & trim goatee
+        let silver: u32 = 0x8A929Au32
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 18.0, 20.5, 27.8, 19.8, 1.35), silver, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 36.2, 19.8, 46.0, 20.5, 1.35), silver, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 23.5, 27.0, 2.6, 3.3), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_ellipse(px, py, 40.5, 27.0, 2.6, 3.3), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 22.8, 25.8, 1.05), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 39.8, 25.8, 1.05), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 25.5, 41.0, 38.5, 41.0, 1.15), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 27.5, 45.0, 36.5, 45.0, 32.0, 52.0), silver, 1.0)
+    }
+
+    let ur: u32 = mfw_u8_clamp(r).to_u32()
+    let ug: u32 = mfw_u8_clamp(g).to_u32()
+    let ub: u32 = mfw_u8_clamp(b).to_u32()
+    (ur << 16u32) | (ug << 8u32) | ub
+}
+
+pub fn mfw_render_face_rgba_impl(face_id: u32, skin_rgb: u32, mut out_rgba: [u8]) -> u32 {
+    if out_rgba.len() < MFW_TEX_BYTES.to_u64() { return 0u32 }
+    let base: u32 = if skin_rgb == 0u32 { MFW_COL_YELLOW } else { skin_rgb & 0x00FFFFFFu32 }
+    for y in 0i32..64i32 {
+        let py: f64 = y.to_f64() + 0.5
+        for x in 0i32..64i32 {
+            let px: f64 = x.to_f64() + 0.5
+            let col: u32 = mfw_eval_face_pixel(face_id, base, px, py)
+            let idx: u64 = ((y * 64i32 + x) * 4i32).to_u64()
+            out_rgba[idx] = ((col >> 16u32) & 255u32).to_u8()
+            out_rgba[idx + 1u64] = ((col >> 8u32) & 255u32).to_u8()
+            out_rgba[idx + 2u64] = (col & 255u32).to_u8()
+            out_rgba[idx + 3u64] = 255u8
+        }
+    }
+    MFW_TEX_BYTES
+}
+
+priv fn mfw_eval_torso_pixel(torso_id: u32, base_rgb: u32, px: f64, py: f64) -> u32 {
+    let tid: u32 = torso_id % MFW_TORSO_COUNT
+    let sheen: f64 = 1.0 + 0.025 * (1.0 - py / 64.0)
+    let r: f64 = mfw_rgb_r(base_rgb) * sheen
+    let g: f64 = mfw_rgb_g(base_rgb) * sheen
+    let b: f64 = mfw_rgb_b(base_rgb) * sheen
+
+    let ink: u32 = 0x161B22u32
+    let white: u32 = 0xF8F8FAu32
+    let gold: u32 = 0xF2C22Eu32
+    let silver: u32 = 0xC6CCD4u32
+
+    if tid == MFW_TORSO_OVERALLS {
+        // 0: Blue Overalls + Chest Pocket + Silver Wrench + Utility Belt
+        let denim: u32 = 0x0E52B8u32
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 23.0, 2.0, 41.0, 2.0, 32.0, 12.0), MFW_COL_YELLOW, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 42.0, 20.0, 20.0, 2.0), denim, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 19.5, 16.0, 3.8, 16.0, 0.5), denim, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 44.5, 16.0, 3.8, 16.0, 0.5), denim, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 19.5, 25.0, 2.0), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 44.5, 25.0, 2.0), gold, 1.0)
+        // Diagonal silver wrench peeking out of central chest pocket
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 30.0, 34.0, 40.0, 19.0, 2.0), silver, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 40.5, 18.2, 3.2), silver, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 36.5, 9.5, 7.5, 1.5), 0x0A3E92u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 36.5, 8.2, 6.2, 1.0), denim, 1.0)
+        // Brown tool belt + silver buckle
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 56.0, 28.0, 4.2, 0.5), 0x5A3316u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 56.0, 5.2, 3.6, 0.8), silver, 1.0)
+    } else if tid == MFW_TORSO_CLASSIC_SPACE {
+        // 1: Iconic Classic Space Golden Planet + Sweeping Orbit + Red/White Spaceship!
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 31.0, 32.0, 11.5), gold, 1.0)
+        // Diagonal tilted orbital ring swoosh
+        let ox: f64 = (px - 32.0) * 0.86 - (py - 32.0) * 0.51
+        let oy: f64 = (px - 32.0) * 0.51 + (py - 32.0) * 0.86
+        let ring_d: f64 = mfw_abs(mfw_sd_ellipse(ox, oy, 0.0, 0.0, 21.0, 6.2)) - 1.7
+        mfw_paint_sd(mut r, mut g, mut b, ring_d, gold, 1.0)
+        // Classic Red/White Delta Spaceship climbing top-right!
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 35.0, 22.0, 50.0, 14.0, 41.0, 29.0), MFW_COL_BRIGHT_RED, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 38.0, 22.5, 48.0, 16.0, 41.5, 26.5), white, 1.0)
+        // Subtle suit seams
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 58.0, 28.0, 2.0, 0.4), 0x003B8Au32, 1.0)
+    } else if tid == MFW_TORSO_KNIGHT_CHAINMAIL {
+        // 2: Knight Lion-Crest Chainmail Breastplate
+        // Fine metallic chainmail cross-hatch
+        let gx: i32 = (px.to_i32() / 4i32)
+        let gy: i32 = (py.to_i32() / 4i32)
+        if ((gx + gy) & 1i32) == 0i32 {
+            mfw_paint_over(mut r, mut g, mut b, silver, 0.28)
+        }
+        // Royal Blue heraldic tabard shield + Gold Crowned Lion Emblem
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 30.0, 18.0, 22.0, 3.0), MFW_COL_DARK_BLUE, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 30.0, 16.2, 20.2, 2.4), 0x164488u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 22.0, 20.0, 42.0, 20.0, 32.0, 42.0), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 24.0, 14.0, 28.0, 20.0, 22.0, 20.0), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 32.0, 12.0, 36.0, 20.0, 28.0, 20.0), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 40.0, 14.0, 42.0, 20.0, 36.0, 20.0), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 32.0, 29.0, 4.2), MFW_COL_BRIGHT_RED, 1.0)
+        // Studded knight leather belt
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 56.0, 28.0, 4.5, 0.5), 0x3A2210u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 56.0, 5.5, 3.8, 0.8), gold, 1.0)
+    } else if tid == MFW_TORSO_FLIGHT_JACKET {
+        // 3: Leather Flight Jacket + Shearling Collar + Gold Wings Badge
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 9.0, 15.0, 6.5, 4.0), MFW_COL_TAN, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 24.0, 3.0, 40.0, 3.0, 32.0, 15.0), 0xE6E0D0u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 32.0, 15.0, 32.0, 58.0, 1.2), silver, 1.0)
+        // Gold Pilot Wings badge on left chest + orange squadron patch on right
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 14.0, 22.0, 28.0, 25.0, 16.0, 27.5), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 21.0, 24.5, 2.2), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 44.0, 24.5, 4.5), MFW_COL_ORANGE, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_star5(px, py, 44.0, 24.5, 3.4, 1.4), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 19.0, 43.0, 6.0, 5.5, 1.0), 0x2A1708u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 45.0, 43.0, 6.0, 5.5, 1.0), 0x2A1708u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 57.0, 28.0, 3.8, 0.4), 0x241406u32, 1.0)
+    } else if tid == MFW_TORSO_FIREFIGHTER_COAT {
+        // 4: Reflective-Stripe Firefighter Turnout Coat
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 32.0, 30.0, 4.6, 0.0), MFW_COL_NEON_LIME, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 32.0, 30.0, 2.0, 0.0), silver, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 52.0, 30.0, 4.6, 0.0), MFW_COL_NEON_LIME, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 52.0, 30.0, 2.0, 0.0), silver, 1.0)
+        // Diagonal radio strap + metal clasps + red/gold fire badge
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 12.0, 6.0, 50.0, 56.0, 2.2), 0x363D48u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 20.0, 3.2, 1.6, 0.5), silver, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 42.0, 3.2, 1.6, 0.5), silver, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 44.0, 19.0, 5.0), MFW_COL_BRIGHT_RED, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_star5(px, py, 44.0, 19.0, 3.8, 1.8), gold, 1.0)
+    } else if tid == MFW_TORSO_POLICE_UNIFORM {
+        // 5: Police Uniform + Gold 5-Point Star Badge + Tie
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 22.0, 2.0, 42.0, 2.0, 32.0, 14.0), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 29.0, 11.0, 35.0, 11.0, 32.0, 46.0), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 11.0, 2.8, 2.4, 0.6), ink, 1.0)
+        // Gleaming 5-point gold star badge + silver name bar + breast pockets
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_star5(px, py, 20.0, 22.0, 6.2, 2.8), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 44.0, 22.0, 6.2, 2.0, 0.4), silver, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 20.0, 35.0, 6.4, 5.0, 0.8), 0x062244u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 44.0, 35.0, 6.4, 5.0, 0.8), 0x062244u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 56.0, 28.0, 4.4, 0.4), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 56.0, 5.0, 3.4, 0.6), silver, 1.0)
+    } else if tid == MFW_TORSO_NINJA_GI {
+        // 6: Armored Ninja / Samurai Gi + Crimson Lapel + Gold Mon Crest + Obi Sash
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 16.0, 4.0, 40.0, 46.0, 3.2), MFW_COL_BRIGHT_RED, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 48.0, 4.0, 24.0, 46.0, 3.2), MFW_COL_BRIGHT_RED, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 18.0, 4.0, 42.0, 46.0, 1.0), gold, 1.0)
+        // Gold circular dragon/clan mon on chest + crimson obi sash
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 20.0, 26.0, 4.8), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 20.0, 26.0, 2.4), MFW_COL_BLACK, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 52.0, 28.0, 5.5, 0.5), MFW_COL_BRIGHT_RED, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 52.0, 28.0, 1.4, 0.2), gold, 1.0)
+    } else if tid == MFW_TORSO_CYBERPUNK_CIRCUIT {
+        // 7: Cyberpunk Neon Circuit Jacket (Electric Cyan + Hot Magenta traces)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 12.0, 12.0, 24.0, 24.0, 1.3), MFW_COL_CYAN_GLOW, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 52.0, 12.0, 40.0, 24.0, 1.3), MFW_COL_CYAN_GLOW, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 24.0, 24.0, 24.0, 52.0, 1.2), MFW_COL_CYAN_GLOW, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 40.0, 24.0, 40.0, 52.0, 1.2), MFW_COL_CYAN_GLOW, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 14.0, 42.0, 24.0, 42.0, 1.1), MFW_COL_MAGENTA_GLOW, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 40.0, 42.0, 50.0, 42.0, 1.1), MFW_COL_MAGENTA_GLOW, 1.0)
+        // Central holographic cyber core diamond
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 28.0, 6.5, 6.5, 1.5), MFW_COL_MAGENTA_GLOW, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 32.0, 28.0, 3.6), MFW_COL_CYAN_GLOW, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 32.0, 28.0, 1.5), white, 1.0)
+    } else if tid == MFW_TORSO_PIRATE_COAT {
+        // 8: Striped Pirate Vest + Red Captain's Coat + 6 Gold Buttons + Baldric
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 30.0, 11.0, 26.0, 1.0), white, 1.0)
+        let stripe_i: i32 = (py.to_i32() / 6i32) & 1i32
+        if stripe_i == 0i32 && mfw_abs(px - 32.0) < 11.0 && py < 54.0 {
+            mfw_paint_over(mut r, mut g, mut b, ink, 0.92)
+        }
+        // Gold coat lapels & 6 gleaming brass buttons
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 20.5, 4.0, 20.5, 56.0, 1.6), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 43.5, 4.0, 43.5, 56.0, 1.6), gold, 1.0)
+        for bi in 0i32..3i32 {
+            let by: f64 = 16.0 + bi.to_f64() * 14.0
+            mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 14.5, by, 2.2), gold, 1.0)
+            mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 49.5, by, 2.2), gold, 1.0)
+        }
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 10.0, 10.0, 52.0, 52.0, 2.8), 0x4A2B10u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 32.0, 4.4, 4.4, 0.8), gold, 1.0)
+    } else if tid == MFW_TORSO_CHEF_COAT {
+        // 9: White Chef Double-Breasted Coat + Crimson Neckerchief + 8 Buttons
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 22.0, 10.0, 22.0, 58.0, 0.9), 0xB8C0C8u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 42.0, 10.0, 42.0, 58.0, 0.9), 0xB8C0C8u32, 1.0)
+        for bi in 0i32..4i32 {
+            let by: f64 = 19.0 + bi.to_f64() * 10.0
+            mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 25.0, by, 1.8), ink, 1.0)
+            mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 39.0, by, 1.8), ink, 1.0)
+        }
+        // Bright red chef neckerchief knotted cleanly at collar
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 16.0, 3.0, 48.0, 3.0, 32.0, 18.0), MFW_COL_BRIGHT_RED, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 32.0, 13.0, 3.4), 0x9E1008u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 57.5, 28.0, 2.4, 0.4), ink, 1.0)
+    } else if tid == MFW_TORSO_RACING_SUIT {
+        // 10: Checkered Motorsport Racing Suit + Red Speed Chevrons
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 6.0, 6.0, 24.0, 6.0, 6.0, 32.0), MFW_COL_BRIGHT_RED, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 58.0, 6.0, 40.0, 6.0, 58.0, 32.0), MFW_COL_BRIGHT_RED, 1.0)
+        // Diagonal black-and-white checkered sash!
+        let band_d: f64 = mfw_abs((py - 50.0) + (px - 10.0) * 0.72)
+        if band_d < 8.5 {
+            let cx: i32 = (px.to_i32() / 5i32)
+            let cy: i32 = (py.to_i32() / 5i32)
+            let chk: u32 = if ((cx + cy) & 1i32) == 0i32 { ink } else { white }
+            mfw_paint_over(mut r, mut g, mut b, chk, 1.0)
+        }
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 44.0, 44.0, 7.0, 5.5, 1.2), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 44.0, 40.5, 44.0, 47.5, 1.3), ink, 1.0)
+    } else if tid == MFW_TORSO_LAB_COAT {
+        // 11: Scientist / Architect White Lab Coat + Azure Shirt + Pocket Pens + ID Badge
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 20.0, 2.0, 44.0, 2.0, 32.0, 36.0), MFW_COL_MED_AZURE, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_tri(px, py, 29.5, 8.0, 34.5, 8.0, 32.0, 34.0), MFW_COL_DARK_BLUE, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 20.0, 2.0, 32.0, 36.0, 1.1), 0xB8C2CCu32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 44.0, 2.0, 32.0, 36.0, 1.1), 0xB8C2CCu32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 32.0, 36.0, 32.0, 62.0, 0.9), 0xB8C2CCu32, 1.0)
+        // Left chest pocket with 3 colorful drafting pens (red, blue, black)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 42.0, 18.0, 42.0, 26.0, 1.0), MFW_COL_BRIGHT_RED, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 45.0, 17.0, 45.0, 26.0, 1.0), MFW_COL_BRIGHT_BLUE, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 48.0, 18.5, 48.0, 26.0, 1.0), ink, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 45.0, 31.0, 6.2, 5.2, 0.8), 0xE2E8F0u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 19.0, 30.0, 5.0, 3.8, 0.6), MFW_COL_CYAN_GLOW, 1.0)
+    } else if tid == MFW_TORSO_ARCTIC_PARKA {
+        // 12: Orange Arctic Expedition Parka + Fluffy Tan Fur Collar + Dark Blue Yoke
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 11.0, 30.0, 10.0, 0.0), MFW_COL_DARK_BLUE, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 9.5, 17.0, 5.5, 4.5), MFW_COL_TAN, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 36.0, 3.4, 24.0, 0.5), MFW_COL_DARK_BLUE, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 45.0, 26.0, 5.2), MFW_COL_MED_AZURE, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_star5(px, py, 45.0, 26.0, 3.8, 1.5), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 55.0, 28.0, 3.8, 0.5), 0x1E2630u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 55.0, 4.8, 3.2, 0.6), silver, 1.0)
+    } else if tid == MFW_TORSO_VITRUVIAN_TOGA {
+        // 13: White & Gold Vitruvian Emperor Toga + Imperial Purple Clavus + Laurel Clasp
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 10.0, 6.0, 54.0, 52.0, 7.2), MFW_COL_PURPLE, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 10.0, 6.0, 54.0, 52.0, 2.2), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 8.0, 18.0, 46.0, 58.0, 1.2), 0xD8D0C0u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 18.0, 6.0, 56.0, 42.0, 1.2), 0xD8D0C0u32, 1.0)
+        // Golden Laurel Brooch at shoulder + gold waist sash
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 18.0, 15.0, 4.8), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 18.0, 15.0, 2.2), MFW_COL_PURPLE, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 55.0, 28.0, 3.6, 0.4), gold, 1.0)
+    } else if tid == MFW_TORSO_WETSUIT {
+        // 14: Yellow & Black Deep-Sea Wetsuit + Cyan Depth Gauge + Dive Flag
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 11.0, 32.0, 6.5, 28.0, 2.0), MFW_COL_YELLOW, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 53.0, 32.0, 6.5, 28.0, 2.0), MFW_COL_YELLOW, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 32.0, 6.0, 32.0, 58.0, 1.4), MFW_COL_YELLOW, 1.0)
+        // Diver down flag (red with white diagonal) + cyan depth gauge
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 22.0, 22.0, 5.5, 4.2, 0.5), MFW_COL_BRIGHT_RED, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 17.5, 18.5, 26.5, 25.5, 1.2), white, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 43.0, 23.0, 4.4), silver, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 43.0, 23.0, 3.0), MFW_COL_CYAN_GLOW, 1.0)
+    } else {
+        // 15: Harbor Captain Striped Breton Sweater + Gold Anchor Emblem
+        let st: i32 = (py.to_i32() / 7i32) & 1i32
+        if st == 1i32 {
+            mfw_paint_over(mut r, mut g, mut b, white, 0.96)
+        }
+        // Dark navy pea-coat collar + bold golden maritime anchor on chest
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 6.5, 28.0, 5.5, 0.0), MFW_COL_DARK_BLUE, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 32.0, 18.0, 32.0, 42.0, 2.0), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_seg(px, py, 25.0, 24.0, 39.0, 24.0, 1.6), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_arc_smile(px, py, 32.0, 32.0, 10.0, 9.2, 1.9), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_circle(px, py, 32.0, 17.5, 3.0), gold, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 56.5, 28.0, 3.6, 0.4), 0x4A2B10u32, 1.0)
+        mfw_paint_sd(mut r, mut g, mut b, mfw_sd_rbox(px, py, 32.0, 56.5, 4.8, 3.0, 0.5), gold, 1.0)
+    }
+
+    let ur: u32 = mfw_u8_clamp(r).to_u32()
+    let ug: u32 = mfw_u8_clamp(g).to_u32()
+    let ub: u32 = mfw_u8_clamp(b).to_u32()
+    (ur << 16u32) | (ug << 8u32) | ub
+}
+
+pub fn mfw_render_torso_rgba_impl(torso_id: u32, base_rgb: u32, mut out_rgba: [u8]) -> u32 {
+    if out_rgba.len() < MFW_TEX_BYTES.to_u64() { return 0u32 }
+    let base: u32 = if base_rgb == 0u32 {
+        mfw_torso_default_rgb(torso_id)
+    } else {
+        base_rgb & 0x00FFFFFFu32
+    }
+    for y in 0i32..64i32 {
+        let py: f64 = y.to_f64() + 0.5
+        for x in 0i32..64i32 {
+            let px: f64 = x.to_f64() + 0.5
+            let col: u32 = mfw_eval_torso_pixel(torso_id, base, px, py)
+            let idx: u64 = ((y * 64i32 + x) * 4i32).to_u64()
+            out_rgba[idx] = ((col >> 16u32) & 255u32).to_u8()
+            out_rgba[idx + 1u64] = ((col >> 8u32) & 255u32).to_u8()
+            out_rgba[idx + 2u64] = (col & 255u32).to_u8()
+            out_rgba[idx + 3u64] = 255u8
+        }
+    }
+    MFW_TEX_BYTES
+}
+
+/// Deterministic 32-bit FNV-1a checksum over an RGBA8 pixel buffer (for texture cache keys & tests).
+@overflow(wrap)
+pub fn mfw_rgba_fnv1a_impl(rgba: [u8]) -> u32 {
+    let h: u32 = 2166136261u32
+    let n: i32 = rgba.len().to_i32()
+    for i in 0i32..n {
+        h = (h ^ rgba[i.to_u64()].to_u32()) * 16777619u32
+    }
+    h
+}
+
+// ----------------------------------------------------------------------------
+// 5. Zero-Special-Handling 12-Part Rigid LEGO Brick Stream Emitter
+// ----------------------------------------------------------------------------
+//
+// Record layout (`MFW_PART_STRIDE = 16` f64s per brick part, `12` parts = `192` f64s):
+//   [0..2]  pos (x, y, z) in stud units (1.0 stud = 8.0 mm; standing soles at py,
+//           top of 4.800 mm hollow head stud at py + 5.000 = 40.000 mm = 100 LDU!)
+//   [3..6]  quat (x, y, z, w) unit quaternion
+//   [7..9]  half_extents (hx, hy, hz) in stud units (0,0,0 for inactive optional slots)
+//   [10]    shape_id (`gpu_blood` BrickMeshPack ID 0..11)
+//   [11]    color_rgb (packed 24-bit 0xRRGGBB authentic LEGO ABS color)
+//   [12]    tex_id (0 = solid ABS, 1..12 = face, 101..116 = torso, 201..210 = legs)
+//   [13]    clutch_force (Newtons; headgear 1.8 N -> 0.0 N when hat_popped != 0!)
+//   [14]    ldraw_id (exact LDraw design number: 3815, 3817, 3816, 973, 3819, 3818, 3820, 3626, ...)
+//   [15]    part_flags (bitmask: ACTIVE, BOTTOM_ANTISTUD, REAR_ANTISTUD, TOP_STUD, BAR_CLIP, DETACHED, METALLIC, EMISSIVE)
+
+priv fn mfw_write_part(
+    mut out_parts: [f64],
+    slot: u32,
+    root_pos: MfwVec3,
+    root_quat: MfwQuat,
+    local_pos: MfwVec3,
+    local_quat: MfwQuat,
+    hx: f64,
+    hy: f64,
+    hz: f64,
+    shape_id: u32,
+    color_rgb: u32,
+    tex_id: u32,
+    clutch_force: f64,
+    ldraw_id: u32,
+    part_flags: u32,
+) {
+    let wp: MfwVec3 = mfw_v3_add(root_pos, mfw_q_rot(root_quat, local_pos))
+    let wq: MfwQuat = mfw_q_norm(mfw_q_mul(root_quat, local_quat))
+    let o: u64 = (slot * MFW_PART_STRIDE).to_u64()
+    out_parts[o + 0u64] = wp.x
+    out_parts[o + 1u64] = wp.y
+    out_parts[o + 2u64] = wp.z
+    out_parts[o + 3u64] = wq.x
+    out_parts[o + 4u64] = wq.y
+    out_parts[o + 5u64] = wq.z
+    out_parts[o + 6u64] = wq.w
+    out_parts[o + 7u64] = hx
+    out_parts[o + 8u64] = hy
+    out_parts[o + 9u64] = hz
+    out_parts[o + 10u64] = shape_id.to_f64()
+    out_parts[o + 11u64] = (color_rgb & 0x00FFFFFFu32).to_f64()
+    out_parts[o + 12u64] = tex_id.to_f64()
+    out_parts[o + 13u64] = clutch_force
+    out_parts[o + 14u64] = ldraw_id.to_f64()
+    out_parts[o + 15u64] = part_flags.to_f64()
+}
+
+pub fn mfw_emit_brick_parts_impl(
+    preset_or_custom_id: u32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    yaw: f64,
+    walk_phase: f64,
+    arm_raise: f64,
+    sitting: u32,
+    hat_popped: u32,
+    mut out_parts: [f64],
+) -> u32 {
+    if out_parts.len() < MFW_PART_BUF_LEN.to_u64() { return 0u32 }
+
+    let spec: MfwWardrobeSpec = mfw_resolve_wardrobe_impl(preset_or_custom_id)
+    let cpx: f64 = mfw_clean(px)
+    let cpy: f64 = mfw_clean(py)
+    let cpz: f64 = mfw_clean(pz)
+    let cyaw: f64 = mfw_clean(yaw)
+    let cphase: f64 = mfw_clean(walk_phase)
+    let craise: f64 = mfw_clamp(mfw_clean(arm_raise), -1.0, 2.5)
+    let is_sit: bool = sitting != 0u32
+    let is_hat_pop: bool = hat_popped != 0u32
+
+    let root_pos: MfwVec3 = mfw_v3(cpx, cpy, cpz)
+    let root_quat: MfwQuat = mfw_q_norm(mfw_q_axis_y(cyaw))
+
+    // Stride kinematics: real adult LEGO leg hinge limits [-75 deg, +95 deg]
+    // Anatomical positive flexion = forward (+Z), mapped to X-rotation `rx = -rad`.
+    let sin_w: f64 = std.f64.sin(cphase)
+    let walk_mag: f64 = if mfw_abs(cphase) > 1.0e-6 { 1.0 } else { 0.0 }
+    let bob_studs: f64 = if is_sit { 0.0 } else { mfw_abs(sin_w) * 0.075 * walk_mag }
+    let sit_drop_studs: f64 = if is_sit { -1.000 } else { 0.0 }
+    let base_y: f64 = sit_drop_studs + bob_studs
+
+    let l_leg_flex_deg: f64 = if is_sit {
+        90.0
+    } else {
+        mfw_clamp(sin_w * 48.0 * walk_mag, MFW_LEG_MIN_DEG, MFW_LEG_MAX_DEG)
+    }
+    let r_leg_flex_deg: f64 = if is_sit {
+        90.0
+    } else {
+        mfw_clamp(-sin_w * 48.0 * walk_mag, MFW_LEG_MIN_DEG, MFW_LEG_MAX_DEG)
+    }
+    let l_leg_q: MfwQuat = mfw_q_axis_x(-mfw_deg2rad(l_leg_flex_deg))
+    let r_leg_q: MfwQuat = mfw_q_axis_x(-mfw_deg2rad(r_leg_flex_deg))
+
+    let torso_lean: f64 = if is_sit { 0.04 } else { 0.06 * walk_mag }
+    let torso_twist: f64 = if is_sit { 0.0 } else { sin_w * 0.09 * walk_mag }
+    let torso_q: MfwQuat = mfw_q_norm(mfw_q_mul(mfw_q_axis_y(torso_twist), mfw_q_axis_x(torso_lean)))
+
+    // Arm articulation (right arm raises with `arm_raise`; both arms lift on heroic jump `arm_raise > 1.0`)
+    let r_arm_extra_deg: f64 = craise * 92.0
+    let l_arm_extra_deg: f64 = if craise > 1.0 { (craise - 1.0) * 135.0 } else { 0.0 }
+    let l_arm_flex_deg: f64 = if is_sit {
+        56.0 + l_arm_extra_deg
+    } else {
+        mfw_clamp(-sin_w * 40.0 * walk_mag + l_arm_extra_deg, -65.0, 165.0)
+    }
+    let r_arm_flex_deg: f64 = if is_sit {
+        56.0 + r_arm_extra_deg * 0.6
+    } else {
+        mfw_clamp(sin_w * 40.0 * walk_mag + r_arm_extra_deg, -65.0, 165.0)
+    }
+    let arm_out_roll: f64 = if is_sit { 0.08 } else { 0.14 }
+
+    // Exact 1:1 Official LDraw Adult Minifigure Coordinates (in studs; 1 stud = 8.000 mm = 20 LDU):
+    //   Sole: y = 0.000 | Legs (3816/3817): 7.6 x 14.2 x 8.0 mm each (3.2 mm 1-plate foot toe), hip pivot y = 1.475 (11.8 mm)
+    //   Hips (3815): 15.8 x 4.6 x 7.8 mm w/ 0.6 mm center divider (y in [12.6..17.2 mm] -> center y = 1.8625 studs)
+    //   Torso (973): waist 15.8 -> shoulder 12.4 x 12.8 mm tall x 7.8 mm deep (y in [17.2..30.0 mm] -> center y = 2.950 studs)
+    //   Arms (3818/3819): rounded shoulder + 28.0 deg forward-bent elbow + wrist cuff
+    //   Hands (3820): flat-sided extruded C-claw (3.18 mm ID, 5.30 mm OD, 4.20 mm flat width, 15.0 deg forward tilt!)
+    //   Head (3626c): 10.0 mm OD x 8.5 mm tall cylinder [29.8..38.3 mm] + 4.800 x 1.700 mm hollow top stud [38.3..40.0 mm]
+    //                 -> Exact 40.000 mm (100.0 LDU = 5.000 studs) total height without hat!
+
+    let leg_tex: u32 = MFW_TEX_LEG_BASE + (spec.leg_style % MFW_LEG_STYLE_COUNT)
+    let torso_tex: u32 = MFW_TEX_TORSO_BASE + (spec.torso_id % MFW_TORSO_COUNT)
+    let face_tex: u32 = MFW_TEX_FACE_BASE + (spec.face_id % MFW_FACE_COUNT)
+
+    // 0: 3815.dat Pelvis / Hips (15.8 x 4.6 x 7.8 mm w/ 0.6 mm center leg divider; seat clutch 2.2 N!)
+    let pelvis_flags: u32 = MFW_FLAG_ACTIVE | MFW_FLAG_BOTTOM_ANTISTUD | MFW_FLAG_REAR_ANTISTUD
+    mfw_write_part(
+        mut out_parts, MFW_SLOT_PELVIS, root_pos, root_quat,
+        mfw_v3(0.0, base_y + 1.8625, 0.0), mfw_q_id(),
+        0.9875, 0.2875, 0.4875,
+        MFW_SHAPE_BRICK_1X2, spec.legs_rgb, leg_tex,
+        MFW_CLUTCH_PELVIS_SEAT_N, MFW_LDRAW_PELVIS, pelvis_flags,
+    )
+
+    // 1: 3817.dat Left Adult Leg (7.6 x 14.2 x 8.0 mm, 3.2 mm 1-plate foot toe; sole = 0.000 mm!)
+    let l_hip: MfwVec3 = mfw_v3(0.5125, base_y + 1.475, 0.0)
+    let l_leg_pos: MfwVec3 = mfw_v3_add(l_hip, mfw_q_rot(l_leg_q, mfw_v3(0.0, -0.5875, 0.0)))
+    let leg_flags: u32 = MFW_FLAG_ACTIVE | MFW_FLAG_BOTTOM_ANTISTUD | MFW_FLAG_REAR_ANTISTUD
+    mfw_write_part(
+        mut out_parts, MFW_SLOT_LEG_L, root_pos, root_quat,
+        l_leg_pos, l_leg_q,
+        0.4750, 0.8875, 0.5000,
+        MFW_SHAPE_BRICK_1X2, spec.legs_rgb, leg_tex,
+        MFW_CLUTCH_FOOT_N, MFW_LDRAW_LEG_L, leg_flags,
+    )
+
+    // 2: 3816.dat Right Adult Leg (7.6 x 14.2 x 8.0 mm, 3.2 mm 1-plate foot toe; sole = 0.000 mm!)
+    let r_hip: MfwVec3 = mfw_v3(-0.5125, base_y + 1.475, 0.0)
+    let r_leg_pos: MfwVec3 = mfw_v3_add(r_hip, mfw_q_rot(r_leg_q, mfw_v3(0.0, -0.5875, 0.0)))
+    mfw_write_part(
+        mut out_parts, MFW_SLOT_LEG_R, root_pos, root_quat,
+        r_leg_pos, r_leg_q,
+        0.4750, 0.8875, 0.5000,
+        MFW_SHAPE_BRICK_1X2, spec.legs_rgb, leg_tex,
+        MFW_CLUTCH_FOOT_N, MFW_LDRAW_LEG_R, leg_flags,
+    )
+
+    // 3: 973.dat Tapered Trapezoidal Adult Torso (waist 15.8 mm -> shoulder 12.4 mm x 12.8 mm tall x 7.8 mm deep)
+    let torso_pos: MfwVec3 = mfw_v3(0.0, base_y + 2.950, 0.0)
+    mfw_write_part(
+        mut out_parts, MFW_SLOT_TORSO, root_pos, root_quat,
+        torso_pos, torso_q,
+        0.88125, 0.8000, 0.4875,
+        MFW_SHAPE_BRICK_2X2, spec.torso_rgb, torso_tex,
+        MFW_CLUTCH_TORSO_HIP_N, MFW_LDRAW_TORSO, MFW_FLAG_ACTIVE | MFW_FLAG_TOP_STUD,
+    )
+
+    // 4: 3819.dat Left Articulated Arm (rounded shoulder + 28.0 deg forward-bent elbow + wrist cuff)
+    let elbow_q: MfwQuat = mfw_q_axis_x(-mfw_deg2rad(MFW_ARM_ELBOW_BEND_DEG))
+    let hand_tilt_q: MfwQuat = mfw_q_axis_x(-mfw_deg2rad(MFW_ARM_ELBOW_BEND_DEG + MFW_HAND_FORWARD_TILT_DEG))
+    let l_sh_local: MfwVec3 = mfw_v3_add(torso_pos, mfw_q_rot(torso_q, mfw_v3(0.850, 0.550, 0.0)))
+    let l_arm_q: MfwQuat = mfw_q_norm(
+        mfw_q_mul(torso_q, mfw_q_mul(mfw_q_axis_x(-mfw_deg2rad(l_arm_flex_deg)), mfw_q_axis_z(-arm_out_roll))),
+    )
+    let l_arm_pos: MfwVec3 = mfw_v3_add(l_sh_local, mfw_q_rot(l_arm_q, mfw_v3(0.0, -0.640, 0.140)))
+    let l_arm_render_q: MfwQuat = mfw_q_norm(mfw_q_mul(l_arm_q, mfw_q_axis_x(-mfw_deg2rad(MFW_ARM_ELBOW_BEND_DEG * 0.5))))
+    mfw_write_part(
+        mut out_parts, MFW_SLOT_ARM_L, root_pos, root_quat,
+        l_arm_pos, l_arm_render_q,
+        0.2250, 0.6875, 0.2875,
+        MFW_SHAPE_CYLINDER, spec.arms_rgb, MFW_TEX_NONE,
+        MFW_CLUTCH_SHOULDER_N, MFW_LDRAW_ARM_L, MFW_FLAG_ACTIVE,
+    )
+
+    // 5: 3818.dat Right Articulated Arm (rounded shoulder + 28.0 deg forward-bent elbow + wrist cuff)
+    let r_sh_local: MfwVec3 = mfw_v3_add(torso_pos, mfw_q_rot(torso_q, mfw_v3(-0.850, 0.550, 0.0)))
+    let r_arm_q: MfwQuat = mfw_q_norm(
+        mfw_q_mul(torso_q, mfw_q_mul(mfw_q_axis_x(-mfw_deg2rad(r_arm_flex_deg)), mfw_q_axis_z(arm_out_roll))),
+    )
+    let r_arm_pos: MfwVec3 = mfw_v3_add(r_sh_local, mfw_q_rot(r_arm_q, mfw_v3(0.0, -0.640, 0.140)))
+    let r_arm_render_q: MfwQuat = mfw_q_norm(mfw_q_mul(r_arm_q, mfw_q_axis_x(-mfw_deg2rad(MFW_ARM_ELBOW_BEND_DEG * 0.5))))
+    mfw_write_part(
+        mut out_parts, MFW_SLOT_ARM_R, root_pos, root_quat,
+        r_arm_pos, r_arm_render_q,
+        0.2250, 0.6875, 0.2875,
+        MFW_SHAPE_CYLINDER, spec.arms_rgb, MFW_TEX_NONE,
+        MFW_CLUTCH_SHOULDER_N, MFW_LDRAW_ARM_R, MFW_FLAG_ACTIVE,
+    )
+
+    // 6: 3820.dat Left Flat-Sided Extruded C-Claw Hand (3.18 mm ID, 5.30 mm OD, 4.20 mm width, 15.0 deg forward tilt!)
+    let wrist_off: MfwVec3 = mfw_v3_add(mfw_v3(0.0, -0.750, 0.0), mfw_q_rot(elbow_q, mfw_v3(0.0, -0.675, 0.0)))
+    let l_hand_pos: MfwVec3 = mfw_v3_add(l_sh_local, mfw_q_rot(l_arm_q, wrist_off))
+    let l_hand_q: MfwQuat = mfw_q_norm(mfw_q_mul(l_arm_q, hand_tilt_q))
+    mfw_write_part(
+        mut out_parts, MFW_SLOT_HAND_L, root_pos, root_quat,
+        l_hand_pos, l_hand_q,
+        0.2625, 0.33125, 0.33125,
+        MFW_SHAPE_STUD_1X1, spec.skin_rgb, MFW_TEX_NONE,
+        MFW_CLUTCH_WRIST_N, MFW_LDRAW_HAND, MFW_FLAG_ACTIVE | MFW_FLAG_BAR_CLIP,
+    )
+
+    // 7: 3820.dat Right Flat-Sided Extruded C-Claw Hand (3.18 mm ID, 5.30 mm OD, 4.20 mm width, 15.0 deg forward tilt!)
+    let r_hand_pos: MfwVec3 = mfw_v3_add(r_sh_local, mfw_q_rot(r_arm_q, wrist_off))
+    let r_hand_q: MfwQuat = mfw_q_norm(mfw_q_mul(r_arm_q, hand_tilt_q))
+    mfw_write_part(
+        mut out_parts, MFW_SLOT_HAND_R, root_pos, root_quat,
+        r_hand_pos, r_hand_q,
+        0.2625, 0.33125, 0.33125,
+        MFW_SHAPE_STUD_1X1, spec.skin_rgb, MFW_TEX_NONE,
+        MFW_CLUTCH_WRIST_N, MFW_LDRAW_HAND, MFW_FLAG_ACTIVE | MFW_FLAG_BAR_CLIP,
+    )
+
+    // 8: 3626c.dat Adult Cylindrical Head (10.0 mm OD x 8.5 mm tall + 4.800 x 1.700 mm hollow top stud -> top = 40.000 mm!)
+    // Center at y = base_y + 4.3625 (34.90 mm), hy = 0.6375 (5.10 mm) -> spans [29.8..40.0 mm] = exact 40.000 mm!
+    let head_pos: MfwVec3 = mfw_v3_add(torso_pos, mfw_q_rot(torso_q, mfw_v3(0.0, 1.4125, 0.0)))
+    let head_q: MfwQuat = torso_q
+    mfw_write_part(
+        mut out_parts, MFW_SLOT_HEAD, root_pos, root_quat,
+        head_pos, head_q,
+        0.6250, 0.6375, 0.6250,
+        MFW_SHAPE_CYLINDER, spec.skin_rgb, face_tex,
+        MFW_CLUTCH_NECK_N, MFW_LDRAW_HEAD, MFW_FLAG_ACTIVE | MFW_FLAG_TOP_STUD,
+    )
+
+    // 9: Detachable Headgear Brick (12 shapes, 1.8 N top-stud clutch on 4.800 x 1.700 mm stud; detaches if hat_popped != 0!)
+    let hg: MfwAttachGeom = mfw_headgear_geom(spec.headgear_id)
+    let stud_top_local: MfwVec3 = mfw_v3_add(head_pos, mfw_q_rot(head_q, mfw_v3(0.0, 0.4250, 0.0)))
+    let hat_pos: MfwVec3 = if is_hat_pop {
+        let pop_s: f64 = mfw_min(hat_popped.to_f64(), 4.0)
+        mfw_v3_add(stud_top_local, mfw_v3(0.28 * pop_s, 0.85 * pop_s, -0.58 * pop_s))
+    } else {
+        mfw_v3_add(stud_top_local, mfw_q_rot(head_q, mfw_v3(hg.ox, hg.oy, hg.oz)))
+    }
+    let hat_q: MfwQuat = if is_hat_pop {
+        mfw_q_norm(mfw_q_mul(head_q, mfw_q_mul(mfw_q_axis_x(-0.62), mfw_q_axis_z(0.45))))
+    } else {
+        head_q
+    }
+    let hat_clutch: f64 = if is_hat_pop { 0.0 } else { MFW_CLUTCH_HEADGEAR_N }
+    let hat_flags: u32 = MFW_FLAG_ACTIVE | MFW_FLAG_BOTTOM_ANTISTUD | hg.extra_flags
+        | (if is_hat_pop { MFW_FLAG_DETACHED } else { 0u32 })
+    mfw_write_part(
+        mut out_parts, MFW_SLOT_HEADGEAR, root_pos, root_quat,
+        hat_pos, hat_q,
+        hg.hx, hg.hy, hg.hz,
+        hg.shape_id, spec.headgear_rgb, MFW_TEX_NONE,
+        hat_clutch, hg.ldraw_id, hat_flags,
+    )
+
+    // 10: Detachable Back Gear Brick (8 neck-bracket/stud attachments, 2.2 N clutch)
+    let bg: MfwAttachGeom = mfw_backgear_geom(spec.backgear_id)
+    if spec.backgear_id % MFW_BACKGEAR_COUNT == MFW_BACK_NONE {
+        mfw_write_part(
+            mut out_parts, MFW_SLOT_BACKGEAR, root_pos, root_quat,
+            torso_pos, torso_q,
+            0.0, 0.0, 0.0,
+            0u32, 0u32, MFW_TEX_NONE,
+            0.0, 0u32, 0u32,
+        )
+    } else {
+        let bg_pos: MfwVec3 = mfw_v3_add(torso_pos, mfw_q_rot(torso_q, mfw_v3(bg.ox, bg.oy, bg.oz)))
+        let bg_q: MfwQuat = mfw_q_norm(mfw_q_mul(torso_q, mfw_q_axis_x(bg.pitch_rad)))
+        mfw_write_part(
+            mut out_parts, MFW_SLOT_BACKGEAR, root_pos, root_quat,
+            bg_pos, bg_q,
+            bg.hx, bg.hy, bg.hz,
+            bg.shape_id, spec.backgear_rgb, MFW_TEX_NONE,
+            MFW_CLUTCH_BACKGEAR_N, bg.ldraw_id, MFW_FLAG_ACTIVE | bg.extra_flags,
+        )
+    }
+
+    // 11: Detachable Handheld Item Brick (8 real 3.180 mm bar-gripped items, 2.4 N bar-clip clutch)
+    let hd: MfwAttachGeom = mfw_held_geom(spec.held_id)
+    if spec.held_id % MFW_HELD_COUNT == MFW_HELD_NONE {
+        mfw_write_part(
+            mut out_parts, MFW_SLOT_HELD, root_pos, root_quat,
+            r_hand_pos, r_hand_q,
+            0.0, 0.0, 0.0,
+            0u32, 0u32, MFW_TEX_NONE,
+            0.0, 0u32, 0u32,
+        )
+    } else {
+        let hd_pos: MfwVec3 = mfw_v3_add(r_hand_pos, mfw_q_rot(r_hand_q, mfw_v3(hd.ox, hd.oy, hd.oz)))
+        let hd_q: MfwQuat = mfw_q_norm(mfw_q_mul(r_hand_q, mfw_q_axis_x(hd.pitch_rad)))
+        mfw_write_part(
+            mut out_parts, MFW_SLOT_HELD, root_pos, root_quat,
+            hd_pos, hd_q,
+            hd.hx, hd.hy, hd.hz,
+            hd.shape_id, spec.held_rgb, MFW_TEX_NONE,
+            MFW_CLUTCH_BAR_CLIP_N, hd.ldraw_id, MFW_FLAG_ACTIVE | MFW_FLAG_BAR_CLIP | hd.extra_flags,
+        )
+    }
+
+    MFW_PART_COUNT
+}
+
+pub fn mfw_part_clutch_check_impl(part_slot: u32, impact_force_n: f64) -> u32 {
+    let f: f64 = mfw_clean(impact_force_n)
+    let threshold: f64 = match part_slot {
+        0u32 => MFW_CLUTCH_PELVIS_SEAT_N,
+        1u32 => MFW_CLUTCH_FOOT_N,
+        2u32 => MFW_CLUTCH_FOOT_N,
+        3u32 => MFW_CLUTCH_TORSO_HIP_N,
+        4u32 => MFW_CLUTCH_SHOULDER_N,
+        5u32 => MFW_CLUTCH_SHOULDER_N,
+        6u32 => MFW_CLUTCH_WRIST_N,
+        7u32 => MFW_CLUTCH_WRIST_N,
+        8u32 => MFW_CLUTCH_NECK_N,
+        9u32 => MFW_CLUTCH_HEADGEAR_N,
+        10u32 => MFW_CLUTCH_BACKGEAR_N,
+        11u32 => MFW_CLUTCH_BAR_CLIP_N,
+        _ => 1000.0,
+    }
+    if f > threshold { 1u32 } else { 0u32 }
+}
+
+pub fn mfw_counts_impl(mut out_counts: [u32]) -> u32 {
+    if out_counts.len() < 11u64 { return 0u32 }
+    out_counts[0u64] = MFW_PRESET_COUNT
+    out_counts[1u64] = MFW_FACE_COUNT
+    out_counts[2u64] = MFW_TORSO_COUNT
+    out_counts[3u64] = MFW_HEADGEAR_COUNT
+    out_counts[4u64] = MFW_LEG_STYLE_COUNT
+    out_counts[5u64] = MFW_BACKGEAR_COUNT
+    out_counts[6u64] = MFW_HELD_COUNT
+    out_counts[7u64] = MFW_PART_COUNT
+    out_counts[8u64] = MFW_PART_STRIDE
+    out_counts[9u64] = MFW_TEX_DIM
+    out_counts[10u64] = MFW_TOTAL_COMBINATIONS
+    11u32
+}
+
+pub fn mfw_anatomy_mm_impl(mut out_mm: [f64]) -> u32 {
+    if out_mm.len() < 12u64 { return 0u32 }
+    out_mm[0u64] = MFW_ADULT_HEIGHT_MM
+    out_mm[1u64] = MFW_ADULT_HEIGHT_LDU
+    out_mm[2u64] = MFW_ADULT_HEIGHT_STUDS
+    out_mm[3u64] = MFW_FOUR_BRICKS_MM
+    out_mm[4u64] = MFW_TORSO_WAIST_MM
+    out_mm[5u64] = MFW_TORSO_SHOULDER_MM
+    out_mm[6u64] = MFW_TORSO_HEIGHT_MM
+    out_mm[7u64] = MFW_HEAD_OD_MM
+    out_mm[8u64] = MFW_HEAD_HEIGHT_MM
+    out_mm[9u64] = MFW_TOP_STUD_MM
+    out_mm[10u64] = MFW_HAND_CLAW_MM
+    out_mm[11u64] = MFW_CLUTCH_HEADGEAR_N
+    if out_mm.len() >= 20u64 {
+        out_mm[12u64] = MFW_HAND_CLAW_OD_MM
+        out_mm[13u64] = MFW_HAND_CLAW_WIDTH_MM
+        out_mm[14u64] = MFW_HAND_FORWARD_TILT_DEG
+        out_mm[15u64] = MFW_ARM_ELBOW_BEND_DEG
+        out_mm[16u64] = MFW_PELVIS_HEIGHT_MM
+        out_mm[17u64] = MFW_LEG_WIDTH_MM
+        out_mm[18u64] = MFW_LEG_HEIGHT_MM
+        out_mm[19u64] = MFW_TOP_STUD_H_MM
+        return 20u32
+    }
+    12u32
+}
+
+// ----------------------------------------------------------------------------
+// 6. Thin WASM32 & C-FFI Safe `@export("eb_mf_*")` Wrappers
+//    (STRICTLY ZERO `i64`/`u64` IN ANY EXPORT SIGNATURE!)
+// ----------------------------------------------------------------------------
+
+@export("eb_mf_version")
+pub fn eb_mf_version() -> u32 {
+    MFW_VERSION
+}
+
+@export("eb_mf_counts")
+pub fn eb_mf_counts(mut out_counts: [u32]) -> u32 {
+    mfw_counts_impl(mut out_counts)
+}
+
+@export("eb_mf_total_combinations")
+pub fn eb_mf_total_combinations() -> u32 {
+    MFW_TOTAL_COMBINATIONS
+}
+
+@export("eb_mf_anatomy_mm")
+pub fn eb_mf_anatomy_mm(mut out_mm: [f64]) -> u32 {
+    mfw_anatomy_mm_impl(mut out_mm)
+}
+
+@export("eb_mf_pack_custom")
+pub fn eb_mf_pack_custom(
+    face_id: u32,
+    torso_id: u32,
+    headgear_id: u32,
+    leg_style: u32,
+    backgear_id: u32,
+    held_id: u32,
+) -> u32 {
+    mfw_pack_custom_impl(face_id, torso_id, headgear_id, leg_style, backgear_id, held_id)
+}
+
+@export("eb_mf_pack_custom_skin")
+pub fn eb_mf_pack_custom_skin(
+    face_id: u32,
+    torso_id: u32,
+    headgear_id: u32,
+    leg_style: u32,
+    backgear_id: u32,
+    held_id: u32,
+    skin_tone: u32,
+) -> u32 {
+    mfw_pack_custom_skin_impl(face_id, torso_id, headgear_id, leg_style, backgear_id, held_id, skin_tone)
+}
+
+@export("eb_mf_from_combo_index")
+pub fn eb_mf_from_combo_index(combo_idx: u32) -> u32 {
+    mfw_from_combo_index_impl(combo_idx)
+}
+
+@export("eb_mf_preset_spec")
+pub fn eb_mf_preset_spec(preset_or_custom_id: u32, mut out_spec: [u32]) -> u32 {
+    mfw_preset_spec_impl(preset_or_custom_id, mut out_spec)
+}
+
+@export("eb_mf_render_face_rgba")
+pub fn eb_mf_render_face_rgba(face_id: u32, skin_rgb: u32, mut out_rgba: [u8]) -> u32 {
+    mfw_render_face_rgba_impl(face_id, skin_rgb, mut out_rgba)
+}
+
+@export("eb_mf_render_torso_rgba")
+pub fn eb_mf_render_torso_rgba(torso_id: u32, base_rgb: u32, mut out_rgba: [u8]) -> u32 {
+    mfw_render_torso_rgba_impl(torso_id, base_rgb, mut out_rgba)
+}
+
+@export("eb_mf_emit_brick_parts")
+pub fn eb_mf_emit_brick_parts(
+    preset_or_custom_id: u32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    yaw: f64,
+    walk_phase: f64,
+    arm_raise: f64,
+    sitting: u32,
+    hat_popped: u32,
+    mut out_parts: [f64],
+) -> u32 {
+    mfw_emit_brick_parts_impl(
+        preset_or_custom_id, px, py, pz, yaw, walk_phase, arm_raise, sitting, hat_popped, mut out_parts,
+    )
+}
+
+@export("eb_mf_part_clutch_check")
+pub fn eb_mf_part_clutch_check(part_slot: u32, impact_force_n: f64) -> u32 {
+    mfw_part_clutch_check_impl(part_slot, impact_force_n)
+}
+
+// ----------------------------------------------------------------------------
+// 7. Exhaustive Verification Suite (VM & Native `--release`)
+// ----------------------------------------------------------------------------
+
+test "mfw test 1: exact real-world adult minifigure metrology (40.0 mm / 100 LDU) & 1,474,560 combos" {
+    assert eb_mf_version() == 100u32
+    assert eb_mf_total_combinations() == 1474560u32
+    assert (MFW_FACE_COUNT * MFW_TORSO_COUNT * MFW_HEADGEAR_COUNT * MFW_LEG_STYLE_COUNT * MFW_BACKGEAR_COUNT * MFW_HELD_COUNT) == 1474560u32
+
+    let counts: [u32; 11] = [0u32; 11]
+    assert eb_mf_counts(mut counts) == 11u32
+    assert counts[0u64] == 16u32
+    assert counts[1u64] == 12u32
+    assert counts[2u64] == 16u32
+    assert counts[3u64] == 12u32
+    assert counts[4u64] == 10u32
+    assert counts[5u64] == 8u32
+    assert counts[6u64] == 8u32
+    assert counts[7u64] == 12u32
+    assert counts[8u64] == 16u32
+    assert counts[9u64] == 64u32
+    assert counts[10u64] == 1474560u32
+
+    let mm: [f64; 20] = [0.0; 20]
+    assert eb_mf_anatomy_mm(mut mm) == 20u32
+    assert mfw_abs(mm[0u64] - 40.000) < 1.0e-12
+    assert mfw_abs(mm[1u64] - 100.000) < 1.0e-12
+    assert mfw_abs(mm[2u64] - 5.000) < 1.0e-12
+    assert mfw_abs(mm[3u64] - 38.400) < 1.0e-12
+    assert mfw_abs(mm[4u64] - 15.800) < 1.0e-12
+    assert mfw_abs(mm[5u64] - 12.400) < 1.0e-12
+    assert mfw_abs(mm[6u64] - 12.800) < 1.0e-12
+    assert mfw_abs(mm[7u64] - 10.000) < 1.0e-12
+    assert mfw_abs(mm[8u64] - 8.500) < 1.0e-12
+    assert mfw_abs(mm[9u64] - 4.800) < 1.0e-12
+    assert mfw_abs(mm[10u64] - 3.180) < 1.0e-12
+    assert mfw_abs(mm[11u64] - 1.800) < 1.0e-12
+    assert mfw_abs(mm[12u64] - 5.300) < 1.0e-12
+    assert mfw_abs(mm[13u64] - 4.200) < 1.0e-12
+    assert mfw_abs(mm[14u64] - 15.000) < 1.0e-12
+    assert mfw_abs(mm[15u64] - 28.000) < 1.0e-12
+    assert mfw_abs(mm[16u64] - 4.600) < 1.0e-12
+    assert mfw_abs(mm[17u64] - 7.600) < 1.0e-12
+    assert mfw_abs(mm[18u64] - 14.200) < 1.0e-12
+    assert mfw_abs(mm[19u64] - 1.700) < 1.0e-12
+
+    // Exact 1:1 LDraw emitted dimensions check:
+    //   sole = 0.0 mm, legs 7.6 x 14.2 mm, hips 15.8 x 4.6 x 7.8 mm, torso 12.8 mm,
+    //   hand flat C-claw 4.20 mm width x 5.30 mm OD, head top stud = 40.000 mm!
+    let parts: [f64; 192] = [0.0; 192]
+    assert eb_mf_emit_brick_parts(MFW_PRESET_CLASSIC_SPACE, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32, 0u32, mut parts) == 12u32
+    let hips_w_mm: f64 = parts[0u64 * 16u64 + 7u64] * 2.0 * MFW_STUD_MM
+    let hips_h_mm: f64 = parts[0u64 * 16u64 + 8u64] * 2.0 * MFW_STUD_MM
+    let hips_d_mm: f64 = parts[0u64 * 16u64 + 9u64] * 2.0 * MFW_STUD_MM
+    let leg_l_w_mm: f64 = parts[1u64 * 16u64 + 7u64] * 2.0 * MFW_STUD_MM
+    let leg_l_h_mm: f64 = parts[1u64 * 16u64 + 8u64] * 2.0 * MFW_STUD_MM
+    let leg_l_sole_mm: f64 = (parts[1u64 * 16u64 + 1u64] - parts[1u64 * 16u64 + 8u64]) * MFW_STUD_MM
+    let torso_h_mm: f64 = parts[3u64 * 16u64 + 8u64] * 2.0 * MFW_STUD_MM
+    let hand_w_mm: f64 = parts[6u64 * 16u64 + 7u64] * 2.0 * MFW_STUD_MM
+    let hand_od_mm: f64 = parts[6u64 * 16u64 + 8u64] * 2.0 * MFW_STUD_MM
+    let head_od_mm: f64 = parts[8u64 * 16u64 + 7u64] * 2.0 * MFW_STUD_MM
+    let head_top_mm: f64 = (parts[8u64 * 16u64 + 1u64] + parts[8u64 * 16u64 + 8u64]) * MFW_STUD_MM
+    assert mfw_abs(hips_w_mm - 15.800) < 1.0e-9
+    assert mfw_abs(hips_h_mm - 4.600) < 1.0e-9
+    assert mfw_abs(hips_d_mm - 7.800) < 1.0e-9
+    assert mfw_abs(leg_l_w_mm - 7.600) < 1.0e-9
+    assert mfw_abs(leg_l_h_mm - 14.200) < 1.0e-9
+    assert mfw_abs(leg_l_sole_mm - 0.0) < 1.0e-9
+    assert mfw_abs(torso_h_mm - 12.800) < 1.0e-9
+    assert mfw_abs(hand_w_mm - 4.200) < 1.0e-9
+    assert mfw_abs(hand_od_mm - 5.300) < 1.0e-9
+    assert mfw_abs(head_od_mm - 10.000) < 1.0e-9
+    assert mfw_abs(head_top_mm - 40.000) < 1.0e-9
+    // Verify 28 deg forward elbow shifts idle hand strictly forward (+Z) of shoulder!
+    assert parts[6u64 * 16u64 + 2u64] > 0.25 && parts[7u64 * 16u64 + 2u64] > 0.25
+
+    // Headgear 1.8 N top-stud clutch & 2.4 N 3.18 mm bar-clip clutch checks
+    assert eb_mf_part_clutch_check(MFW_SLOT_HEADGEAR, 1.79) == 0u32
+    assert eb_mf_part_clutch_check(MFW_SLOT_HEADGEAR, 1.81) == 1u32
+    assert eb_mf_part_clutch_check(MFW_SLOT_HELD, 2.39) == 0u32
+    assert eb_mf_part_clutch_check(MFW_SLOT_HELD, 2.41) == 1u32
+
+    // Bijective combo index roundtrip across boundary & interior indices
+    let sample_idxs: [u32; 5] = [0u32, 1u32, 543210u32, 1000000u32, 1474559u32]
+    for si in 0i32..5i32 {
+        let idx: u32 = sample_idxs[si.to_u64()]
+        let cid: u32 = eb_mf_from_combo_index(idx)
+        let sp: MfwWardrobeSpec = mfw_resolve_wardrobe_impl(cid)
+        assert mfw_to_combo_index_impl(sp) == idx
+    }
+}
+
+test "mfw test 2: all 16 iconic adult presets emit valid 12-part brick records with 0 NaNs" {
+    let parts: [f64; 192] = [0.0; 192]
+    let spec_buf: [u32; 14] = [0u32; 14]
+    let torso_seen: u32 = 0u32
+
+    for pid in 0i32..16i32 {
+        let p: u32 = pid.to_u32()
+        assert eb_mf_preset_spec(p, mut spec_buf) == 14u32
+        torso_seen = torso_seen | (1u32 << spec_buf[1u64])
+
+        assert eb_mf_emit_brick_parts(p, 10.0, 2.0, -5.0, 0.75, 0.0, 0.0, 0u32, 0u32, mut parts) == 12u32
+
+        for slot in 0i32..12i32 {
+            let o: u64 = (slot * 16i32).to_u64()
+            for k in 0i32..16i32 {
+                assert std.f64.is_finite(parts[o + k.to_u64()])
+            }
+            let qx: f64 = parts[o + 3u64]
+            let qy: f64 = parts[o + 4u64]
+            let qz: f64 = parts[o + 5u64]
+            let qw: f64 = parts[o + 6u64]
+            let qlen: f64 = std.f64.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+            assert mfw_abs(qlen - 1.0) < 1.0e-9
+
+            // Standard `gpu_blood` shape_id strictly in [0..11]
+            let sh: f64 = parts[o + 10u64]
+            assert sh >= 0.0 && sh <= 11.0
+        }
+
+        // Verify exact LDraw part numbers for core 9 anatomical brick parts
+        assert parts[0u64 * 16u64 + 14u64] == 3815.0
+        assert parts[1u64 * 16u64 + 14u64] == 3817.0
+        assert parts[2u64 * 16u64 + 14u64] == 3816.0
+        assert parts[3u64 * 16u64 + 14u64] == 973.0
+        assert parts[4u64 * 16u64 + 14u64] == 3819.0
+        assert parts[5u64 * 16u64 + 14u64] == 3818.0
+        assert parts[6u64 * 16u64 + 14u64] == 3820.0
+        assert parts[7u64 * 16u64 + 14u64] == 3820.0
+        assert parts[8u64 * 16u64 + 14u64] == 3626.0
+        assert parts[9u64 * 16u64 + 13u64] == MFW_CLUTCH_HEADGEAR_N
+    }
+
+    // All 16 distinct torso prints represented across the 16 presets
+    assert torso_seen == 0xFFFFu32
+}
+
+test "mfw test 3: all 12 procedural 64x64 RGBA8 face prints are rich, non-blank & provably unique" {
+    let buf: Vec<u8> = Vec.filled<u8>(MFW_TEX_BYTES.to_u64(), 0u8)
+    let hashes: [u32; 12] = [0u32; 12]
+
+    for fid in 0i32..12i32 {
+        let written: u32 = eb_mf_render_face_rgba(fid.to_u32(), 0u32, mut buf)
+        assert written == MFW_TEX_BYTES
+
+        // Verify opaque alpha & non-blank printed artwork (distinct ink pixels vs top-left corner)
+        let r0: u8 = buf[0u64]
+        let g0: u8 = buf[1u64]
+        let b0: u8 = buf[2u64]
+        let diff_px: i32 = 0i32
+        for px in 0i32..4096i32 {
+            let idx: u64 = (px * 4i32).to_u64()
+            assert buf[idx + 3u64] == 255u8
+            let dr: i32 = buf[idx].to_i32() - r0.to_i32()
+            let dg: i32 = buf[idx + 1u64].to_i32() - g0.to_i32()
+            let db: i32 = buf[idx + 2u64].to_i32() - b0.to_i32()
+            if (dr * dr + dg * dg + db * db) > 1200i32 {
+                diff_px += 1i32
+            }
+        }
+        assert diff_px >= 90i32
+        hashes[fid.to_u64()] = mfw_rgba_fnv1a_impl(buf)
+    }
+
+    // All 12 face textures strictly pairwise unique
+    for i in 0i32..12i32 {
+        for j in (i + 1i32)..12i32 {
+            assert hashes[i.to_u64()] != hashes[j.to_u64()]
+        }
+    }
+}
+
+test "mfw test 4: all 16 procedural 64x64 RGBA8 torso prints are rich, non-blank & provably unique" {
+    let buf: Vec<u8> = Vec.filled<u8>(MFW_TEX_BYTES.to_u64(), 0u8)
+    let hashes: [u32; 16] = [0u32; 16]
+
+    for tid in 0i32..16i32 {
+        let written: u32 = eb_mf_render_torso_rgba(tid.to_u32(), 0u32, mut buf)
+        assert written == MFW_TEX_BYTES
+
+        let r0: u8 = buf[0u64]
+        let g0: u8 = buf[1u64]
+        let b0: u8 = buf[2u64]
+        let diff_px: i32 = 0i32
+        for px in 0i32..4096i32 {
+            let idx: u64 = (px * 4i32).to_u64()
+            assert buf[idx + 3u64] == 255u8
+            let dr: i32 = buf[idx].to_i32() - r0.to_i32()
+            let dg: i32 = buf[idx + 1u64].to_i32() - g0.to_i32()
+            let db: i32 = buf[idx + 2u64].to_i32() - b0.to_i32()
+            if (dr * dr + dg * dg + db * db) > 1200i32 {
+                diff_px += 1i32
+            }
+        }
+        assert diff_px >= 250i32
+        hashes[tid.to_u64()] = mfw_rgba_fnv1a_impl(buf)
+    }
+
+    // All 16 torso textures strictly pairwise unique
+    for i in 0i32..16i32 {
+        for j in (i + 1i32)..16i32 {
+            assert hashes[i.to_u64()] != hashes[j.to_u64()]
+        }
+    }
+}
+
+test "mfw test 5: idle, walk, run, jump, sit clutch & hat-popped detachment + NaN safety" {
+    let idle: [f64; 192] = [0.0; 192]
+    let walk: [f64; 192] = [0.0; 192]
+    let run_p: [f64; 192] = [0.0; 192]
+    let jump: [f64; 192] = [0.0; 192]
+    let sit: [f64; 192] = [0.0; 192]
+    let popped: [f64; 192] = [0.0; 192]
+
+    assert eb_mf_emit_brick_parts(MFW_PRESET_CROWN_KNIGHT, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32, 0u32, mut idle) == 12u32
+    assert eb_mf_emit_brick_parts(MFW_PRESET_CROWN_KNIGHT, 0.0, 0.0, 0.0, 0.0, 0.85, 0.0, 0u32, 0u32, mut walk) == 12u32
+    assert eb_mf_emit_brick_parts(MFW_PRESET_CROWN_KNIGHT, 0.0, 0.0, 0.0, 0.0, std.f64.PI * 0.5, 0.35, 0u32, 0u32, mut run_p) == 12u32
+    assert eb_mf_emit_brick_parts(MFW_PRESET_CROWN_KNIGHT, 0.0, 3.0, 0.0, 0.0, 0.6, 1.8, 0u32, 0u32, mut jump) == 12u32
+    assert eb_mf_emit_brick_parts(MFW_PRESET_CROWN_KNIGHT, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1u32, 0u32, mut sit) == 12u32
+    assert eb_mf_emit_brick_parts(MFW_PRESET_CROWN_KNIGHT, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32, 1u32, mut popped) == 12u32
+
+    // Walking & peak running stride move left leg forward (+Z) and right leg backward (-Z) in opposition
+    let wl_z: f64 = walk[1u64 * 16u64 + 2u64]
+    let wr_z: f64 = walk[2u64 * 16u64 + 2u64]
+    assert wl_z > 0.20 && wr_z < -0.20
+    assert run_p[1u64 * 16u64 + 2u64] > wl_z && run_p[2u64 * 16u64 + 2u64] < wr_z
+
+    // Jump/Arm-raise lifts BOTH left & right hands higher than idle hands
+    assert jump[6u64 * 16u64 + 1u64] - 3.0 > idle[6u64 * 16u64 + 1u64] + 0.6
+    assert jump[7u64 * 16u64 + 1u64] - 3.0 > idle[7u64 * 16u64 + 1u64] + 1.2
+
+    // Sitting flexes both legs +90 deg forward (+Z) and lowers pelvis onto vehicle seat studs
+    assert sit[1u64 * 16u64 + 2u64] > 0.55 && sit[2u64 * 16u64 + 2u64] > 0.55
+    assert sit[0u64 * 16u64 + 1u64] < idle[0u64 * 16u64 + 1u64] - 0.9
+    assert sit[0u64 * 16u64 + 13u64] == MFW_CLUTCH_PELVIS_SEAT_N
+
+    // Hat popped: clutch drops 1.8 N -> 0.0 N, DETACHED flag set, headgear lifted off top stud!
+    assert idle[9u64 * 16u64 + 13u64] == MFW_CLUTCH_HEADGEAR_N
+    assert popped[9u64 * 16u64 + 13u64] == 0.0
+    assert (popped[9u64 * 16u64 + 15u64].to_u32() & MFW_FLAG_DETACHED) != 0u32
+    assert popped[9u64 * 16u64 + 1u64] > idle[9u64 * 16u64 + 1u64] + 0.5
+
+    // Extreme NaN/Inf resilience: zero NaNs emitted!
+    let bad: [f64; 192] = [0.0; 192]
+    assert eb_mf_emit_brick_parts(
+        MFW_PRESET_CYBERPUNK_HACKER,
+        std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY,
+        std.f64.NAN, std.f64.NAN, std.f64.INFINITY,
+        0u32, 0u32, mut bad,
+    ) == 12u32
+    for k in 0i32..192i32 {
+        assert std.f64.is_finite(bad[k.to_u64()])
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mfw_zero_alloc_hotpath_check(mut rgba_buf: [u8], mut parts_buf: [f64]) -> u32 {
+    let f_ok: u32 = mfw_render_face_rgba_impl(MFW_FACE_CLASSIC_GRIN, 0u32, mut rgba_buf)
+    let t_ok: u32 = mfw_render_torso_rgba_impl(MFW_TORSO_CLASSIC_SPACE, 0u32, mut rgba_buf)
+    let p_ok: u32 = mfw_emit_brick_parts_impl(MFW_PRESET_CLASSIC_SPACE, 1.0, 2.0, 3.0, 0.5, 1.2, 0.4, 0u32, 0u32, mut parts_buf)
+    if f_ok == MFW_TEX_BYTES && t_ok == MFW_TEX_BYTES && p_ok == MFW_PART_COUNT { 1u32 } else { 0u32 }
+}
+
+test "mfw test 7: zero-heap-alloc @budget(0) hotpath for face, torso & 12-part brick emit" {
+    let buf: Vec<u8> = Vec.filled<u8>(MFW_TEX_BYTES.to_u64(), 0u8)
+    let parts: [f64; 192] = [0.0; 192]
+    assert mfw_zero_alloc_hotpath_check(mut buf, mut parts) == 1u32
+}
+
+test "mfw test 8: skin-tone variations, custom torso tinting & face-vs-torso disjointness" {
+    let buf: Vec<u8> = Vec.filled<u8>(MFW_TEX_BYTES.to_u64(), 0u8)
+
+    // All 4 skin tones render distinct RGBA hashes for the same face print
+    let skin_hashes: [u32; 4] = [0u32; 4]
+    for st in 0i32..4i32 {
+        let rgb: u32 = mfw_skin_tone_rgb(st.to_u32())
+        assert eb_mf_render_face_rgba(MFW_FACE_CLASSIC_GRIN, rgb, mut buf) == MFW_TEX_BYTES
+        skin_hashes[st.to_u64()] = mfw_rgba_fnv1a_impl(buf)
+    }
+    for i in 0i32..4i32 {
+        for j in (i + 1i32)..4i32 {
+            assert skin_hashes[i.to_u64()] != skin_hashes[j.to_u64()]
+        }
+    }
+
+    // Even when a torso is forced to identical Classic LEGO Yellow base, it stays distinct from faces
+    let face_y_h: u32 = skin_hashes[0u64]
+    for tid in 0i32..6i32 {
+        assert eb_mf_render_torso_rgba(tid.to_u32(), MFW_COL_YELLOW, mut buf) == MFW_TEX_BYTES
+        assert mfw_rgba_fnv1a_impl(buf) != face_y_h
+    }
+}
+
+test "mfw test 6: full mix-and-match sweep across headgear, back gear, held tools & skin tones" {
+    let parts: [f64; 192] = [0.0; 192]
+    let spec: [u32; 14] = [0u32; 14]
+
+    // Sweep every headgear (12), back gear (8), held tool (8), leg style (10), skin tone (4)
+    for hg in 0i32..12i32 {
+        let bg: u32 = (hg % 8i32).to_u32()
+        let hd: u32 = ((hg + 3i32) % 8i32).to_u32()
+        let lg: u32 = (hg % 10i32).to_u32()
+        let sk: u32 = (hg % 4i32).to_u32()
+        let cid: u32 = eb_mf_pack_custom_skin(hg.to_u32(), hg.to_u32(), hg.to_u32(), lg, bg, hd, sk)
+        assert (cid & MFW_CUSTOM_TAG) != 0u32
+        assert eb_mf_preset_spec(cid, mut spec) == 14u32
+        assert spec[0u64] == hg.to_u32()
+        assert spec[2u64] == hg.to_u32()
+        assert spec[3u64] == lg
+        assert spec[4u64] == bg
+        assert spec[5u64] == hd
+        assert spec[13u64] == sk
+
+        assert eb_mf_emit_brick_parts(cid, 0.0, 0.0, 0.0, 1.1, 0.8, 0.5, 0u32, 0u32, mut parts) == 12u32
+        if bg == MFW_BACK_NONE {
+            assert parts[10u64 * 16u64 + 13u64] == 0.0
+            assert parts[10u64 * 16u64 + 15u64] == 0.0
+        } else {
+            assert parts[10u64 * 16u64 + 13u64] == MFW_CLUTCH_BACKGEAR_N
+            assert parts[10u64 * 16u64 + 14u64] > 0.0
+        }
+        if hd == MFW_HELD_NONE {
+            assert parts[11u64 * 16u64 + 13u64] == 0.0
+            assert parts[11u64 * 16u64 + 15u64] == 0.0
+        } else {
+            assert parts[11u64 * 16u64 + 13u64] == MFW_CLUTCH_BAR_CLIP_N
+            assert parts[11u64 * 16u64 + 14u64] > 0.0
+        }
+    }
+
+    // Short buffer fail-closed safety
+    let tiny_u8: [u8; 64] = [0u8; 64]
+    let tiny_f64: [f64; 16] = [0.0; 16]
+    assert eb_mf_render_face_rgba(0u32, 0u32, mut tiny_u8) == 0u32
+    assert eb_mf_render_torso_rgba(0u32, 0u32, mut tiny_u8) == 0u32
+    assert eb_mf_emit_brick_parts(0u32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u32, 0u32, mut tiny_f64) == 0u32
+}

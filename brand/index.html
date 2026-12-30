@@ -1,0 +1,947 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>EVERBRICK — Build Everything. Break Everything. Fly Anywhere.</title>
+  <meta name="description" content="EVERBRICK is the open-source infinite brick universe: real 1:1 studded bricks up close, 6 mega-cities, real spherical planets from orbit, 40+ open-source sets, and 200+ FPS on iPad, phone, and desktop.">
+  <meta property="og:title" content="EVERBRICK — Build Everything. Break Everything. Fly Anywhere.">
+  <meta property="og:description" content="Real 1:1 bricks up close, 6 mega-cities & real sphere planets from orbit. 100% open source. Play instantly on iPad, phone & desktop.">
+  <meta property="og:image" content="./media/everbrick-studio-key-art.png">
+  <meta name="theme-color" content="#091124">
+  <link rel="icon" type="image/svg+xml" href="./everbrick-logo-mark.svg">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="spectrum-bar" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+
+  <!-- Studio Control & Navigation Bar -->
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="#top" class="brand-home" aria-label="EVERBRICK Home">
+        <img src="./everbrick-logo-primary.svg" alt="EVERBRICK" width="190" height="50">
+      </a>
+
+      <nav class="nav-links" aria-label="Primary Navigation">
+        <a href="#trailer">Launch Trailer</a>
+        <a href="#worlds">6 Worlds</a>
+        <a href="#telemetry">200+ FPS Engine</a>
+        <a href="#gallery">Real Captures</a>
+        <a href="#brand-kit">Brand Kit</a>
+        <a href="#architecture">Open Source</a>
+      </nav>
+
+      <div class="header-actions">
+        <button type="button" class="ce-badge" id="copyCeUriHeader" title="Copy native ce://everbrick capability URI">
+          <span class="dot" aria-hidden="true"></span>
+          <span>ce://everbrick</span>
+        </button>
+        <a href="https://play.ce-net.com/everbrick/" class="btn btn-primary btn-sm" target="_blank" rel="noopener">
+          Play Now
+        </a>
+        <a href="#brand-kit" class="btn btn-outline btn-sm">Media Kit</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero Section -->
+    <section class="hero">
+      <div class="container">
+        <!-- Official Cinema Key-Art Hero Banner -->
+        <div class="cinema-banner">
+          <img src="./media/everbrick-studio-key-art.png" alt="EVERBRICK Official Studio Key Art — jetpack explorer, brick city, Golden-Gate bridge, starfighter, spherical Moon, and brick Saturn" class="cinema-banner-bg">
+          <div class="cinema-banner-scrim" aria-hidden="true"></div>
+          <div class="cinema-banner-content">
+            <div class="cinema-top-block">
+              <img src="./everbrick-wordmark-dark.svg" alt="EVERBRICK — Build, Break, Fly" class="cinema-wordmark">
+              <p class="cinema-tagline">
+                Build Everything. <span class="hl-yellow">Break Everything.</span> <span class="hl-sky">Fly Anywhere.</span>
+              </p>
+            </div>
+            <div class="cinema-bottom-bar">
+              <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
+                <a href="https://play.ce-net.com/everbrick/" class="btn btn-primary btn-lg" target="_blank" rel="noopener">
+                  Play Now (iPad / Web)
+                </a>
+                <a href="#trailer" class="btn btn-yellow btn-lg">
+                  Watch Trailer
+                </a>
+                <button type="button" class="btn btn-dark-ghost btn-lg" id="copyCeUriHero">
+                  ce://everbrick
+                </button>
+                <a href="#brand-kit" class="btn btn-dark-ghost btn-lg">
+                  Brand Kit
+                </a>
+              </div>
+              <span class="cinema-badge">
+                OFFICIAL STUDIO KEY ART · OPEN-SOURCE BRICK UNIVERSE · 200+ FPS
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hero-grid">
+          <div class="hero-copy">
+            <div class="eyebrow">
+              <span class="eyebrow-pips" aria-hidden="true">
+                <i style="background:#F7C92A"></i>
+                <i style="background:#1D63ED"></i>
+                <i style="background:#E32929"></i>
+                <i style="background:#189A5B"></i>
+              </span>
+              Live Playable Engine · iPad, Phone &amp; Desktop
+            </div>
+
+            <h1>
+              Real 1:1 Bricks Up Close.<br>
+              <span class="accent-crimson">Six Mega-Cities.</span><br>
+              <span class="accent-cobalt">Real Planets From Orbit.</span>
+            </h1>
+
+            <p class="hero-lead">
+              Snap real 1:1 studded bricks down on a bustling city crosswalk, blast off across six connected mega-cities and a crimson harbor bridge, and fly straight to a real spherical Moon and ringed planets—with zero loading screens and live multiplayer at 100–300+ FPS.
+            </p>
+
+            <div class="hero-ctas">
+              <a href="https://play.ce-net.com/everbrick/" class="btn btn-primary" target="_blank" rel="noopener">
+                Launch Live Game
+              </a>
+              <a href="#worlds" class="btn btn-outline">
+                Explore the 6 Worlds
+              </a>
+            </div>
+
+            <div class="hero-proof-strip" aria-label="Verified highlights">
+              <div class="proof-chip">
+                <strong>289–732 FPS</strong>
+                <span>GTX 1060 verified</span>
+              </div>
+              <div class="proof-chip">
+                <strong>1:1 Bricks</strong>
+                <span>Real cylindrical studs</span>
+              </div>
+              <div class="proof-chip">
+                <strong>40+ Sets</strong>
+                <span>5,365 open-source parts</span>
+              </div>
+              <div class="proof-chip">
+                <strong>100% Free</strong>
+                <span>MIT / Apache-2.0</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Interactive Real Engine Screenshot Stage -->
+          <div class="hero-stage">
+            <div class="hero-frame-wrap" id="heroFrameTrigger" role="button" tabindex="0" aria-label="Open full-screen screenshot viewer">
+              <img id="heroMainImg" src="./media/v46_01_street_closeup_1to1_bricks.png" alt="EVERBRICK real 1:1 studded brick street close-up in Metropolis">
+              <span class="frame-pill">
+                <span class="live-dot" aria-hidden="true"></span>
+                LIVE ONE-ENGINE GAMEPLAY CAPTURE · REAL 1:1 STUDS
+              </span>
+              <span class="frame-zoom-btn">Inspect Fullscreen</span>
+            </div>
+
+            <div class="hero-caption-bar">
+              <div><strong id="heroCapTitle">Metropolis Street · 1:1 Bricks</strong> — <span id="heroCapDesc">Real studded sidewalks, taxis, crosswalks, minifigures, and overhead starfighters.</span></div>
+            </div>
+
+            <div class="hero-thumbs" role="tablist" aria-label="Select hero engine capture">
+              <button type="button" class="hero-thumb active" data-index="0" aria-label="View Metropolis 1:1 Street">
+                <img src="./media/v46_01_street_closeup_1to1_bricks.png" alt="Metropolis 1:1 brick street">
+              </button>
+              <button type="button" class="hero-thumb" data-index="1" aria-label="View Vitruvian Canals and Colosseum">
+                <img src="./media/v46_03_vitruvian_colosseum_canals_1to1.png" alt="Vitruvian Colosseum and canals">
+              </button>
+              <button type="button" class="hero-thumb" data-index="2" aria-label="View Golden-Gate Harbor Bridge">
+                <img src="./media/v46_04_harbor_bridge_1to1_girders.png" alt="Harbor suspension bridge girders">
+              </button>
+              <button type="button" class="hero-thumb" data-index="3" aria-label="View Harbor Open-Source Ships">
+                <img src="./media/v51_03_harbor_bridge_omr_ships.png" alt="Harbor bridge with open-source cargo ships">
+              </button>
+              <button type="button" class="hero-thumb" data-index="4" aria-label="View Full Solar System from Orbit">
+                <img src="./media/v51_04_orbit_ultra_cosmos.png" alt="Continent in space with Moon, Mars, and ringed Saturn">
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Official Launch Trailer Showcase -->
+    <section class="band band-dark" id="trailer">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">100% Captured Inside the Live Playable Engine</span>
+            <h2>Official EVERBRICK Launch Trailer (v5.2).</h2>
+          </div>
+          <p>20 seconds of real-time 1:1 brick cities, volumetric brick explosions and fog, open-source LDraw OMR fleets, and seamless flight into deep space—captured directly from our unified engine at 217,274 peak bricks with zero dropped frames.</p>
+        </div>
+
+        <div style="background:#061125;border:1px solid rgba(255,255,255,0.14);border-radius:20px;overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,0.45);">
+          <video
+            id="officialTrailerVideo"
+            controls
+            playsinline
+            preload="metadata"
+            poster="./media/everbrick-studio-key-art.png"
+            src="./media/everbrick-launch-trailer-v5.mp4"
+            style="width:100%;aspect-ratio:16/9;display:block;background:#061125;"
+          ></video>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;padding:18px 22px;border-top:1px solid rgba(255,255,255,0.1);">
+            <div style="display:flex;flex-wrap:wrap;gap:16px;font-family:var(--font-mono);font-size:0.82rem;color:#CBD5E1;">
+              <span><strong style="color:#F7C92A;">217,274</strong> peak bricks</span>
+              <span><strong style="color:#38BDF8;">600/600</strong> frames · 0 dropped</span>
+              <span><strong style="color:#189A5B;">1280×720</strong> H.264 · 48 kHz Stereo</span>
+              <span><strong style="color:#FB7185;">-14.3 LUFS</strong> broadcast master</span>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:10px;">
+              <a href="./media/everbrick-launch-trailer-v5.mp4" download="Everbrick-Official-Launch-Trailer-v5.mp4" class="btn btn-yellow btn-sm">Download Trailer MP4</a>
+              <a href="https://play.ce-net.com/everbrick/" class="btn btn-primary btn-sm" target="_blank" rel="noopener">Play Live Now</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- The 6 Worlds & Real Open-Source Sets Showcase -->
+    <section class="band" id="worlds">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">Seamless Continent-to-Cosmos Exploration</span>
+            <h2>Six Worlds. One Continuous Brick Universe.</h2>
+          </div>
+          <p>Switch districts below to inspect real captures across every biome, city district, open-source LDraw OMR set, and planetary orbit—zero loading screens between any of them.</p>
+        </div>
+
+        <div class="world-tabs" role="tablist" aria-label="Explore the 6 Worlds of EVERBRICK">
+          <button type="button" class="world-tab active" data-world="metropolis" role="tab" aria-selected="true">
+            <span class="pip" style="background:#F7C92A"></span>1. Metropolis
+          </button>
+          <button type="button" class="world-tab" data-world="vitruvian" role="tab" aria-selected="false">
+            <span class="pip" style="background:#E32929"></span>2. Vitruvian Canals &amp; Colosseum
+          </button>
+          <button type="button" class="world-tab" data-world="harbor" role="tab" aria-selected="false">
+            <span class="pip" style="background:#1D63ED"></span>3. Golden-Gate Harbor
+          </button>
+          <button type="button" class="world-tab" data-world="spaceport" role="tab" aria-selected="false">
+            <span class="pip" style="background:#189A5B"></span>4. Spaceport &amp; Launch
+          </button>
+          <button type="button" class="world-tab" data-world="moon" role="tab" aria-selected="false">
+            <span class="pip" style="background:#94A3B8"></span>5. Real Sphere Moon Colony
+          </button>
+          <button type="button" class="world-tab" data-world="solar" role="tab" aria-selected="false">
+            <span class="pip" style="background:#F59E0B"></span>6. Full Solar System
+          </button>
+        </div>
+
+        <div class="world-panel" aria-live="polite">
+          <div class="world-media" id="worldMediaTrigger" role="button" tabindex="0" aria-label="Open world screenshot fullscreen">
+            <img id="worldImg" src="./media/v46_02_metropolis_avenue_1to1_skyline.png" alt="Metropolis skyscraper avenue in EVERBRICK">
+            <span class="frame-zoom-btn">Full Screen</span>
+          </div>
+
+          <div class="world-details">
+            <span class="world-tag" id="worldBadge">DISTRICT 01 · 1:1 URBAN CORE</span>
+            <h3 id="worldTitle">Metropolis Downtown &amp; Skyscraper Canyon</h3>
+            <p id="worldDesc">Walk across studded zebra crossings between glowing high-rises, weave through yellow taxis and sports cars, or scream through the skyline canyon in a brick-built starfighter.</p>
+
+            <div class="world-metrics">
+              <div class="world-metric">
+                <strong id="worldStat1Val">1:1 Stud Scale</strong>
+                <span id="worldStat1Lbl">Every sidewalk &amp; car hood</span>
+              </div>
+              <div class="world-metric">
+                <strong id="worldStat2Val">OMR Vehicles</strong>
+                <span id="worldStat2Lbl">Real open-source LDraw sets</span>
+              </div>
+            </div>
+
+            <div style="display:flex;gap:10px;flex-wrap:wrap;">
+              <a href="https://play.ce-net.com/everbrick/" class="btn btn-primary btn-sm" target="_blank" rel="noopener">Explore Live</a>
+              <button type="button" class="btn btn-outline btn-sm" id="worldInspectBtn">Inspect Capture</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Dynamic FPS & 1:1 Brick Engine Telemetry Section -->
+    <section class="band band-dark" id="telemetry">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">Verified Real-Hardware Telemetry</span>
+            <h2>Built for 200+ FPS. Ready for Every Screen.</h2>
+          </div>
+          <p>Real measured numbers from our unified engine—delivering silky-smooth play on an iPad in the living room and blazing 289–732 FPS on desktop hardware.</p>
+        </div>
+
+        <div class="telemetry-grid">
+          <article class="spec-card" style="--accent-color:#F7C92A">
+            <div class="spec-value">289–732 FPS</div>
+            <div class="spec-label">GTX 1060 Verified</div>
+            <p class="spec-sub">Real frame-rate range across street, harbor, and orbital camera sweeps.</p>
+          </article>
+
+          <article class="spec-card" style="--accent-color:#38BDF8">
+            <div class="spec-value">171,895</div>
+            <div class="spec-label">Real Bricks @ 257 FPS</div>
+            <p class="spec-sub">Dense 1:1 city geometry rendered simultaneously with zero stutter.</p>
+          </article>
+
+          <article class="spec-card" style="--accent-color:#189A5B">
+            <div class="spec-value">&lt;= 21</div>
+            <div class="spec-label">GPU Draw Calls</div>
+            <p class="spec-sub">Packed instanced brick stream keeps CPU and mobile GPU overhead tiny.</p>
+          </article>
+
+          <article class="spec-card" style="--accent-color:#E32929">
+            <div class="spec-value">15.27 ms</div>
+            <div class="spec-label">1,000,000 Bricks</div>
+            <p class="spec-sub">One million brick instances processed inside a single 60 Hz frame budget.</p>
+          </article>
+
+          <article class="spec-card" style="--accent-color:#F7C92A">
+            <div class="spec-value">40 Sets</div>
+            <div class="spec-label">5,365 Open-Source Parts</div>
+            <p class="spec-sub">Real LDraw OMR cargo ships, aircraft, vehicles, and landmarks.</p>
+          </article>
+
+          <article class="spec-card" style="--accent-color:#38BDF8">
+            <div class="spec-value">3,360</div>
+            <div class="spec-label">Brick Part Catalogue</div>
+            <p class="spec-sub">Studs, slopes, arches, girders, wheels, canopies, and spacecraft wings.</p>
+          </article>
+
+          <article class="spec-card" style="--accent-color:#189A5B">
+            <div class="spec-value">60 / 120 / 200</div>
+            <div class="spec-label">Auto FPS Detail Float</div>
+            <p class="spec-sub">Automatically floats distant detail to lock smooth FPS on every device.</p>
+          </article>
+
+          <article class="spec-card" style="--accent-color:#E32929">
+            <div class="spec-value">0 Three.js</div>
+            <div class="spec-label">Zero Wrapper Bloat</div>
+            <p class="spec-sub">One lean, purpose-built custom brick renderer from street to cosmos.</p>
+          </article>
+        </div>
+
+        <!-- Interactive Dynamic FPS Detail Float Preview -->
+        <div class="fps-float-box">
+          <div>
+            <span class="section-kicker" style="margin-bottom:6px;">Dynamic Detail Float</span>
+            <h3 style="font-family:var(--font-display);font-size:1.45rem;margin:0 0 8px;">Lock Your Target Frame Rate Automatically</h3>
+            <p style="margin:0;color:#CBD5E1;font-size:0.93rem;">EVERBRICK keeps close-up bricks locked at crisp 1:1 stud geometry while smoothly scaling horizon distance for phones, ProMotion iPads, and high-refresh desktops.</p>
+
+            <div class="fps-modes" role="tablist" aria-label="Dynamic FPS Target Modes">
+              <button type="button" class="fps-mode-btn" data-fps="60">Auto 60 FPS · Phone</button>
+              <button type="button" class="fps-mode-btn active" data-fps="120">Auto 120 FPS · iPad Pro</button>
+              <button type="button" class="fps-mode-btn" data-fps="200">Auto 200+ FPS · Desktop</button>
+            </div>
+          </div>
+
+          <div class="fps-meter-panel" aria-live="polite">
+            <div class="fps-bar-row">
+              <div class="fps-bar-head"><span>Target Frame Rate</span><strong id="fpsReadTarget">120 FPS (8.3 ms)</strong></div>
+              <div class="fps-bar-track"><div class="fps-bar-fill" id="fpsBarTarget" style="width:72%;background:#F7C92A"></div></div>
+            </div>
+            <div class="fps-bar-row">
+              <div class="fps-bar-head"><span>1:1 Close-Up Stud Fidelity</span><strong id="fpsReadStuds">100% Locked</strong></div>
+              <div class="fps-bar-track"><div class="fps-bar-fill" id="fpsBarStuds" style="width:100%;background:#189A5B"></div></div>
+            </div>
+            <div class="fps-bar-row">
+              <div class="fps-bar-head"><span>Active Horizon Brick Budget</span><strong id="fpsReadBricks">110,000 live bricks · &lt;= 21 draws</strong></div>
+              <div class="fps-bar-track"><div class="fps-bar-fill" id="fpsBarBricks" style="width:78%;background:#38BDF8"></div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Verified Real Engine Screenshot Gallery -->
+    <section class="band" id="gallery">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">100% Live Engine Captures</span>
+            <h2>Every Frame Straight From the Playable World.</h2>
+          </div>
+          <p>Tap any screenshot to open the high-resolution lightbox and inspect individual brick studs, suspension bridge trusses, open-source ships, and planetary orbits.</p>
+        </div>
+
+        <div class="gallery-grid" id="galleryGrid">
+          <article class="gallery-card featured" data-lb="0" tabindex="0" role="button" aria-label="Inspect Metropolis Street 1:1 Bricks">
+            <div class="gallery-thumb">
+              <img src="./media/v46_01_street_closeup_1to1_bricks.png" alt="Metropolis Street 1:1 close-up bricks" loading="lazy">
+            </div>
+            <div class="gallery-meta">
+              <h3>Metropolis Street · 1:1 Brick Close-Up</h3>
+              <p>Raised cylindrical studs on sidewalks, glowing headlights, yellow taxi, red roadster, crosswalks, and launching starfighter.</p>
+            </div>
+          </article>
+
+          <article class="gallery-card" data-lb="1" tabindex="0" role="button" aria-label="Inspect Vitruvian Colosseum and Canals">
+            <div class="gallery-thumb">
+              <img src="./media/v46_03_vitruvian_colosseum_canals_1to1.png" alt="Vitruvian Colosseum and canals 1:1 bricks" loading="lazy">
+            </div>
+            <div class="gallery-meta">
+              <h3>Vitruvian Colosseum &amp; Canals</h3>
+              <p>Sandstone arches, tiled canal houses, fountain square, monorail deck, and brick jet streaking overhead.</p>
+            </div>
+          </article>
+
+          <article class="gallery-card" data-lb="2" tabindex="0" role="button" aria-label="Inspect Golden-Gate Harbor Bridge Girders">
+            <div class="gallery-thumb">
+              <img src="./media/v46_04_harbor_bridge_1to1_girders.png" alt="Golden-Gate Harbor Bridge 1:1 brick girders" loading="lazy">
+            </div>
+            <div class="gallery-meta">
+              <h3>Golden-Gate Harbor · 1:1 Girders</h3>
+              <p>Crimson suspension towers, cable stays, double-deck roadway, commuter train, and sparkling tiled water below.</p>
+            </div>
+          </article>
+
+          <article class="gallery-card" data-lb="3" tabindex="0" role="button" aria-label="Inspect Harbor Bridge with Open-Source OMR Ships">
+            <div class="gallery-thumb">
+              <img src="./media/v51_03_harbor_bridge_omr_ships.png" alt="Harbor bridge with open-source LDraw OMR cargo ships and helicopter" loading="lazy">
+            </div>
+            <div class="gallery-meta">
+              <h3>Harbor Fleet · Real Open-Source OMR Sets</h3>
+              <p>Brick-built cargo ships cruising beneath the suspension deck with an overhead twin-rotor aircraft.</p>
+            </div>
+          </article>
+
+          <article class="gallery-card" data-lb="4" tabindex="0" role="button" aria-label="Inspect Orbit Ultra Cosmos">
+            <div class="gallery-thumb">
+              <img src="./media/v51_04_orbit_ultra_cosmos.png" alt="Full brick continent in orbit with Moon, Mars, and ringed Saturn" loading="lazy">
+            </div>
+            <div class="gallery-meta">
+              <h3>Continental Orbit &amp; Deep Space</h3>
+              <p>Full six-city continent, volcano, snowy domes, spaceport airfield, real spherical Moon, Mars, and Saturn.</p>
+            </div>
+          </article>
+
+          <article class="gallery-card" data-lb="5" tabindex="0" role="button" aria-label="Inspect Metropolis Avenue Skyline">
+            <div class="gallery-thumb">
+              <img src="./media/v46_02_metropolis_avenue_1to1_skyline.png" alt="Metropolis skyscraper canyon with starfighter flyby" loading="lazy">
+            </div>
+            <div class="gallery-meta">
+              <h3>Metropolis Avenue &amp; Skyway Canyon</h3>
+              <p>Towering studded glass facades, elevated skybridges, and brick spacecraft roaring down the avenue.</p>
+            </div>
+          </article>
+
+          <article class="gallery-card featured" data-lb="6" tabindex="0" role="button" aria-label="Inspect Cislunar Moon Colony and Full Solar System">
+            <div class="gallery-thumb">
+              <img src="./media/v46_06_cislunar_moon_and_solar_system.png" alt="Cislunar Moon crater base, rockets, Sun, Mars, and ringed Saturn" loading="lazy">
+            </div>
+            <div class="gallery-meta">
+              <h3>Cislunar Moon Colony &amp; Full Solar System</h3>
+              <p>Real spherical cratered Moon base, blazing Sun, asteroid belt, brick-fire rockets, Mars, ice moons, and ringed Saturn.</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Brand Identity & Downloadable Media Kit -->
+    <section class="band" id="brand-kit" style="background:rgba(242,236,224,0.55);border-top:1px solid var(--line);border-bottom:1px solid var(--line);">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">Official Brand System &amp; Press Kit</span>
+            <h2>EVERBRICK Visual Identity &amp; Vector Assets.</h2>
+          </div>
+          <div>
+            <a href="./BRANDBOOK.md" download="EVERBRICK-BRANDBOOK.md" class="btn btn-yellow btn-sm">Download BRANDBOOK.md</a>
+          </div>
+        </div>
+
+        <!-- Interactive Color Swatches -->
+        <div class="swatches-grid" aria-label="Official color palette (click any swatch to copy HEX)">
+          <button type="button" class="swatch-card" data-hex="#FAF7F0">
+            <div class="swatch-chip" style="background:#FAF7F0"></div>
+            <div class="swatch-info"><strong>Studio Paper</strong><code>#FAF7F0</code></div>
+          </button>
+          <button type="button" class="swatch-card" data-hex="#091124">
+            <div class="swatch-chip" style="background:#091124"></div>
+            <div class="swatch-info"><strong>Cosmic Night</strong><code>#091124</code></div>
+          </button>
+          <button type="button" class="swatch-card" data-hex="#F7C92A">
+            <div class="swatch-chip" style="background:#F7C92A"></div>
+            <div class="swatch-info"><strong>Brick Yellow</strong><code>#F7C92A</code></div>
+          </button>
+          <button type="button" class="swatch-card" data-hex="#1D63ED">
+            <div class="swatch-chip" style="background:#1D63ED"></div>
+            <div class="swatch-info"><strong>Sky Cobalt</strong><code>#1D63ED</code></div>
+          </button>
+          <button type="button" class="swatch-card" data-hex="#E32929">
+            <div class="swatch-chip" style="background:#E32929"></div>
+            <div class="swatch-info"><strong>Brick Crimson</strong><code>#E32929</code></div>
+          </button>
+          <button type="button" class="swatch-card" data-hex="#189A5B">
+            <div class="swatch-chip" style="background:#189A5B"></div>
+            <div class="swatch-info"><strong>Emerald Leaf</strong><code>#189A5B</code></div>
+          </button>
+        </div>
+
+        <!-- Typography Specimen -->
+        <div class="typography-box">
+          <div class="type-sample">
+            <small>Display Headings · Geometric Bold</small>
+            <div class="type-display-demo">EVERBRICK 2026</div>
+            <div style="font-size:0.8rem;color:var(--ink-soft);margin-top:4px;">Space Grotesk / Outfit · 700–800 · Tight tracking</div>
+          </div>
+          <div class="type-sample">
+            <small>Body &amp; UI Copy · Clean Humanist</small>
+            <div class="type-body-demo">Build Everything. Break Everything. Fly Anywhere across six cities and real planets.</div>
+          </div>
+          <div class="type-sample">
+            <small>Telemetry · Tabular Monospace</small>
+            <div class="type-mono-demo">257 FPS · 171,895 BRICKS · 15.27 ms</div>
+            <div style="font-size:0.8rem;color:var(--ink-soft);margin-top:4px;">JetBrains Mono · tabular-nums</div>
+          </div>
+        </div>
+
+        <!-- Downloadable SVG Logos & Social Card -->
+        <div class="type-and-kit-grid">
+          <article class="kit-card">
+            <div class="kit-preview light-mat">
+              <img src="./everbrick-logo-primary.svg" alt="EVERBRICK Primary Light Lockup SVG">
+            </div>
+            <div class="kit-card-foot">
+              <div>
+                <h3>Primary Horizontal Lockup (Light)</h3>
+                <span>everbrick-logo-primary.svg · 760×200 vector</span>
+              </div>
+              <a href="./everbrick-logo-primary.svg" download="everbrick-logo-primary.svg" class="btn btn-outline btn-sm">Download SVG</a>
+            </div>
+          </article>
+
+          <article class="kit-card">
+            <div class="kit-preview dark-mat">
+              <img src="./everbrick-wordmark-dark.svg" alt="EVERBRICK Dark Cosmic Lockup SVG">
+            </div>
+            <div class="kit-card-foot">
+              <div>
+                <h3>Cosmic Wordmark Lockup (Dark)</h3>
+                <span>everbrick-wordmark-dark.svg · Video &amp; HUD cards</span>
+              </div>
+              <a href="./everbrick-wordmark-dark.svg" download="everbrick-wordmark-dark.svg" class="btn btn-outline btn-sm">Download SVG</a>
+            </div>
+          </article>
+
+          <article class="kit-card">
+            <div class="kit-preview light-mat">
+              <img src="./everbrick-logo-mark.svg" alt="EVERBRICK Isometric Studded Brick Emblem SVG">
+            </div>
+            <div class="kit-card-foot">
+              <div>
+                <h3>Isometric Studded Brick Emblem</h3>
+                <span>everbrick-logo-mark.svg · App icons &amp; avatars</span>
+              </div>
+              <a href="./everbrick-logo-mark.svg" download="everbrick-logo-mark.svg" class="btn btn-outline btn-sm">Download SVG</a>
+            </div>
+          </article>
+
+          <article class="kit-card">
+            <div class="kit-preview social-mat">
+              <img src="./everbrick-social-card.svg" alt="EVERBRICK 1200x630 Social Launch Card SVG">
+            </div>
+            <div class="kit-card-foot">
+              <div>
+                <h3>Launch Social Banner (1200×630)</h3>
+                <span>everbrick-social-card.svg · OpenGraph / X / YouTube</span>
+              </div>
+              <a href="./everbrick-social-card.svg" download="everbrick-social-card.svg" class="btn btn-outline btn-sm">Download SVG</a>
+            </div>
+          </article>
+
+          <article class="kit-card" style="grid-column:1 / -1;">
+            <div class="kit-preview social-mat">
+              <img src="./media/everbrick-studio-key-art.png" alt="EVERBRICK Official 16:9 Studio Key Art">
+            </div>
+            <div class="kit-card-foot">
+              <div>
+                <h3>Official Studio Key Art (16:9 Cinema Master)</h3>
+                <span>media/everbrick-studio-key-art.png · Clean upper-left starry sky reserved for wordmark overlay</span>
+              </div>
+              <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                <a href="./media/everbrick-studio-key-art.png" download="everbrick-studio-key-art.png" class="btn btn-yellow btn-sm">Download Key Art PNG</a>
+                <a href="./media/everbrick-launch-trailer-v5.mp4" download="Everbrick-Official-Launch-Trailer-v5.mp4" class="btn btn-primary btn-sm">Download 20s Trailer MP4 (14 MB)</a>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Clearly Separated Developer Section: Open-Source Engine Architecture -->
+    <section class="band" id="architecture">
+      <div class="container">
+        <div class="dev-arch-card">
+          <div>
+            <span class="section-kicker">For Developers &amp; Contributors</span>
+            <h2>Open-Source Engine Architecture</h2>
+            <p>
+              Under the playful toy-box exterior runs ONE unified, custom-compiled open-source engine compiled cleanly to both WebAssembly and native desktop GPUs. No Three.js wrapper layers, no split codebases, and zero fake showcase dioramas—every single screenshot on this page comes straight from the live playable simulation.
+            </p>
+            <div class="dev-pill-row">
+              <span class="dev-pill">MIT / Apache-2.0</span>
+              <span class="dev-pill">Single-Source WASM + Native</span>
+              <span class="dev-pill">&lt;= 21 GPU Draw Calls</span>
+              <span class="dev-pill">Deterministic Worldgen</span>
+              <span class="dev-pill">LDraw OMR Native Loader</span>
+            </div>
+          </div>
+
+          <ul class="dev-spec-list" aria-label="Technical benchmark specifications">
+            <li><span>GTX 1060 Frame Rate</span><strong>289–732 FPS</strong></li>
+            <li><span>Dense City Scene</span><strong>171,895 bricks @ 257 FPS</strong></li>
+            <li><span>1M Brick Stress Pass</span><strong>15.27 ms</strong></li>
+            <li><span>GPU Draw Budget</span><strong>&lt;= 21 draw calls / frame</strong></li>
+            <li><span>Open-Source Sets</span><strong>40 OMR sets · 5,365 parts</strong></li>
+            <li><span>Brick Catalogue</span><strong>3,360 real part definitions</strong></li>
+            <li><span>Adaptive LOD Governor</span><strong>Auto 60 / 120 / 200 FPS</strong></li>
+            <li><span>Open-Source License</span><strong>100% MIT / Apache-2.0</strong></li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div style="display:flex;align-items:center;gap:12px;">
+        <img src="./everbrick-logo-mark.svg" alt="EVERBRICK Emblem" width="34" height="34">
+        <div>
+          <strong style="color:var(--night);font-family:var(--font-display);">EVERBRICK</strong> · Open-Source Infinite Brick Universe (`MIT / Apache-2.0`)<br>
+          <span style="font-size:0.8rem;">Community brick models powered by open-source LDraw OMR contributors. Independent open-source project.</span>
+        </div>
+      </div>
+
+      <div class="footer-links">
+        <a href="https://play.ce-net.com/everbrick/" target="_blank" rel="noopener">play.ce-net.com/everbrick</a>
+        <a href="#brand-kit">Media Kit</a>
+        <a href="./BRANDBOOK.md" download="EVERBRICK-BRANDBOOK.md">Brandbook</a>
+        <button type="button" class="btn btn-outline btn-sm" id="copyBrandUriFooter">ce://everbrick-brand</button>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Full-Screen Lightbox Modal -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-labelledby="lbTitle">
+    <div class="lightbox-inner">
+      <div class="lightbox-top">
+        <div class="lightbox-title" id="lbTitle">Capture Preview</div>
+        <div class="lightbox-controls">
+          <button type="button" class="btn btn-dark-ghost btn-sm" id="lbPrev" aria-label="Previous screenshot">Prev</button>
+          <button type="button" class="btn btn-dark-ghost btn-sm" id="lbNext" aria-label="Next screenshot">Next</button>
+          <button type="button" class="btn btn-yellow btn-sm" id="lbClose" aria-label="Close lightbox">Close</button>
+        </div>
+      </div>
+      <div class="lightbox-stage">
+        <img id="lbImg" src="" alt="">
+      </div>
+      <div class="lightbox-caption">
+        <span id="lbDesc"></span>
+        <span id="lbCounter" style="font-family:var(--font-mono);color:#F7C92A;"></span>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      const GALLERY = [
+        {
+          src: './media/v46_01_street_closeup_1to1_bricks.png',
+          title: 'Metropolis Street · 1:1 Bricks',
+          desc: 'Real studded sidewalks, yellow taxi, red roadster, crosswalks, minifigures, and launching starfighter.'
+        },
+        {
+          src: './media/v46_03_vitruvian_colosseum_canals_1to1.png',
+          title: 'Vitruvian Canals & Colosseum',
+          desc: 'Sandstone amphitheater arches, Venetian canal houses, monorail skyway, fountain plaza, and brick jet flyby.'
+        },
+        {
+          src: './media/v46_04_harbor_bridge_1to1_girders.png',
+          title: 'Golden-Gate Harbor · 1:1 Girders',
+          desc: 'Crimson brick suspension towers, vertical cables, commuter rail deck, and tiled harbor water.'
+        },
+        {
+          src: './media/v51_03_harbor_bridge_omr_ships.png',
+          title: 'Harbor Fleet · Open-Source LDraw OMR Sets',
+          desc: 'Brick-built cargo vessels steaming beneath the crimson suspension span with overhead rescue rotorcraft.'
+        },
+        {
+          src: './media/v51_04_orbit_ultra_cosmos.png',
+          title: 'Continental Orbit & Deep Space',
+          desc: 'Entire 6-city brick continent, volcano, snowy domes, airfield, real spherical Moon, red Mars, and ringed Saturn.'
+        },
+        {
+          src: './media/v46_02_metropolis_avenue_1to1_skyline.png',
+          title: 'Metropolis Avenue & Skyscraper Canyon',
+          desc: 'Studded high-rise facades, elevated skybridges, busy street intersection, and glowing blue thruster flyby.'
+        },
+        {
+          src: './media/v46_06_cislunar_moon_and_solar_system.png',
+          title: 'Real Sphere Moon Colony & Full Solar System',
+          desc: 'Cratered spherical Moon base, blazing Sun, asteroid belt, brick-fire rockets, Mars, ice moons, and ringed Saturn.'
+        }
+      ];
+
+      const WORLDS = {
+        metropolis: {
+          lbIndex: 5,
+          badge: 'DISTRICT 01 · 1:1 URBAN CORE',
+          title: 'Metropolis Downtown & Skyscraper Canyon',
+          desc: 'Walk across studded zebra crossings between glowing high-rises, weave past yellow taxis and brick roadsters, or dive straight down the skyscraper canyon in a spacecraft.',
+          stat1Val: '1:1 Stud Scale',
+          stat1Lbl: 'Every sidewalk, car & tower',
+          stat2Val: '171,895 Bricks',
+          stat2Lbl: 'Rendered live at 257 FPS'
+        },
+        vitruvian: {
+          lbIndex: 1,
+          badge: 'DISTRICT 02 · CLASSIC ARCHITECTURE',
+          title: 'Vitruvian Canals & Sandstone Colosseum',
+          desc: 'Explore a multi-tiered brick Colosseum, colorful canal-side townhomes, public fountain plazas, a domed Acropolis, and an elevated monorail gliding over the water.',
+          stat1Val: 'Arches & Domes',
+          stat1Lbl: 'Built from 3,360-part catalogue',
+          stat2Val: 'Live Monorail',
+          stat2Lbl: 'Seamless district transit'
+        },
+        harbor: {
+          lbIndex: 3,
+          badge: 'DISTRICT 03 · MARITIME & BRIDGE',
+          title: 'Golden-Gate Harbor & Open-Source Fleet',
+          desc: 'Cross the crimson brick suspension bridge, watch real open-source LDraw OMR cargo ships steam through the bay, and hover overhead in twin-rotor rescue aircraft.',
+          stat1Val: '40 OMR Sets',
+          stat1Lbl: '5,365 authentic brick parts',
+          stat2Val: '1:1 Girders',
+          stat2Lbl: 'Full cable-stayed brick trusses'
+        },
+        spaceport: {
+          lbIndex: 0,
+          badge: 'DISTRICT 04 · RUNWAY TO ORBIT',
+          title: 'Spaceport, Volcano & Seamless Launch',
+          desc: 'Roll down a 240+ stud brick runway beside snowy mountain domes and an active volcano, ignite your brick-fire thrusters, and climb straight out of the atmosphere without a single cut.',
+          stat1Val: '0 Loading Screens',
+          stat1Lbl: 'Continuous ground-to-space',
+          stat2Val: '240+ Stud Runway',
+          stat2Lbl: 'Jets, shuttles & orbital rockets'
+        },
+        moon: {
+          lbIndex: 6,
+          badge: 'WORLD 05 · REAL SPHERICAL BODY',
+          title: 'Real Sphere Moon Colony & Crater Base',
+          desc: 'Approach a genuine spherical Moon crafted from curved brick topography, touch down inside the cratered lunar outpost, and look back at your glowing brick continent hanging in the stars.',
+          stat1Val: 'True Sphere',
+          stat1Lbl: '360° planetary surface gravity',
+          stat2Val: 'Crater Outpost',
+          stat2Lbl: 'Lunar habitats & rover pads'
+        },
+        solar: {
+          lbIndex: 4,
+          badge: 'WORLD 06 · CONTINUOUS COSMOS',
+          title: 'Full Brick Solar System & Ringed Worlds',
+          desc: 'Chart a course past the blazing Sun, dodge through a drifting asteroid belt, skim the crimson canyons of Mars, and orbit the icy rings of Saturn—all inside one unified brick simulation.',
+          stat1Val: '<= 21 Draw Calls',
+          stat1Lbl: 'Whole solar system in real time',
+          stat2Val: '289–732 FPS',
+          stat2Lbl: 'Verified on GTX 1060 desktop'
+        }
+      };
+
+      const FPS_MODES = {
+        '60': {
+          target: '60 FPS (16.6 ms · Battery Friendly)',
+          targetPct: '42%',
+          studs: '100% Locked 1:1 Up Close',
+          bricks: '65,000 live bricks · <= 21 draws',
+          bricksPct: '52%'
+        },
+        '120': {
+          target: '120 FPS (8.3 ms · iPad ProMotion)',
+          targetPct: '74%',
+          studs: '100% Locked 1:1 Up Close',
+          bricks: '110,000 live bricks · <= 21 draws',
+          bricksPct: '76%'
+        },
+        '200': {
+          target: '200–732 FPS (<= 5.0 ms · Desktop Ultra)',
+          targetPct: '100%',
+          studs: '100% Locked 1:1 Up Close',
+          bricks: '171,895+ live bricks · <= 21 draws',
+          bricksPct: '100%'
+        }
+      };
+
+      // Toast helper
+      const toastEl = document.getElementById('toast');
+      let toastTimer = null;
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2400);
+      }
+
+      function copyText(text, label) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => showToast('Copied ' + label + ': ' + text)).catch(() => showToast(label + ': ' + text));
+        } else {
+          showToast(label + ': ' + text);
+        }
+      }
+
+      document.getElementById('copyCeUriHeader').addEventListener('click', () => copyText('ce://everbrick', 'CE-Net URI'));
+      document.getElementById('copyCeUriHero').addEventListener('click', () => copyText('ce://everbrick', 'CE-Net URI'));
+      document.getElementById('copyBrandUriFooter').addEventListener('click', () => copyText('ce://everbrick-brand', 'Brand URI'));
+
+      // Swatch click-to-copy
+      document.querySelectorAll('.swatch-card').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const hex = btn.getAttribute('data-hex');
+          copyText(hex, 'Brand HEX');
+        });
+      });
+
+      // Hero switcher
+      let currentHeroIndex = 0;
+      const heroImg = document.getElementById('heroMainImg');
+      const heroCapTitle = document.getElementById('heroCapTitle');
+      const heroCapDesc = document.getElementById('heroCapDesc');
+      const heroThumbs = document.querySelectorAll('.hero-thumb');
+
+      function setHero(index) {
+        currentHeroIndex = index;
+        const item = GALLERY[index];
+        heroImg.src = item.src;
+        heroImg.alt = item.title;
+        heroCapTitle.textContent = item.title;
+        heroCapDesc.textContent = item.desc;
+        heroThumbs.forEach((t, i) => t.classList.toggle('active', i === index));
+      }
+
+      heroThumbs.forEach((btn) => {
+        btn.addEventListener('click', () => setHero(Number(btn.dataset.index)));
+      });
+
+      // 6 Worlds switcher
+      let currentWorldLbIndex = WORLDS.metropolis.lbIndex;
+      const worldTabs = document.querySelectorAll('.world-tab');
+      const worldImg = document.getElementById('worldImg');
+      const worldBadge = document.getElementById('worldBadge');
+      const worldTitle = document.getElementById('worldTitle');
+      const worldDesc = document.getElementById('worldDesc');
+      const worldStat1Val = document.getElementById('worldStat1Val');
+      const worldStat1Lbl = document.getElementById('worldStat1Lbl');
+      const worldStat2Val = document.getElementById('worldStat2Val');
+      const worldStat2Lbl = document.getElementById('worldStat2Lbl');
+
+      function setWorld(key) {
+        const w = WORLDS[key];
+        if (!w) return;
+        currentWorldLbIndex = w.lbIndex;
+        const g = GALLERY[w.lbIndex];
+        worldImg.src = g.src;
+        worldImg.alt = w.title;
+        worldBadge.textContent = w.badge;
+        worldTitle.textContent = w.title;
+        worldDesc.textContent = w.desc;
+        worldStat1Val.textContent = w.stat1Val;
+        worldStat1Lbl.textContent = w.stat1Lbl;
+        worldStat2Val.textContent = w.stat2Val;
+        worldStat2Lbl.textContent = w.stat2Lbl;
+        worldTabs.forEach((tab) => {
+          const isMatch = tab.dataset.world === key;
+          tab.classList.toggle('active', isMatch);
+          tab.setAttribute('aria-selected', isMatch ? 'true' : 'false');
+        });
+      }
+
+      worldTabs.forEach((tab) => {
+        tab.addEventListener('click', () => setWorld(tab.dataset.world));
+      });
+
+      // Dynamic FPS mode buttons
+      const fpsButtons = document.querySelectorAll('.fps-mode-btn');
+      const fpsReadTarget = document.getElementById('fpsReadTarget');
+      const fpsBarTarget = document.getElementById('fpsBarTarget');
+      const fpsReadStuds = document.getElementById('fpsReadStuds');
+      const fpsReadBricks = document.getElementById('fpsReadBricks');
+      const fpsBarBricks = document.getElementById('fpsBarBricks');
+
+      fpsButtons.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const m = FPS_MODES[btn.dataset.fps];
+          if (!m) return;
+          fpsReadTarget.textContent = m.target;
+          fpsBarTarget.style.width = m.targetPct;
+          fpsReadStuds.textContent = m.studs;
+          fpsReadBricks.textContent = m.bricks;
+          fpsBarBricks.style.width = m.bricksPct;
+          fpsButtons.forEach((b) => b.classList.toggle('active', b === btn));
+        });
+      });
+
+      // Lightbox logic
+      const lb = document.getElementById('lightbox');
+      const lbImg = document.getElementById('lbImg');
+      const lbTitle = document.getElementById('lbTitle');
+      const lbDesc = document.getElementById('lbDesc');
+      const lbCounter = document.getElementById('lbCounter');
+      let lbIndex = 0;
+
+      function openLightbox(idx) {
+        lbIndex = (idx + GALLERY.length) % GALLERY.length;
+        const item = GALLERY[lbIndex];
+        lbImg.src = item.src;
+        lbImg.alt = item.title;
+        lbTitle.textContent = item.title;
+        lbDesc.textContent = item.desc;
+        lbCounter.textContent = (lbIndex + 1) + ' / ' + GALLERY.length;
+        lb.classList.add('open');
+        document.body.style.overflow = 'hidden';
+      }
+
+      function closeLightbox() {
+        lb.classList.remove('open');
+        document.body.style.overflow = '';
+      }
+
+      document.getElementById('heroFrameTrigger').addEventListener('click', () => openLightbox(currentHeroIndex));
+      document.getElementById('worldMediaTrigger').addEventListener('click', () => openLightbox(currentWorldLbIndex));
+      document.getElementById('worldInspectBtn').addEventListener('click', () => openLightbox(currentWorldLbIndex));
+      document.querySelectorAll('.gallery-card').forEach((card) => {
+        card.addEventListener('click', () => openLightbox(Number(card.dataset.lb)));
+        card.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openLightbox(Number(card.dataset.lb));
+          }
+        });
+      });
+
+      document.getElementById('lbPrev').addEventListener('click', () => openLightbox(lbIndex - 1));
+      document.getElementById('lbNext').addEventListener('click', () => openLightbox(lbIndex + 1));
+      document.getElementById('lbClose').addEventListener('click', closeLightbox);
+      lb.addEventListener('click', (e) => {
+        if (e.target === lb) closeLightbox();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (!lb.classList.contains('open')) return;
+        if (e.key === 'Escape') closeLightbox();
+        if (e.key === 'ArrowLeft') openLightbox(lbIndex - 1);
+        if (e.key === 'ArrowRight') openLightbox(lbIndex + 1);
+      });
+    })();
+  </script>
+</body>
+</html>

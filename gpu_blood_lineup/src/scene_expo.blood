@@ -1,0 +1,522 @@
+namespace everbrick_lineup
+
+// Zone A (ALL 40 Real Official LDraw OMR 3D LEGO Sets + Sunlit Runway + Multi-Brick Harbor Pool)
+// + Zone B (25,235-Part Brick Families Gallery + 16-Material PBR Showcase + Live 8T->24T Technic Gear Rig + 10 Minifigures)
+
+// Well-known AnimGroup IDs (1..30)
+pub const AG_SOPWITH: u32     = 1u32
+pub const AG_XWING: u32       = 2u32
+pub const AG_HELI_BODY: u32   = 3u32
+pub const AG_HELI_ROTOR: u32  = 4u32
+pub const AG_CAR_POLICE: u32  = 5u32
+pub const AG_CAR_REPAIR: u32  = 6u32
+pub const AG_CAR_TIPPER: u32  = 7u32
+pub const AG_CAR_TOW: u32     = 8u32
+pub const AG_CAR_LOG: u32     = 9u32
+pub const AG_BOAT_0: u32      = 10u32
+pub const AG_BOAT_1: u32      = 11u32
+pub const AG_BOAT_2: u32      = 12u32
+pub const AG_BOAT_3: u32      = 13u32
+pub const AG_SUB: u32         = 14u32
+pub const AG_GEAR_8T: u32     = 15u32
+pub const AG_GEAR_16T: u32    = 16u32
+pub const AG_GEAR_24T: u32    = 17u32
+pub const AG_GEAR_12T: u32    = 18u32
+pub const AG_FIG_WAVE_1: u32  = 19u32
+pub const AG_FIG_WAVE_2: u32  = 20u32
+pub const AG_FIG_WAVE_3: u32  = 21u32
+
+pub struct ExpoMeta {
+    pub omr_loaded: u32
+    pub omr_raw_parts: u32
+    pub omr_gpu_instances: u32
+    pub total_instances: u32
+    pub pivots_x: Vec<f32>
+    pub pivots_y: Vec<f32>
+    pub pivots_z: Vec<f32>
+}
+
+priv fn set_pivot(mut px: Vec<f32>, mut py: Vec<f32>, mut pz: Vec<f32>, ag: u32, x: f32, y: f32, z: f32) {
+    if ag < MAX_ANIM_GROUPS {
+        px[ag.to_u64()] = x
+        py[ag.to_u64()] = y
+        pz[ag.to_u64()] = z
+    }
+}
+
+// Sunlit Museum Showroom Display Plinth under each real LDraw OMR model
+priv fn add_omr_plinth(mut sb: SceneBuf, cx: f32, cz: f32, hw: f32, hl: f32, trim_col: u32) {
+    let w: f32 = std.f32.clamp(hw + 2.2f32, 6.2f32, 16.5f32)
+    let l: f32 = std.f32.clamp(hl + 2.2f32, 6.2f32, 16.5f32)
+    // Lower bevelled white plinth slab
+    push_box(mut sb, cx, 0.36f32, cz, w, 0.36f32, l, SHAPE_TILE_2X4, COL_WHITE)
+    // Category accent trim stripe
+    push_box(mut sb, cx, 0.84f32, cz, w - 0.35f32, 0.16f32, l - 0.35f32, SHAPE_TILE_2X4, trim_col)
+    // Crisp top presentation deck (top surface at Y = 1.24)
+    push_box(mut sb, cx, 1.10f32, cz, w - 0.55f32, 0.14f32, l - 0.55f32, SHAPE_TILE_2X4, COL_WARM_CREAM)
+    // Small front nameplate badge on -Z edge
+    push_box(mut sb, cx, 0.62f32, cz - l - 0.15f32, std.f32.min(w * 0.55f32, 4.4f32), 0.34f32, 0.20f32, SHAPE_TILE_2X4, COL_SLATE)
+    push_mat_box(mut sb, cx, 0.64f32, cz - l - 0.36f32, std.f32.min(w * 0.44f32, 3.6f32), 0.18f32, 0.08f32, SHAPE_TILE_2X4, trim_col, MAT_EMISSIVE, false, true)
+}
+
+pub struct ExpoScene {
+    pub buf: SceneBuf
+    pub meta: ExpoMeta
+}
+
+priv fn emit_minifig_part(mut sb: SceneBuf, bx: f32, by: f32, bz: f32, q: [f32], sc: f32,
+                          lx: f32, ly: f32, lz: f32, hx: f32, hy: f32, hz: f32,
+                          sh: u32, col: u32, ag: u32) {
+    let rp: Vec<f32> = qrot_host(q, lx * sc, ly * sc, lz * sc)
+    push_inst(mut sb, bx + rp[0u64], by + rp[1u64], bz + rp[2u64],
+              hx * sc, hy * sc, hz * sc,
+              q[0u64], q[1u64], q[2u64], q[3u64],
+              sh, col, MAT_ABS, false, false, ag)
+}
+
+// Articulated LEGO Minifigure with optional waving right arm (anim_group > 0)
+priv fn add_lego_minifig(mut sb: SceneBuf,
+                         bx: f32, by: f32, bz: f32, yaw: f32, sc: f32,
+                         jacket_col: u32, pants_col: u32, hat_col: u32,
+                         wave_ag: u32,
+                         mut px: Vec<f32>, mut py: Vec<f32>, mut pz: Vec<f32>) {
+    let q: Vec<f32> = quat_yaw(yaw)
+    // Feet & legs
+    emit_minifig_part(mut sb, bx, by, bz, q, sc, -0.48f32, 0.28f32, -0.10f32, 0.38f32, 0.28f32, 0.48f32, SHAPE_BRICK_1X2, COL_BLACK, 0u32)
+    emit_minifig_part(mut sb, bx, by, bz, q, sc,  0.48f32, 0.28f32,  0.08f32, 0.38f32, 0.28f32, 0.48f32, SHAPE_BRICK_1X2, COL_BLACK, 0u32)
+    emit_minifig_part(mut sb, bx, by, bz, q, sc, -0.48f32, 1.18f32, -0.04f32, 0.36f32, 0.68f32, 0.38f32, SHAPE_TILE_2X4, pants_col, 0u32)
+    emit_minifig_part(mut sb, bx, by, bz, q, sc,  0.48f32, 1.18f32,  0.04f32, 0.36f32, 0.68f32, 0.38f32, SHAPE_TILE_2X4, pants_col, 0u32)
+    // Belt + gold buckle
+    emit_minifig_part(mut sb, bx, by, bz, q, sc, 0.0f32, 2.02f32, 0.0f32, 0.90f32, 0.22f32, 0.46f32, SHAPE_TILE_2X4, COL_BLACK, 0u32)
+    emit_minifig_part(mut sb, bx, by, bz, q, sc, 0.0f32, 2.04f32, -0.46f32, 0.22f32, 0.14f32, 0.08f32, SHAPE_TILE_2X4, COL_GOLD, 0u32)
+    // Torso + badge + backpack
+    emit_minifig_part(mut sb, bx, by, bz, q, sc, 0.0f32, 3.08f32, 0.0f32, 0.92f32, 0.88f32, 0.48f32, SHAPE_TILE_2X4, jacket_col, 0u32)
+    emit_minifig_part(mut sb, bx, by, bz, q, sc, 0.0f32, 3.16f32, -0.49f32, 0.50f32, 0.46f32, 0.06f32, SHAPE_TILE_2X4, COL_WHITE, 0u32)
+    emit_minifig_part(mut sb, bx, by, bz, q, sc, 0.0f32, 3.05f32,  0.64f32, 0.68f32, 0.72f32, 0.28f32, SHAPE_BRICK_2X2, COL_TAN, 0u32)
+    // Left arm & yellow C-hand (static)
+    emit_minifig_part(mut sb, bx, by, bz, q, sc, -1.18f32, 3.25f32, 0.0f32, 0.26f32, 0.62f32, 0.26f32, SHAPE_CYLINDER, jacket_col, 0u32)
+    emit_minifig_part(mut sb, bx, by, bz, q, sc, -1.26f32, 2.52f32, -0.14f32, 0.24f32, 0.24f32, 0.24f32, SHAPE_CYLINDER, COL_YELLOW, 0u32)
+    // Right arm & hand (animated waving if wave_ag > 0!)
+    if wave_ag > 0u32 {
+        let piv: Vec<f32> = qrot_host(q, 1.15f32 * sc, 3.72f32 * sc, 0.0f32)
+        set_pivot(mut px, mut py, mut pz, wave_ag, bx + piv[0u64], by + piv[1u64], bz + piv[2u64])
+    }
+    emit_minifig_part(mut sb, bx, by, bz, q, sc, 1.18f32, 3.25f32, 0.0f32, 0.26f32, 0.62f32, 0.26f32, SHAPE_CYLINDER, jacket_col, wave_ag)
+    emit_minifig_part(mut sb, bx, by, bz, q, sc, 1.26f32, 2.52f32, -0.14f32, 0.24f32, 0.24f32, 0.24f32, SHAPE_CYLINDER, COL_YELLOW, wave_ag)
+    // Classic Cylindrical Yellow LEGO Head + Smile Eyes + Neck Stud + Hardhat/Cap!
+    emit_minifig_part(mut sb, bx, by, bz, q, sc, 0.0f32, 4.18f32, 0.0f32, 0.34f32, 0.24f32, 0.34f32, SHAPE_CYLINDER, COL_YELLOW, 0u32)
+    emit_minifig_part(mut sb, bx, by, bz, q, sc, 0.0f32, 4.86f32, 0.0f32, 0.66f32, 0.62f32, 0.66f32, SHAPE_CYLINDER, COL_YELLOW, 0u32)
+    emit_minifig_part(mut sb, bx, by, bz, q, sc, -0.22f32, 4.98f32, -0.64f32, 0.10f32, 0.11f32, 0.06f32, SHAPE_STUD_1X1, COL_BLACK, 0u32)
+    emit_minifig_part(mut sb, bx, by, bz, q, sc,  0.22f32, 4.98f32, -0.64f32, 0.10f32, 0.11f32, 0.06f32, SHAPE_STUD_1X1, COL_BLACK, 0u32)
+    emit_minifig_part(mut sb, bx, by, bz, q, sc, 0.0f32, 5.56f32, 0.0f32, 0.74f32, 0.38f32, 0.74f32, SHAPE_DOME, hat_col, 0u32)
+    emit_minifig_part(mut sb, bx, by, bz, q, sc, 0.0f32, 5.36f32, -0.42f32, 0.76f32, 0.10f32, 0.44f32, SHAPE_TILE_2X4, hat_col, 0u32)
+}
+
+// =========================================================================
+// SUNLIT STUDDED LEGO SHOWROOM FLOOR + AVIATION RUNWAY + HARBOR POOL BASIN
+// =========================================================================
+priv fn build_showroom_floor_and_runway(mut sb: SceneBuf) {
+    // 1. Bright Sunlit White & Light-Gray Studded LEGO Showroom Floor Plaza (X in [-190, 248], Z in [-46, 232])
+    // Clean grid of large chamfered LEGO showroom tiles & subtle studded accent strips
+    let ix: i32 = -188i32
+    while ix < 248i32 {
+        let iz: i32 = -44i32
+        while iz < 232i32 {
+            let cx: f32 = ix.to_f32() + 8.0f32
+            let cz: f32 = iz.to_f32() + 8.0f32
+            // Skip recessed Harbor Pool water basin opening (X in [28, 146], Z in [92, 148])
+            let in_pool: bool = cx > 26.0f32 && cx < 148.0f32 && cz > 90.0f32 && cz < 150.0f32
+            if !in_pool {
+                let is_runway: bool = cz > -40.0f32 && cz < -14.0f32 && cx > -165.0f32 && cx < 165.0f32
+                let checker: bool = (((ix / 16i32) + (iz / 16i32)) & 1i32) == 0i32
+                let col: u32 = if is_runway {
+                    COL_ASPHALT
+                } else if checker {
+                    COL_WHITE
+                } else {
+                    0xFFE4E8ECu32
+                }
+                push_box(mut sb, cx, -0.35f32, cz, 7.95f32, 0.35f32, 7.95f32, SHAPE_TILE_2X4, col)
+            }
+            iz += 16i32
+        }
+        ix += 16i32
+    }
+
+    // Crisp studded LEGO showroom aisle borders along the boulevard & zone edges!
+    for s in -20i32..21i32 {
+        let rx: f32 = s.to_f32() * 8.0f32
+        // Runway white dashed centerline + yellow edge lines + glowing green/amber approach edge studs!
+        push_box(mut sb, rx, 0.06f32, -26.0f32, 2.2f32, 0.06f32, 0.42f32, SHAPE_TILE_2X4, COL_WHITE)
+        push_box(mut sb, rx, 0.06f32, -37.2f32, 3.8f32, 0.06f32, 0.32f32, SHAPE_TILE_2X4, COL_YELLOW)
+        push_box(mut sb, rx, 0.06f32, -14.8f32, 3.8f32, 0.06f32, 0.32f32, SHAPE_TILE_2X4, COL_YELLOW)
+        if (s % 2i32) == 0i32 {
+            push_mat_box(mut sb, rx, 0.24f32, -38.4f32, 0.42f32, 0.24f32, 0.42f32, SHAPE_STUD_1X1, COL_GLOW_LIME, MAT_EMISSIVE, false, true)
+            push_mat_box(mut sb, rx, 0.24f32, -13.6f32, 0.42f32, 0.24f32, 0.42f32, SHAPE_STUD_1X1, COL_GLOW_AMBER, MAT_EMISSIVE, false, true)
+        }
+    }
+
+    // Studded Boulevard Accent Strips separating Rows 1, 2, 3 & 4 (makes the LEGO scale unmistakable!)
+    for bi in -38i32..40i32 {
+        let bx: f32 = bi.to_f32() * 4.0f32
+        push_box(mut sb, bx, 0.14f32, -11.5f32, 1.98f32, 0.14f32, 0.98f32, SHAPE_BRICK_2X4, COL_RED)
+        push_box(mut sb, bx, 0.14f32,  19.0f32, 1.98f32, 0.14f32, 0.98f32, SHAPE_BRICK_2X4, COL_SKY_BLUE)
+        push_box(mut sb, bx, 0.14f32,  56.0f32, 1.98f32, 0.14f32, 0.98f32, SHAPE_BRICK_2X4, COL_BLUE)
+    }
+
+    // 2. SHIMMERING MULTI-BRICK LEGO HARBOR POOL BASIN (X in [28, 147], Z in [91, 149])
+    // Bright aqua-blue tiled pool floor at Y = -0.60 so translucent water bricks glow like a real sunlit LEGO pool!
+    push_box(mut sb, 87.5f32, -0.85f32, 120.0f32, 60.5f32, 0.35f32, 30.0f32, SHAPE_TILE_2X4, COL_TEAL)
+    // Raised crisp white & light-gray LEGO promenade coping walls framing all 4 sides of the Harbor Pool!
+    push_box(mut sb, 87.5f32, 0.90f32,  91.0f32, 61.5f32, 0.90f32, 1.6f32, SHAPE_BRICK_2X4, COL_WHITE)
+    push_box(mut sb, 87.5f32, 0.90f32, 149.0f32, 61.5f32, 0.90f32, 1.6f32, SHAPE_BRICK_2X4, COL_WHITE)
+    push_box(mut sb, 27.5f32, 0.90f32, 120.0f32,  1.6f32, 0.90f32, 29.0f32, SHAPE_BRICK_2X4, COL_WHITE)
+    push_box(mut sb, 147.5f32, 0.90f32, 120.0f32, 1.6f32, 0.90f32, 29.0f32, SHAPE_BRICK_2X4, COL_WHITE)
+    // Harbor Pool decorative navy bollards & glowing marine lanterns around the basin rim!
+    for b in 0i32..7i32 {
+        let bx: f32 = 34.0f32 + b.to_f32() * 18.0f32
+        push_box(mut sb, bx, 2.3f32, 91.0f32, 0.55f32, 0.65f32, 0.55f32, SHAPE_CYLINDER, COL_DARK_BLUE)
+        push_mat_box(mut sb, bx, 3.15f32, 91.0f32, 0.42f32, 0.35f32, 0.42f32, SHAPE_STUD_1X1, COL_GLOW_CYAN, MAT_EMISSIVE, false, true)
+    }
+
+    // 3. Lush Green Garden Terrace Floor under Row 4A Classic Buildings (X in [-136, +12], Z in [94, 146])
+    push_box(mut sb, -62.0f32, 0.25f32, 120.0f32, 74.0f32, 0.25f32, 26.0f32, SHAPE_TILE_2X4, COL_GREEN)
+    // Brick trees & glowing classic park lamps accenting the Classic Buildings terrace
+    for ti in 0i32..5i32 {
+        let tx: f32 = -130.0f32 + ti.to_f32() * 34.0f32
+        push_mat_box(mut sb, tx, 2.2f32, 98.5f32, 0.55f32, 2.0f32, 0.55f32, SHAPE_CYLINDER, COL_BROWN, MAT_WOOD, false, false)
+        push_box(mut sb, tx, 5.2f32, 98.5f32, 2.2f32, 2.0f32, 2.2f32, SHAPE_CONE_1X1, COL_GREEN)
+        push_box(mut sb, tx, 7.6f32, 98.5f32, 1.5f32, 1.6f32, 1.5f32, SHAPE_CONE_1X1, COL_LIME)
+        // Streetlamp
+        push_mat_box(mut sb, tx + 16.0f32, 3.8f32, 96.5f32, 0.24f32, 3.6f32, 0.24f32, SHAPE_CYLINDER, COL_BLACK, MAT_METAL, false, false)
+        push_mat_box(mut sb, tx + 16.0f32, 7.6f32, 96.5f32, 0.65f32, 0.65f32, 0.65f32, SHAPE_DOME, COL_GLOW_WHITE, MAT_EMISSIVE, false, true)
+    }
+}
+
+// =========================================================================
+// ZONE B: THE 25,235-PART LEGO BRICK & 16-MATERIAL CATALOG GALLERY!
+// Located right beside the Harbor Pool (X in [162, 238], Z in [34, 134])
+// =========================================================================
+priv fn build_catalog_gallery(mut sb: SceneBuf,
+                              mut px: Vec<f32>, mut py: Vec<f32>, mut pz: Vec<f32>) {
+    // Elevated pristine exhibition gallery carpet floor
+    push_box(mut sb, 200.0f32, 0.28f32, 84.0f32, 38.0f32, 0.28f32, 52.0f32, SHAPE_TILE_2X4, COL_WARM_CREAM)
+    push_box(mut sb, 200.0f32, 0.58f32, 33.0f32, 38.0f32, 0.14f32, 1.2f32, SHAPE_TILE_2X4, COL_ORANGE)
+    push_box(mut sb, 200.0f32, 0.58f32, 135.0f32, 38.0f32, 0.14f32, 1.2f32, SHAPE_TILE_2X4, COL_TEAL)
+
+    // ---------------------------------------------------------------------
+    // TABLE 1 (Z = 44..64): ALL ICONIC LEGO BRICK SHAPES & FAMILIES GALLERY
+    // ---------------------------------------------------------------------
+    let t1x: f32 = 198.0f32
+    let t1z: f32 = 54.0f32
+    let t1y: f32 = 3.20f32
+    push_box(mut sb, t1x, 1.40f32, t1z, 28.0f32, 1.40f32, 9.8f32, SHAPE_TILE_2X4, COL_WHITE)
+    push_box(mut sb, t1x, 2.95f32, t1z, 28.4f32, 0.26f32, 10.2f32, SHAPE_TILE_2X4, COL_LBG)
+    push_box(mut sb, t1x, 1.40f32, t1z - 9.95f32, 26.0f32, 0.35f32, 0.18f32, SHAPE_TILE_2X4, COL_RED)
+
+    // Row 1A (Front edge of Table 1, Z = 48.5): Standard Studded Bricks (1x1, 1x2, 2x2, 2x4, 2x6, 2x8), Plates & Smooth Tiles!
+    let r1z: f32 = t1z - 4.6f32
+    push_box(mut sb, 174.0f32, t1y + 1.15f32, r1z, 1.1f32, 1.15f32, 1.1f32, SHAPE_STUD_1X1, COL_RED)
+    push_box(mut sb, 178.5f32, t1y + 1.35f32, r1z, 2.1f32, 1.35f32, 1.1f32, SHAPE_BRICK_1X2, COL_ORANGE)
+    push_box(mut sb, 184.5f32, t1y + 1.40f32, r1z, 2.2f32, 1.40f32, 2.2f32, SHAPE_BRICK_2X2, COL_YELLOW)
+    push_box(mut sb, 192.5f32, t1y + 1.45f32, r1z, 4.0f32, 1.45f32, 2.1f32, SHAPE_BRICK_2X4, COL_RED)
+    // Iconic 2x8 Studded Mega-Brick (two fused 2x4s)
+    push_box(mut sb, 202.0f32, t1y + 1.45f32, r1z, 3.6f32, 1.45f32, 2.0f32, SHAPE_BRICK_2X4, COL_BLUE)
+    push_box(mut sb, 209.2f32, t1y + 1.45f32, r1z, 3.6f32, 1.45f32, 2.0f32, SHAPE_BRICK_2X4, COL_BLUE)
+    // Thin Plate 2x4 + Smooth Glossy Tile 2x4 + Jumper Plate 1x2
+    push_box(mut sb, 217.5f32, t1y + 0.55f32, r1z, 3.4f32, 0.55f32, 1.9f32, SHAPE_BRICK_2X4, COL_GREEN)
+    push_box(mut sb, 223.8f32, t1y + 0.55f32, r1z, 2.4f32, 0.55f32, 1.9f32, SHAPE_TILE_2X4, COL_WHITE)
+
+    // Row 1B (Back edge of Table 1, Z = 58.5): 45-deg & 33-deg Frosted Slopes, Curved Wedges, Cheese Slopes, Jumper, Hollow Arch, Cylinder, Cone, Dome & Rubber Tire!
+    let r2z: f32 = t1z + 4.4f32
+    push_yaw_box(mut sb, 174.0f32, t1y + 1.55f32, r2z, 2.2f32, 1.55f32, 2.2f32, -0.5f32, SHAPE_SLOPE_45, COL_RED, MAT_ABS, false, false, 0u32)
+    push_yaw_box(mut sb, 180.5f32, t1y + 1.35f32, r2z, 2.8f32, 1.35f32, 2.1f32, -0.5f32, SHAPE_SLOPE_33, COL_BLUE, MAT_ABS, false, false, 0u32)
+    push_yaw_box(mut sb, 187.5f32, t1y + 1.45f32, r2z, 2.6f32, 1.45f32, 2.1f32, -0.5f32, SHAPE_CURVED_WEDGE, COL_ORANGE, MAT_ABS, false, false, 0u32)
+    push_yaw_box(mut sb, 193.5f32, t1y + 1.10f32, r2z, 1.5f32, 1.10f32, 1.5f32, -0.4f32, SHAPE_CHEESE_SLOPE, COL_YELLOW, MAT_ABS, false, false, 0u32)
+    push_box(mut sb, 198.5f32, t1y + 0.72f32, r2z, 2.1f32, 0.72f32, 1.4f32, SHAPE_FOAM_PLATE, COL_TEAL)
+    push_box(mut sb, 205.5f32, t1y + 2.15f32, r2z, 3.2f32, 2.15f32, 1.4f32, SHAPE_ARCH, COL_TAN)
+    push_box(mut sb, 211.8f32, t1y + 1.85f32, r2z, 1.5f32, 1.85f32, 1.5f32, SHAPE_CYLINDER, COL_PURPLE)
+    push_box(mut sb, 216.5f32, t1y + 1.85f32, r2z, 1.5f32, 1.85f32, 1.5f32, SHAPE_CONE_1X1, COL_LIME)
+    push_mat_box(mut sb, 222.0f32, t1y + 1.80f32, r2z, 1.2f32, 1.80f32, 1.80f32, SHAPE_WHEEL_TIRE, COL_BLACK, MAT_RUBBER, false, false)
+
+    // ---------------------------------------------------------------------
+    // TABLE 2 (Z = 74..94): THE 16-MATERIAL PBR SHOWCASE BAR!
+    // Showcases Translucent Glass & Water, Blazing HDR Emissive, Brushed Steel & Gold,
+    // Natural Satin Wood, and Ultra-Glossy Lacquered LEGO Tomatoes!
+    // ---------------------------------------------------------------------
+    let t2x: f32 = 198.0f32
+    let t2z: f32 = 82.0f32
+    let t2y: f32 = 3.20f32
+    push_box(mut sb, t2x, 1.40f32, t2z, 28.0f32, 1.40f32, 9.2f32, SHAPE_TILE_2X4, COL_SLATE)
+    push_box(mut sb, t2x, 2.95f32, t2z, 28.4f32, 0.26f32, 9.6f32, SHAPE_TILE_2X4, COL_WHITE)
+
+    // Left Section (X = 174..190): TRANSLUCENT CRYSTAL GLASS & MULTI-BRICK WATER SAMPLES!
+    let m1z: f32 = t2z - 3.2f32
+    let m2z: f32 = t2z + 3.4f32
+    push_mat_box(mut sb, 174.0f32, t2y + 1.6f32, m1z, 2.4f32, 1.6f32, 2.0f32, SHAPE_BRICK_2X2, COL_GLASS_CLEAR, MAT_GLASS, true, false)
+    push_mat_box(mut sb, 180.0f32, t2y + 1.6f32, m1z, 2.4f32, 1.6f32, 2.0f32, SHAPE_CURVED_WEDGE, COL_GLASS_BLUE, MAT_GLASS, true, false)
+    push_mat_box(mut sb, 186.0f32, t2y + 1.6f32, m1z, 2.4f32, 1.6f32, 2.0f32, SHAPE_DOME, COL_GLASS_GREEN, MAT_GLASS, true, false)
+    push_mat_box(mut sb, 174.0f32, t2y + 1.6f32, m2z, 2.6f32, 1.6f32, 2.0f32, SHAPE_BRICK_2X4, COL_WATER_BRIGHT, MAT_WATER, true, false)
+    push_mat_box(mut sb, 180.5f32, t2y + 1.6f32, m2z, 2.4f32, 1.6f32, 2.0f32, SHAPE_SLOPE_45, COL_WATER_DEEP, MAT_WATER, true, false)
+    push_mat_box(mut sb, 186.5f32, t2y + 1.6f32, m2z, 2.2f32, 1.6f32, 2.0f32, SHAPE_CONE_1X1, COL_GLASS_AMBER, MAT_GLASS, true, false)
+
+    // Center Section (X = 193..206): BLAZING HDR GLOWING EMISSIVE BRICKS (Cyan, Ember, Lime, Magenta)!
+    push_mat_box(mut sb, 193.5f32, t2y + 1.7f32, m1z, 2.2f32, 1.7f32, 2.0f32, SHAPE_BRICK_2X2, COL_GLOW_CYAN, MAT_EMISSIVE, false, true)
+    push_mat_box(mut sb, 199.5f32, t2y + 1.7f32, m1z, 2.2f32, 1.7f32, 2.0f32, SHAPE_BRICK_2X2, COL_GLOW_EMBER, MAT_EMISSIVE, false, true)
+    push_mat_box(mut sb, 193.5f32, t2y + 1.7f32, m2z, 2.2f32, 1.7f32, 2.0f32, SHAPE_CYLINDER, COL_GLOW_LIME, MAT_EMISSIVE, false, true)
+    push_mat_box(mut sb, 199.5f32, t2y + 1.7f32, m2z, 2.2f32, 1.7f32, 2.0f32, SHAPE_DOME, COL_GLOW_MAGENTA, MAT_EMISSIVE, false, true)
+
+    // Right Section (X = 207..224): BRUSHED STEEL, POLISHED GOLD, NATURAL WOOD & ULTRA-GLOSSY LEGO TOMATOES!
+    // Brushed Steel & Polished Gold
+    push_mat_box(mut sb, 206.5f32, t2y + 1.7f32, m1z, 2.6f32, 1.7f32, 2.0f32, SHAPE_BRICK_2X4, COL_SILVER, MAT_METAL, false, false)
+    push_mat_box(mut sb, 213.0f32, t2y + 1.8f32, m1z, 2.1f32, 1.8f32, 2.1f32, SHAPE_CYLINDER, COL_GOLD, MAT_METAL, false, false)
+    // Natural Satin Wood Planks & Timber Barrel
+    push_mat_box(mut sb, 206.5f32, t2y + 1.6f32, m2z, 3.0f32, 1.6f32, 2.0f32, SHAPE_BRICK_2X4, COL_BROWN, MAT_WOOD, false, false)
+    push_mat_box(mut sb, 213.0f32, t2y + 1.7f32, m2z, 1.9f32, 1.7f32, 1.9f32, SHAPE_CYLINDER, COL_DARK_BROWN, MAT_WOOD, false, false)
+    // ULTRA-GLOSSY LACQUERED LEGO TOMATOES (juicy glossy clearcoat red dome + bright green stem stud!)
+    for tom in 0i32..2i32 {
+        let tx: f32 = 220.2f32
+        let tz: f32 = if tom == 0i32 { m1z } else { m2z }
+        // Bottom half & top half glossy tomato sphere
+        push_mat_box(mut sb, tx, t2y + 1.35f32, tz, 2.25f32, 1.40f32, 2.25f32, SHAPE_CYLINDER, COL_RED, MAT_TOMATO_GLOSS, false, false)
+        push_mat_box(mut sb, tx, t2y + 2.55f32, tz, 2.28f32, 1.45f32, 2.28f32, SHAPE_DOME, COL_RED, MAT_TOMATO_GLOSS, false, false)
+        // Fresh green LEGO leaf cross + stem stud on crown of tomato!
+        push_box(mut sb, tx, t2y + 4.05f32, tz, 1.15f32, 0.16f32, 0.35f32, SHAPE_TILE_2X4, COL_GREEN)
+        push_box(mut sb, tx, t2y + 4.05f32, tz, 0.35f32, 0.16f32, 1.15f32, SHAPE_TILE_2X4, COL_GREEN)
+        push_box(mut sb, tx, t2y + 4.55f32, tz, 0.36f32, 0.45f32, 0.36f32, SHAPE_STUD_1X1, COL_LIME)
+    }
+
+    // ---------------------------------------------------------------------
+    // LIVE-MESHING SPINNING TECHNIC 8T -> 16T -> 24T -> 12T GEAR RIG! (X = 198, Z = 108)
+    // ---------------------------------------------------------------------
+    let gx: f32 = 198.0f32
+    let gz: f32 = 108.0f32
+    // Sleek dark Technic beam pedestal & twin upright stanchions
+    push_box(mut sb, gx, 1.0f32, gz, 18.0f32, 1.0f32, 5.2f32, SHAPE_BRICK_2X4, COL_DBG)
+    push_box(mut sb, gx - 15.5f32, 6.2f32, gz + 1.8f32, 1.4f32, 5.2f32, 1.4f32, SHAPE_BRICK_2X2, COL_BLACK)
+    push_box(mut sb, gx + 15.5f32, 6.2f32, gz + 1.8f32, 1.4f32, 5.2f32, 1.4f32, SHAPE_BRICK_2X2, COL_BLACK)
+    push_mat_box(mut sb, gx, 7.6f32, gz + 1.8f32, 16.5f32, 1.1f32, 0.8f32, SHAPE_BRICK_2X4, COL_SLATE, MAT_METAL, false, false)
+
+    // 4 Meshing Technic Gears mounted on front (-Z) steel axles — counter-rotating at exact ratios!
+    let gy: f32 = 7.6f32
+    let g_z_face: f32 = gz - 0.15f32
+    // Gear 1: 8T Bright Yellow Gear (r = 2.4)
+    let x8: f32 = gx - 10.6f32
+    set_pivot(mut px, mut py, mut pz, AG_GEAR_8T, x8, gy, g_z_face)
+    push_inst(mut sb, x8, gy, g_z_face, 2.4f32, 2.4f32, 0.72f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, SHAPE_GEAR, COL_YELLOW, MAT_ABS, false, false, AG_GEAR_8T)
+    push_mat_box(mut sb, x8, gy, gz + 0.6f32, 0.45f32, 0.45f32, 2.0f32, SHAPE_TILE_2X4, COL_SILVER, MAT_METAL, false, false)
+
+    // Gear 2: 16T Vivid Red Gear (r = 3.8, meshes tightly with 8T!)
+    let x16: f32 = x8 + 5.85f32
+    set_pivot(mut px, mut py, mut pz, AG_GEAR_16T, x16, gy, g_z_face)
+    push_inst(mut sb, x16, gy, g_z_face, 3.8f32, 3.8f32, 0.72f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, SHAPE_GEAR, COL_RED, MAT_ABS, false, false, AG_GEAR_16T)
+    push_mat_box(mut sb, x16, gy, gz + 0.6f32, 0.50f32, 0.50f32, 2.0f32, SHAPE_TILE_2X4, COL_SILVER, MAT_METAL, false, false)
+
+    // Gear 3: 24T Brushed-Steel / Light-Gray Giant Main Gear (r = 5.2, meshes tightly with 16T!)
+    let x24: f32 = x16 + 8.55f32
+    set_pivot(mut px, mut py, mut pz, AG_GEAR_24T, x24, gy, g_z_face)
+    push_inst(mut sb, x24, gy, g_z_face, 5.2f32, 5.2f32, 0.76f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, SHAPE_GEAR, COL_SILVER, MAT_METAL, false, false, AG_GEAR_24T)
+    push_mat_box(mut sb, x24, gy, gz + 0.6f32, 0.55f32, 0.55f32, 2.0f32, SHAPE_TILE_2X4, COL_GOLD, MAT_METAL, false, false)
+
+    // Gear 4: 12T Cobalt Blue Output Gear (r = 3.1, meshes tightly with 24T!)
+    let x12: f32 = x24 + 7.85f32
+    set_pivot(mut px, mut py, mut pz, AG_GEAR_12T, x12, gy, g_z_face)
+    push_inst(mut sb, x12, gy, g_z_face, 3.1f32, 3.1f32, 0.72f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, SHAPE_GEAR, COL_BLUE, MAT_ABS, false, false, AG_GEAR_12T)
+    push_mat_box(mut sb, x12, gy, gz + 0.6f32, 0.45f32, 0.45f32, 2.0f32, SHAPE_TILE_2X4, COL_SILVER, MAT_METAL, false, false)
+
+    // Overhead Gallery Spot-Lamp Archway lighting the Catalog!
+    for l_i in 0i32..3i32 {
+        let lz: f32 = 44.0f32 + l_i.to_f32() * 34.0f32
+        push_mat_box(mut sb, 165.0f32, 9.0f32, lz, 0.55f32, 9.0f32, 0.55f32, SHAPE_CYLINDER, COL_SILVER, MAT_METAL, false, false)
+        push_mat_box(mut sb, 233.0f32, 9.0f32, lz, 0.55f32, 9.0f32, 0.55f32, SHAPE_CYLINDER, COL_SILVER, MAT_METAL, false, false)
+        push_mat_box(mut sb, 199.0f32, 18.2f32, lz, 34.5f32, 0.55f32, 0.55f32, SHAPE_TILE_2X4, COL_SILVER, MAT_METAL, false, false)
+        push_mat_box(mut sb, 184.0f32, 17.5f32, lz, 2.2f32, 0.25f32, 0.45f32, SHAPE_TILE_2X4, COL_GLOW_WHITE, MAT_EMISSIVE, false, true)
+        push_mat_box(mut sb, 214.0f32, 17.5f32, lz, 2.2f32, 0.25f32, 0.45f32, SHAPE_TILE_2X4, COL_GLOW_WHITE, MAT_EMISSIVE, false, true)
+    }
+
+    // ---------------------------------------------------------------------
+    // 10 ARTICULATED LEGO MINIFIGURES INSPECTING THE CATALOG, HARBOR & CARS!
+    // ---------------------------------------------------------------------
+    // Inspecting Table 1 (Brick Families) & Table 2 (16 Materials) & Spinning Gears!
+    add_lego_minifig(mut sb, 178.0f32, 0.56f32, 39.5f32,  0.25f32, 1.35f32, COL_RED,    COL_BLUE,  COL_YELLOW, AG_FIG_WAVE_1, mut px, mut py, mut pz)
+    add_lego_minifig(mut sb, 194.0f32, 0.56f32, 40.0f32, -0.15f32, 1.35f32, COL_ORANGE, COL_DBG,   COL_WHITE,  0u32,          mut px, mut py, mut pz)
+    add_lego_minifig(mut sb, 214.0f32, 0.56f32, 40.5f32, -0.35f32, 1.35f32, COL_BLUE,   COL_BLACK, COL_RED,    0u32,          mut px, mut py, mut pz)
+    add_lego_minifig(mut sb, 173.0f32, 0.56f32, 68.5f32,  0.40f32, 1.35f32, COL_GREEN,  COL_TAN,   COL_YELLOW, 0u32,          mut px, mut py, mut pz)
+    add_lego_minifig(mut sb, 216.0f32, 0.56f32, 68.5f32, -0.45f32, 1.35f32, COL_TEAL,   COL_BLUE,  COL_ORANGE, AG_FIG_WAVE_2, mut px, mut py, mut pz)
+    add_lego_minifig(mut sb, 184.0f32, 0.56f32, 98.0f32,  0.30f32, 1.35f32, COL_YELLOW, COL_BLUE,  COL_RED,    0u32,          mut px, mut py, mut pz)
+    add_lego_minifig(mut sb, 210.0f32, 0.56f32, 98.5f32, -0.25f32, 1.35f32, COL_PURPLE, COL_BLACK, COL_WHITE,  0u32,          mut px, mut py, mut pz)
+    // Standing along the Harbor Pool promenade watching the real OMR ships!
+    add_lego_minifig(mut sb, 152.0f32, 0.00f32, 106.0f32, 1.40f32, 1.35f32, COL_BLUE,   COL_WHITE, COL_YELLOW, AG_FIG_WAVE_3, mut px, mut py, mut pz)
+    add_lego_minifig(mut sb, 152.0f32, 0.00f32, 118.0f32, 1.55f32, 1.35f32, COL_RED,    COL_DBG,   COL_WHITE,  0u32,          mut px, mut py, mut pz)
+    // Chief Race/Flight Marshal waving right beside the Front OMR Cars & Sopwith Camel!
+    add_lego_minifig(mut sb, -35.0f32, 0.00f32, -12.0f32, 0.0f32,  1.35f32, COL_ORANGE, COL_BLUE,  COL_YELLOW, 0u32,          mut px, mut py, mut pz)
+}
+
+// =========================================================================
+// PLACE ALL 40/40 REAL OFFICIAL LDRAW OMR 3D MODELS INTO ZONE A!
+// =========================================================================
+priv fn find_model_idx(models: [OmrModel], target_id: str) -> i32 {
+    for i in 0u64..models.len() {
+        if models[i].id == target_id {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+priv fn place_row_set(mut sb: SceneBuf, models: [OmrModel], mut placed: Vec<bool>,
+                      id: str, x: f32, z: f32, yaw: f32, max_span: f32, min_sc: f32,
+                      trim_col: u32, with_plinth: bool, y_override: f32,
+                      body_ag: u32, rotor_ag: u32,
+                      mut px: Vec<f32>, mut py: Vec<f32>, mut pz: Vec<f32>,
+                      mut omr_cnt: u32, mut raw_parts: u32, mut gpu_inst: u32) {
+    let idx_i: i32 = find_model_idx(models, id)
+    if idx_i < 0i32 { return }
+    let idx: u64 = idx_i.to_u64()
+    if placed[idx] { return }
+    placed[idx] = true
+
+    let m: OmrModel = models[idx]
+    let w: f32 = std.f32.max(m.max_x - m.min_x, 1.0f32)
+    let h: f32 = std.f32.max(m.max_y - m.min_y, 1.0f32)
+    let l: f32 = std.f32.max(m.max_z - m.min_z, 1.0f32)
+    let span: f32 = std.f32.max(w, l)
+    let sc: f32 = std.f32.clamp(max_span / span, min_sc, 1.25f32)
+    if span <= max_span && min_sc <= 1.0f32 {
+        sc = std.f32.max(min_sc, 0.92f32)
+    }
+
+    let base_y: f32 = if with_plinth {
+        add_omr_plinth(mut sb, x, z, (w * sc) * 0.5f32, (l * sc) * 0.5f32, trim_col)
+        1.24f32
+    } else {
+        y_override
+    }
+
+    if body_ag > 0u32 {
+        set_pivot(mut px, mut py, mut pz, body_ag, x, base_y + (h * sc) * 0.45f32, z)
+    }
+    if rotor_ag > 0u32 {
+        set_pivot(mut px, mut py, mut pz, rotor_ag, x, base_y + (h * sc) * 0.72f32, z)
+    }
+
+    let emitted: u32 = place_omr_model(mut sb, m, x, base_y, z, yaw, sc, body_ag, rotor_ag)
+    omr_cnt += 1u32
+    raw_parts += m.parts.len().to_u32()
+    gpu_inst += emitted
+}
+
+pub fn build_full_expo_scene(omr_path: str) -> ExpoScene needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let sb: SceneBuf = scene_buf_new()
+    let px: Vec<f32> = Vec.filled(MAX_ANIM_GROUPS.to_u64(), 0.0f32)
+    let py: Vec<f32> = Vec.filled(MAX_ANIM_GROUPS.to_u64(), 0.0f32)
+    let pz: Vec<f32> = Vec.filled(MAX_ANIM_GROUPS.to_u64(), 0.0f32)
+
+    let models: Vec<OmrModel> = load_omr_models(omr_path)?
+    log_line("[OMR] Parsed ${models.len()} real official LDraw OMR .mpd 3D models from $omr_path")
+
+    build_showroom_floor_and_runway(mut sb)
+
+    let placed: Vec<bool> = Vec.filled(models.len(), false)
+    let omr_cnt: u32 = 0u32
+    let raw_parts: u32 = 0u32
+    let gpu_inst: u32 = 0u32
+
+    // ---------------------------------------------------------------------
+    // ROW 1 (Z = +2): ALL 9 REAL OMR CARS, POLICE, TRUCKS & TECHNIC VEHICLES!
+    // Front-row sunlit heroes angled slightly toward the gliding Shot 1 camera!
+    // ---------------------------------------------------------------------
+    let z1: f32 = 2.0f32
+    place_row_set(mut sb, models, mut placed, "6509-1", -124.0f32, z1, 0.35f32, 18.0f32, 1.00f32, COL_RED,    true, 0.0f32, 0u32,          0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "106-1",  -100.0f32, z1, 0.32f32, 19.0f32, 0.92f32, COL_ORANGE, true, 0.0f32, 0u32,          0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "6526-1",  -76.0f32, z1, 0.30f32, 18.0f32, 1.00f32, COL_RED,    true, 0.0f32, 0u32,          0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "7236-1",  -48.0f32, z1, 0.28f32, 22.0f32, 0.92f32, COL_BLUE,   true, 0.0f32, AG_CAR_POLICE, 0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "6521-1",  -20.0f32, z1, 0.26f32, 20.0f32, 0.95f32, COL_YELLOW, true, 0.0f32, AG_CAR_REPAIR, 0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "6527-1",    6.0f32, z1, 0.26f32, 21.0f32, 0.92f32, COL_ORANGE, true, 0.0f32, AG_CAR_TIPPER, 0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "889-1",    32.0f32, z1, 0.28f32, 18.0f32, 1.00f32, COL_YELLOW, true, 0.0f32, 0u32,          0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "9395-1",   64.0f32, z1, 0.24f32, 26.0f32, 0.68f32, COL_RED,    true, 0.0f32, AG_CAR_TOW,    0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "9397-1",  104.0f32, z1, 0.22f32, 28.0f32, 0.56f32, COL_GREEN,  true, 0.0f32, AG_CAR_LOG,    0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+
+    // ---------------------------------------------------------------------
+    // ROW 2 (Z = +38): ALL 11 REAL OMR AIRPLANES & HELICOPTERS!
+    // Centerpiece: 10226 Sopwith Camel (AG_SOPWITH) & 9396 Rescue Heli (spinning rotor!)
+    // ---------------------------------------------------------------------
+    let z2: f32 = 38.0f32
+    place_row_set(mut sb, models, mut placed, "613-1",   -142.0f32, z2, 0.25f32, 20.0f32, 0.88f32, COL_SKY_BLUE, true, 0.0f32, 0u32,         0u32,          mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "7808-1",  -120.0f32, z2, 0.25f32, 16.0f32, 0.96f32, COL_YELLOW,   true, 0.0f32, 0u32,         0u32,          mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "6741-1",   -98.0f32, z2, 0.25f32, 17.0f32, 0.95f32, COL_RED,      true, 0.0f32, 0u32,         0u32,          mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "4778-1",   -72.0f32, z2, 0.22f32, 24.0f32, 0.82f32, COL_SKY_BLUE, true, 0.0f32, 0u32,         0u32,          mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "10124-1",  -40.0f32, z2, 0.20f32, 25.0f32, 0.78f32, COL_TAN,      true, 0.0f32, 0u32,         0u32,          mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "10226-1",   -2.0f32, z2, 0.00f32, 34.0f32, 0.70f32, COL_GREEN,    true, 0.0f32, AG_SOPWITH,   0u32,          mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "5935-1",    38.0f32, z2, -0.20f32, 26.0f32, 0.76f32, COL_ORANGE,  true, 0.0f32, 0u32,         0u32,          mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "1775-1",    72.0f32, z2, -0.20f32, 26.0f32, 0.74f32, COL_SKY_BLUE, true, 0.0f32, 0u32,        0u32,          mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "4017-1",    98.0f32, z2, -0.22f32, 16.0f32, 1.00f32, COL_TEAL,     true, 0.0f32, 0u32,         0u32,          mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "4037-1",   116.0f32, z2, -0.22f32, 14.0f32, 1.15f32, COL_YELLOW,   true, 0.0f32, 0u32,         0u32,          mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "9396-1",   142.0f32, z2, -0.28f32, 30.0f32, 0.48f32, COL_RED,      true, 0.0f32, AG_HELI_BODY, AG_HELI_ROTOR, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+
+    // ---------------------------------------------------------------------
+    // ROW 3 (Z = +74): ALL 11 REAL OMR STARSHIPS, SPACE, MICRO & MECHS!
+    // Centerpiece: 7140 X-Wing Fighter (AG_XWING) + AT-ST + AT-AT!
+    // ---------------------------------------------------------------------
+    let z3: f32 = 74.0f32
+    place_row_set(mut sb, models, mut placed, "885-1",   -140.0f32, z3, 0.25f32, 16.0f32, 1.05f32, COL_BLUE,   true, 0.0f32, 0u32,     0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "891-1",   -118.0f32, z3, 0.25f32, 18.0f32, 0.96f32, COL_BLUE,   true, 0.0f32, 0u32,     0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "6878-1",   -92.0f32, z3, 0.22f32, 22.0f32, 0.88f32, COL_TEAL,   true, 0.0f32, 0u32,     0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "5983-1",   -56.0f32, z3, 0.16f32, 30.0f32, 0.44f32, COL_PURPLE, true, 0.0f32, 0u32,     0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "7140-1",   -12.0f32, z3, 0.00f32, 34.0f32, 0.72f32, COL_GLOW_CYAN, true, 0.0f32, AG_XWING, 0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "30051-1",   18.0f32, z3, 0.18f32, 14.0f32, 1.20f32, COL_RED,    true, 0.0f32, 0u32,     0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "6966-1",    36.0f32, z3, 0.18f32, 14.0f32, 1.20f32, COL_YELLOW, true, 0.0f32, 0u32,     0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "4494-1",    56.0f32, z3, -0.18f32, 16.0f32, 1.15f32, COL_WHITE, true, 0.0f32, 0u32,     0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "6516-1",    80.0f32, z3, -0.22f32, 14.0f32, 1.20f32, COL_ORANGE, true, 0.0f32, 0u32,     0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "30054-1",  104.0f32, z3, -0.25f32, 16.0f32, 1.15f32, COL_LBG,    true, 0.0f32, 0u32,     0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "4489-1",   130.0f32, z3, -0.25f32, 18.0f32, 1.10f32, COL_DBG,    true, 0.0f32, 0u32,     0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+
+    // ---------------------------------------------------------------------
+    // ROW 4A (Z = +118): ALL 4 REAL OMR CLASSIC BUILDINGS ON GARDEN TERRACE!
+    // ---------------------------------------------------------------------
+    let z4: f32 = 118.0f32
+    place_row_set(mut sb, models, mut placed, "5891-1", -112.0f32, z4, 0.12f32, 26.0f32, 0.78f32, COL_GREEN, true, 0.0f32, 0u32, 0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "6040-1",  -74.0f32, z4, 0.10f32, 22.0f32, 0.92f32, COL_BROWN, true, 0.0f32, 0u32, 0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "148-1",   -38.0f32, z4, 0.06f32, 26.0f32, 0.76f32, COL_RED,   true, 0.0f32, 0u32, 0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "30023-1",  -4.0f32, z4, 0.00f32, 18.0f32, 1.05f32, COL_YELLOW, true, 0.0f32, 0u32, 0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+
+    // ---------------------------------------------------------------------
+    // ROW 4B (HARBOR POOL): ALL 5 REAL OMR BOATS & NEPTUNE SUBMARINE FLOATING IN LEGO WATER!
+    // Nestled right at the multi-brick LEGO waterline (Y = 0.50) so hulls sit naturally in the waves!
+    // ---------------------------------------------------------------------
+    let water_y: f32 = 0.50f32
+    place_row_set(mut sb, models, mut placed, "310-3",   46.0f32, 112.0f32,  0.30f32, 18.0f32, 0.88f32, COL_TEAL, false, water_y, AG_BOAT_0, 0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "311-1",   72.0f32, 110.0f32,  0.18f32, 21.0f32, 0.82f32, COL_TEAL, false, water_y, AG_BOAT_1, 0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "312-3",  102.0f32, 112.0f32, -0.15f32, 24.0f32, 0.72f32, COL_TEAL, false, water_y, AG_BOAT_2, 0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "314-1",  130.0f32, 114.0f32, -0.32f32, 18.0f32, 0.84f32, COL_TEAL, false, water_y, AG_BOAT_3, 0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+    place_row_set(mut sb, models, mut placed, "6195-1",  86.0f32, 134.0f32,  0.08f32, 32.0f32, 0.56f32, COL_YELLOW, false, water_y - 0.45f32, AG_SUB, 0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+
+    // Safety catch-all: verify ALL 40/40 OMR models were placed!
+    let extra_x: f32 = -152.0f32
+    for i in 0u64..models.len() {
+        if !placed[i] {
+            let m: OmrModel = models[i]
+            log_line("[WARN] Auto-placing unscheduled OMR model ${m.id} (${m.name})")
+            place_row_set(mut sb, models, mut placed, m.id, extra_x, -2.0f32, 0.2f32, 20.0f32, 0.80f32, COL_YELLOW, true, 0.0f32, 0u32, 0u32, mut px, mut py, mut pz, mut omr_cnt, mut raw_parts, mut gpu_inst)
+            extra_x += 22.0f32
+        }
+    }
+
+    // Build Zone B (25,235-Part Brick Families + 16-Material PBR Gallery + Spinning Technic Gears + Minifigures!)
+    build_catalog_gallery(mut sb, mut px, mut py, mut pz)
+
+    // Build Zone C (All 6 Procedural City Style Diorama Islands!)
+    set_pivot(mut px, mut py, mut pz, AG_CYBER_TRAM, 27.0f32, 13.3f32, 180.0f32)
+    build_all_six_city_styles(mut sb)
+
+    let meta: ExpoMeta = ExpoMeta {
+        omr_loaded: omr_cnt,
+        omr_raw_parts: raw_parts,
+        omr_gpu_instances: gpu_inst,
+        total_instances: sb.count,
+        pivots_x: px,
+        pivots_y: py,
+        pivots_z: pz,
+    }
+    ExpoScene { buf: sb, meta: meta }
+}

@@ -1,0 +1,575 @@
+namespace everbrick
+
+// Complete Rigid-Body, Spatial-Hash Broadphase, 15-Axis SAT Narrowphase,
+// Restitution/Friction Impulse Solver, and AABB Ray-Box Intersection in Blood.
+//
+// Packed loose body stride = 24 f64 values per body:
+//   [0..3]   p.x, p.y, p.z           (world position)
+//   [3..7]   q.x, q.y, q.z, q.w      (unit quaternion)
+//   [7..10]  v.x, v.y, v.z           (linear velocity)
+//   [10..13] w.x, w.y, w.z           (angular velocity)
+//   [13..16] hx, hy, hz              (half extents)
+//   [16]     mass
+//   [17]     rad                     (bounding sphere radius)
+//   [18]     e                       (restitution)
+//   [19]     mu                      (friction)
+//   [20]     flags                   (bit0: asleep, bit1: skip/got, bit2: can_sleep)
+//   [21]     still                   (sleep accumulator)
+//   [22..24] ii_scale_pad / reserved
+
+pub const BODY_STRIDE: u64 = 24u64
+pub const IMPACT_STRIDE: u64 = 5u64
+
+@inline(always)
+priv fn q_rot_x(qx: f64, qy: f64, qz: f64, qw: f64, vx: f64, vy: f64, vz: f64) -> f64 {
+    let tx: f64 = 2.0 * (qy * vz - qz * vy)
+    let ty: f64 = 2.0 * (qz * vx - qx * vz)
+    let tz: f64 = 2.0 * (qx * vy - qy * vx)
+    vx + qw * tx + (qy * tz - qz * ty)
+}
+
+@inline(always)
+priv fn q_rot_y(qx: f64, qy: f64, qz: f64, qw: f64, vx: f64, vy: f64, vz: f64) -> f64 {
+    let tx: f64 = 2.0 * (qy * vz - qz * vy)
+    let ty: f64 = 2.0 * (qz * vx - qx * vz)
+    let tz: f64 = 2.0 * (qx * vy - qy * vx)
+    vy + qw * ty + (qz * tx - qx * tz)
+}
+
+@inline(always)
+priv fn q_rot_z(qx: f64, qy: f64, qz: f64, qw: f64, vx: f64, vy: f64, vz: f64) -> f64 {
+    let tx: f64 = 2.0 * (qy * vz - qz * vy)
+    let ty: f64 = 2.0 * (qz * vx - qx * vz)
+    let tz: f64 = 2.0 * (qx * vy - qy * vx)
+    vz + qw * tz + (qx * ty - qy * tx)
+}
+
+/// Apply world-frame inverse inertia tensor to vector `(vx, vy, vz)` and return `(ox, oy, oz)`
+/// via dot with `dir` for effective mass: `1/m + ((I^-1 (r x n)) x r) . n`.
+@inline(always)
+priv fn effective_mass_body(
+    bodies: [f64],
+    base: u64,
+    rx: f64, ry: f64, rz: f64,
+    nx: f64, ny: f64, nz: f64,
+) -> f64 {
+    let m: f64 = bodies[base + 16u64]
+    if m <= 0.0 { return 0.0 }
+    let hx: f64 = bodies[base + 13u64]
+    let hy: f64 = bodies[base + 14u64]
+    let hz: f64 = bodies[base + 15u64]
+    let k: f64 = 3.0 / m
+    let ii0: f64 = k / (hy * hy + hz * hz + 1.0e-9)
+    let ii1: f64 = k / (hx * hx + hz * hz + 1.0e-9)
+    let ii2: f64 = k / (hx * hx + hy * hy + 1.0e-9)
+
+    let qx: f64 = bodies[base + 3u64]
+    let qy: f64 = bodies[base + 4u64]
+    let qz: f64 = bodies[base + 5u64]
+    let qw: f64 = bodies[base + 6u64]
+
+    // c = r x n
+    let cx: f64 = ry * nz - rz * ny
+    let cy: f64 = rz * nx - rx * nz
+    let cz: f64 = rx * ny - ry * nx
+
+    // Rotate c into body-local frame (conjugate quaternion)
+    let lx: f64 = q_rot_x(-qx, -qy, -qz, qw, cx, cy, cz) * ii0
+    let ly: f64 = q_rot_y(-qx, -qy, -qz, qw, cx, cy, cz) * ii1
+    let lz: f64 = q_rot_z(-qx, -qy, -qz, qw, cx, cy, cz) * ii2
+
+    // Rotate back to world frame: invI(c)
+    let ix: f64 = q_rot_x(qx, qy, qz, qw, lx, ly, lz)
+    let iy: f64 = q_rot_y(qx, qy, qz, qw, lx, ly, lz)
+    let iz: f64 = q_rot_z(qx, qy, qz, qw, lx, ly, lz)
+
+    // (invI(c) x r) . n
+    let px: f64 = iy * rz - iz * ry
+    let py: f64 = iz * rx - ix * rz
+    let pz: f64 = ix * ry - iy * rx
+    (1.0 / m) + (px * nx + py * ny + pz * nz)
+}
+
+@inline(always)
+priv fn apply_impulse_body(
+    mut bodies: [f64],
+    base: u64,
+    jx: f64, jy: f64, jz: f64,
+    rx: f64, ry: f64, rz: f64,
+) {
+    let m: f64 = bodies[base + 16u64]
+    if m <= 0.0 { return }
+    let inv_m: f64 = 1.0 / m
+    bodies[base + 7u64] += jx * inv_m
+    bodies[base + 8u64] += jy * inv_m
+    bodies[base + 9u64] += jz * inv_m
+
+    let hx: f64 = bodies[base + 13u64]
+    let hy: f64 = bodies[base + 14u64]
+    let hz: f64 = bodies[base + 15u64]
+    let k: f64 = 3.0 / m
+    let ii0: f64 = k / (hy * hy + hz * hz + 1.0e-9)
+    let ii1: f64 = k / (hx * hx + hz * hz + 1.0e-9)
+    let ii2: f64 = k / (hx * hx + hy * hy + 1.0e-9)
+
+    let qx: f64 = bodies[base + 3u64]
+    let qy: f64 = bodies[base + 4u64]
+    let qz: f64 = bodies[base + 5u64]
+    let qw: f64 = bodies[base + 6u64]
+
+    // torque = r x j
+    let tx: f64 = ry * jz - rz * jy
+    let ty: f64 = rz * jx - rx * jz
+    let tz: f64 = rx * jy - ry * jx
+
+    let lx: f64 = q_rot_x(-qx, -qy, -qz, qw, tx, ty, tz) * ii0
+    let ly: f64 = q_rot_y(-qx, -qy, -qz, qw, tx, ty, tz) * ii1
+    let lz: f64 = q_rot_z(-qx, -qy, -qz, qw, tx, ty, tz) * ii2
+
+    bodies[base + 10u64] += q_rot_x(qx, qy, qz, qw, lx, ly, lz)
+    bodies[base + 11u64] += q_rot_y(qx, qy, qz, qw, lx, ly, lz)
+    bodies[base + 12u64] += q_rot_z(qx, qy, qz, qw, lx, ly, lz)
+
+    // Wake body (clear bit 0 = asleep)
+    let fl: i32 = bodies[base + 20u64].to_i32()
+    bodies[base + 20u64] = (fl & -2).to_f64()
+    bodies[base + 21u64] = 0.0
+}
+
+@inline(always)
+priv fn write_basis(bodies: [f64], base: u64, mut dst: [f64; 32], off: u64) {
+    let qx: f64 = bodies[base + 3u64]
+    let qy: f64 = bodies[base + 4u64]
+    let qz: f64 = bodies[base + 5u64]
+    let qw: f64 = bodies[base + 6u64]
+    // Local X = (1, 0, 0)
+    dst[off] = 1.0 - 2.0 * (qy * qy + qz * qz)
+    dst[off + 1u64] = 2.0 * (qx * qy + qz * qw)
+    dst[off + 2u64] = 2.0 * (qx * qz - qy * qw)
+    // Local Y = (0, 1, 0)
+    dst[off + 3u64] = 2.0 * (qx * qy - qz * qw)
+    dst[off + 4u64] = 1.0 - 2.0 * (qx * qx + qz * qz)
+    dst[off + 5u64] = 2.0 * (qy * qz + qx * qw)
+    // Local Z = (0, 0, 1)
+    dst[off + 6u64] = 2.0 * (qx * qz + qy * qw)
+    dst[off + 7u64] = 2.0 * (qy * qz - qx * qw)
+    dst[off + 8u64] = 1.0 - 2.0 * (qx * qx + qy * qy)
+}
+
+/// Complete Blood loose-brick collision solver:
+/// Hierarchical spatial-hash broadphase + 15-axis SAT OBB-OBB narrowphase +
+/// restitution & Coulomb friction impulse + Baumgarte positional correction.
+/// Zero heap allocations (uses stack spatial-hash buckets up to 1024 bodies).
+/// Writes `[pairs_tested, contacts_resolved, impacts_emitted]` into `out_stats[0..3]`.
+pub fn solve_loose_batch_impl(
+    mut bodies: [f64],
+    count: u32,
+    mut out_impacts: [f64],
+    mut out_stats: [u32],
+) -> u32 {
+    if out_stats.len() < 3u64 { return 0u32 }
+    let n: u64 = count.to_u64()
+    if n < 2u64 || bodies.len() < n * BODY_STRIDE {
+        out_stats[0] = 0u32
+        out_stats[1] = 0u32
+        out_stats[2] = 0u32
+        return 1u32
+    }
+    let lim_n: u64 = if n > 1024u64 { 1024u64 } else { n }
+    let max_impacts: u64 = out_impacts.len() / IMPACT_STRIDE
+
+    // Pre-pass: check if any body is awake and compute world AABB bounds for fast pruning
+    let any_awake: bool = false
+    let min_x: [f64; 1024] = [0.0; 1024]
+    let max_x: [f64; 1024] = [0.0; 1024]
+    let min_y: [f64; 1024] = [0.0; 1024]
+    let max_y: [f64; 1024] = [0.0; 1024]
+    let min_z: [f64; 1024] = [0.0; 1024]
+    let max_z: [f64; 1024] = [0.0; 1024]
+    let skip_arr: [u8; 1024] = [0u8; 1024]
+    let asleep_arr: [u8; 1024] = [0u8; 1024]
+
+    for i in 0u64..lim_n {
+        let b: u64 = i * BODY_STRIDE
+        let fl: i32 = bodies[b + 20u64].to_i32()
+        let rad: f64 = bodies[b + 17u64]
+        if (fl & 2) != 0 || !std.f64.is_finite(rad) || rad <= 0.0 {
+            skip_arr[i] = 1u8
+            continue
+        }
+        let slp: u8 = if (fl & 1) != 0 { 1u8 } else { 0u8 }
+        asleep_arr[i] = slp
+        if slp == 0u8 { any_awake = true }
+        let px: f64 = bodies[b]
+        let py: f64 = bodies[b + 1u64]
+        let pz: f64 = bodies[b + 2u64]
+        min_x[i] = px - rad
+        max_x[i] = px + rad
+        min_y[i] = py - rad
+        max_y[i] = py + rad
+        min_z[i] = pz - rad
+        max_z[i] = pz + rad
+    }
+
+    if !any_awake {
+        out_stats[0] = 0u32
+        out_stats[1] = 0u32
+        out_stats[2] = 0u32
+        return 1u32
+    }
+
+    // Spatial-hash bin index for small bricks (cell = 4 studs), plus large-body list (rad > 2.0)
+    // Hash table size = 2048 open-chained buckets with fixed 1024 next-links (zero heap alloc!)
+    let head: [i32; 2048] = [-1; 2048]
+    let next_link: [i32; 1024] = [-1; 1024]
+    let cell_x: [i32; 1024] = [0; 1024]
+    let cell_y: [i32; 1024] = [0; 1024]
+    let cell_z: [i32; 1024] = [0; 1024]
+    let large_idx: [u32; 1024] = [0u32; 1024]
+    let large_cnt: u64 = 0u64
+
+    for i in 0u64..lim_n {
+        if skip_arr[i] != 0u8 { continue }
+        let b: u64 = i * BODY_STRIDE
+        let rad: f64 = bodies[b + 17u64]
+        if rad > 2.0 {
+            large_idx[large_cnt] = i.to_u32()
+            large_cnt += 1u64
+            continue
+        }
+        let cx: i32 = floor_i32(bodies[b] * 0.25)
+        let cy: i32 = floor_i32(bodies[b + 1u64] * 0.25)
+        let cz: i32 = floor_i32(bodies[b + 2u64] * 0.25)
+        cell_x[i] = cx
+        cell_y[i] = cy
+        cell_z[i] = cz
+        let h: u64 = (hashi_seed(cx, cy, cz, 19) & 2047u32).to_u64()
+        next_link[i] = head[h]
+        head[h] = i.to_i32()
+    }
+
+    let pairs_tested: u32 = 0u32
+    let contacts_hit: u32 = 0u32
+    let impacts_cnt: u64 = 0u64
+    let pair_buf: [f64; 32] = [0.0; 32]
+
+    // 1. Small-vs-Small via 27-neighbor spatial hash
+    for i in 0u64..lim_n {
+        if skip_arr[i] != 0u8 || bodies[i * BODY_STRIDE + 17u64] > 2.0 { continue }
+        let cx: i32 = cell_x[i]
+        let cy: i32 = cell_y[i]
+        let cz: i32 = cell_z[i]
+        for dx in -1i32..=1i32 {
+            for dy in -1i32..=1i32 {
+                for dz in -1i32..=1i32 {
+                    let h: u64 = (hashi_seed(cx + dx, cy + dy, cz + dz, 19) & 2047u32).to_u64()
+                    let cur: i32 = head[h]
+                    while cur >= 0 {
+                        let j: u64 = cur.to_u64()
+                        cur = next_link[j]
+                        if j <= i { continue }
+                        if asleep_arr[i] != 0u8 && asleep_arr[j] != 0u8 { continue }
+                        if max_x[i] < min_x[j] || min_x[i] > max_x[j]
+                            || max_y[i] < min_y[j] || min_y[i] > max_y[j]
+                            || max_z[i] < min_z[j] || min_z[i] > max_z[j]
+                        {
+                            continue
+                        }
+                        pairs_tested += 1u32
+                        let hit: u32 = resolve_obb_pair(mut bodies, i, j, mut pair_buf, mut out_impacts, max_impacts, mut impacts_cnt)
+                        if hit != 0u32 {
+                            contacts_hit += 1u32
+                            asleep_arr[i] = 0u8
+                            asleep_arr[j] = 0u8
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Large-vs-All (sweep with AABB rejection)
+    for li in 0u64..large_cnt {
+        let i: u64 = large_idx[li].to_u64()
+        for j in 0u64..lim_n {
+            if j == i || skip_arr[j] != 0u8 { continue }
+            if bodies[j * BODY_STRIDE + 17u64] > 2.0 && j < i { continue }
+            if asleep_arr[i] != 0u8 && asleep_arr[j] != 0u8 { continue }
+            if max_x[i] < min_x[j] || min_x[i] > max_x[j]
+                || max_y[i] < min_y[j] || min_y[i] > max_y[j]
+                || max_z[i] < min_z[j] || min_z[i] > max_z[j]
+            {
+                continue
+            }
+            pairs_tested += 1u32
+            let hit: u32 = resolve_obb_pair(mut bodies, i, j, mut pair_buf, mut out_impacts, max_impacts, mut impacts_cnt)
+            if hit != 0u32 {
+                contacts_hit += 1u32
+                asleep_arr[i] = 0u8
+                asleep_arr[j] = 0u8
+            }
+        }
+    }
+
+    out_stats[0] = pairs_tested
+    out_stats[1] = contacts_hit
+    out_stats[2] = impacts_cnt.to_u32()
+    1u32
+}
+
+@export("eb_solve_loose_batch")
+pub fn eb_solve_loose_batch(
+    mut bodies: [f64],
+    count: u32,
+    mut out_impacts: [f64],
+    mut out_stats: [u32],
+) -> u32 {
+    solve_loose_batch_impl(mut bodies, count, mut out_impacts, mut out_stats)
+}
+
+priv fn resolve_obb_pair(
+    mut bodies: [f64],
+    ia: u64,
+    ib: u64,
+    mut pair: [f64; 32],
+    mut out_impacts: [f64],
+    max_impacts: u64,
+    mut impacts_cnt: u64,
+) -> u32 {
+    let ba: u64 = ia * BODY_STRIDE
+    let bb: u64 = ib * BODY_STRIDE
+    let dx: f64 = bodies[bb] - bodies[ba]
+    let dy: f64 = bodies[bb + 1u64] - bodies[ba + 1u64]
+    let dz: f64 = bodies[bb + 2u64] - bodies[ba + 2u64]
+    let rsum: f64 = bodies[ba + 17u64] + bodies[bb + 17u64]
+    if dx * dx + dy * dy + dz * dz >= rsum * rsum { return 0u32 }
+
+    pair[0] = dx
+    pair[1] = dy
+    pair[2] = dz
+    pair[3] = bodies[ba + 13u64]
+    pair[4] = bodies[ba + 14u64]
+    pair[5] = bodies[ba + 15u64]
+    pair[6] = bodies[bb + 13u64]
+    pair[7] = bodies[bb + 14u64]
+    pair[8] = bodies[bb + 15u64]
+    write_basis(bodies, ba, mut pair, 9u64)
+    write_basis(bodies, bb, mut pair, 18u64)
+
+    if contact_impl(mut pair) == 0u32 { return 0u32 }
+
+    let nx: f64 = pair[27]
+    let ny: f64 = pair[28]
+    let nz: f64 = pair[29]
+    let depth: f64 = pair[30]
+
+    // Supporting face contact center along contact normal
+    let rad_a: f64 = extent_impl(
+        pair[9] * nx + pair[10] * ny + pair[11] * nz,
+        pair[12] * nx + pair[13] * ny + pair[14] * nz,
+        pair[15] * nx + pair[16] * ny + pair[17] * nz,
+        pair[3], pair[4], pair[5],
+    )
+    let rad_b: f64 = extent_impl(
+        pair[18] * nx + pair[19] * ny + pair[20] * nz,
+        pair[21] * nx + pair[22] * ny + pair[23] * nz,
+        pair[24] * nx + pair[25] * ny + pair[26] * nz,
+        pair[6], pair[7], pair[8],
+    )
+    let shift: f64 = (rad_a - rad_b) * 0.5
+    let cx: f64 = (bodies[ba] + bodies[bb]) * 0.5 + nx * shift
+    let cy: f64 = (bodies[ba + 1u64] + bodies[bb + 1u64]) * 0.5 + ny * shift
+    let cz: f64 = (bodies[ba + 2u64] + bodies[bb + 2u64]) * 0.5 + nz * shift
+
+    let rax: f64 = cx - bodies[ba]
+    let ray: f64 = cy - bodies[ba + 1u64]
+    let raz: f64 = cz - bodies[ba + 2u64]
+    let rbx: f64 = cx - bodies[bb]
+    let rby: f64 = cy - bodies[bb + 1u64]
+    let rbz: f64 = cz - bodies[bb + 2u64]
+
+    // Relative velocity at contact point: (vb + wb x rb) - (va + wa x ra)
+    let rvx: f64 = bodies[bb + 7u64] + (bodies[bb + 11u64] * rbz - bodies[bb + 12u64] * rby)
+        - bodies[ba + 7u64] - (bodies[ba + 11u64] * raz - bodies[ba + 12u64] * ray)
+    let rvy: f64 = bodies[bb + 8u64] + (bodies[bb + 12u64] * rbx - bodies[bb + 10u64] * rbz)
+        - bodies[ba + 8u64] - (bodies[ba + 12u64] * rax - bodies[ba + 10u64] * raz)
+    let rvz: f64 = bodies[bb + 9u64] + (bodies[bb + 10u64] * rby - bodies[bb + 11u64] * rbx)
+        - bodies[ba + 9u64] - (bodies[ba + 10u64] * ray - bodies[ba + 11u64] * rax)
+
+    let vn: f64 = rvx * nx + rvy * ny + rvz * nz
+    if vn < -0.01 {
+        let kn: f64 = effective_mass_body(bodies, ba, rax, ray, raz, nx, ny, nz)
+            + effective_mass_body(bodies, bb, rbx, rby, rbz, nx, ny, nz)
+        let e_min: f64 = std.f64.min(bodies[ba + 18u64], bodies[bb + 18u64])
+        let j: f64 = impulse_impl(vn, kn, e_min, 1.0e8)
+
+        if vn < -1.6 && impacts_cnt < max_impacts {
+            let ip: u64 = impacts_cnt * IMPACT_STRIDE
+            out_impacts[ip] = cx
+            out_impacts[ip + 1u64] = cy
+            out_impacts[ip + 2u64] = cz
+            out_impacts[ip + 3u64] = -vn
+            out_impacts[ip + 4u64] = j
+            impacts_cnt += 1u64
+        }
+
+        apply_impulse_body(mut bodies, bb, nx * j, ny * j, nz * j, rbx, rby, rbz)
+        apply_impulse_body(mut bodies, ba, -nx * j, -ny * j, -nz * j, rax, ray, raz)
+
+        // Recompute tangential velocity for Coulomb friction
+        let rvx2: f64 = bodies[bb + 7u64] + (bodies[bb + 11u64] * rbz - bodies[bb + 12u64] * rby)
+            - bodies[ba + 7u64] - (bodies[ba + 11u64] * raz - bodies[ba + 12u64] * ray)
+        let rvy2: f64 = bodies[bb + 8u64] + (bodies[bb + 12u64] * rbx - bodies[bb + 10u64] * rbz)
+            - bodies[ba + 8u64] - (bodies[ba + 12u64] * rax - bodies[ba + 10u64] * raz)
+        let rvz2: f64 = bodies[bb + 9u64] + (bodies[bb + 10u64] * rby - bodies[bb + 11u64] * rbx)
+            - bodies[ba + 9u64] - (bodies[ba + 10u64] * ray - bodies[ba + 11u64] * rax)
+        let vn2: f64 = rvx2 * nx + rvy2 * ny + rvz2 * nz
+        let tx: f64 = rvx2 - nx * vn2
+        let ty: f64 = rvy2 - ny * vn2
+        let tz: f64 = rvz2 - nz * vn2
+        let sp: f64 = fast_hypot3(tx, ty, tz)
+        if sp > 1.0e-6 {
+            let tux: f64 = tx / sp
+            let tuy: f64 = ty / sp
+            let tuz: f64 = tz / sp
+            let kt: f64 = effective_mass_body(bodies, ba, rax, ray, raz, tux, tuy, tuz)
+                + effective_mass_body(bodies, bb, rbx, rby, rbz, tux, tuy, tuz)
+            let mu_comb: f64 = std.f64.sqrt(bodies[ba + 19u64] * bodies[bb + 19u64])
+            let jt: f64 = -impulse_impl(-sp, kt, 0.0, j * mu_comb)
+            apply_impulse_body(mut bodies, bb, tux * jt, tuy * jt, tuz * jt, rbx, rby, rbz)
+            apply_impulse_body(mut bodies, ba, -tux * jt, -tuy * jt, -tuz * jt, rax, ray, raz)
+        }
+    }
+
+    // Positional separation proportional to inverse mass
+    let ma: f64 = bodies[ba + 16u64]
+    let mb: f64 = bodies[bb + 16u64]
+    let msum: f64 = ma + mb
+    if msum > 0.0 && depth > 0.003 {
+        let corr: f64 = (depth - 0.003) * 0.65 / msum
+        bodies[ba] -= nx * corr * mb
+        bodies[ba + 1u64] -= ny * corr * mb
+        bodies[ba + 2u64] -= nz * corr * mb
+        bodies[bb] += nx * corr * ma
+        bodies[bb + 1u64] += ny * corr * ma
+        bodies[bb + 2u64] += nz * corr * ma
+    }
+    1u32
+}
+
+/// Exact AABB slab ray intersection (`rayBox` in Blood).
+/// Writes `[t_hit, nx, ny, nz]` into `out[0..4]`. Returns 1 on hit, 0 on miss.
+@export("eb_ray_box")
+pub fn eb_ray_box(
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    mut out: [f64],
+) -> u32 {
+    if out.len() < 4u64 { return 0u32 }
+    let a: f64 = -1.0e9
+    let b: f64 = 1.0e9
+    let nx: f64 = 0.0
+    let ny: f64 = 0.0
+    let nz: f64 = 0.0
+
+    // X slab
+    if std.f64.abs(dx) < 1.0e-9 {
+        if ox < x0 || ox > x1 { return 0u32 }
+    } else {
+        let t0: f64 = (x0 - ox) / dx
+        let t1: f64 = (x1 - ox) / dx
+        let sx: f64 = -1.0
+        if t0 > t1 { let tmp: f64 = t0; t0 = t1; t1 = tmp; sx = 1.0 }
+        if t0 > a { a = t0; nx = sx; ny = 0.0; nz = 0.0 }
+        if t1 < b { b = t1 }
+        if a > b { return 0u32 }
+    }
+    // Y slab
+    if std.f64.abs(dy) < 1.0e-9 {
+        if oy < y0 || oy > y1 { return 0u32 }
+    } else {
+        let t0: f64 = (y0 - oy) / dy
+        let t1: f64 = (y1 - oy) / dy
+        let sy: f64 = -1.0
+        if t0 > t1 { let tmp: f64 = t0; t0 = t1; t1 = tmp; sy = 1.0 }
+        if t0 > a { a = t0; nx = 0.0; ny = sy; nz = 0.0 }
+        if t1 < b { b = t1 }
+        if a > b { return 0u32 }
+    }
+    // Z slab
+    if std.f64.abs(dz) < 1.0e-9 {
+        if oz < z0 || oz > z1 { return 0u32 }
+    } else {
+        let t0: f64 = (z0 - oz) / dz
+        let t1: f64 = (z1 - oz) / dz
+        let sz: f64 = -1.0
+        if t0 > t1 { let tmp: f64 = t0; t0 = t1; t1 = tmp; sz = 1.0 }
+        if t0 > a { a = t0; nx = 0.0; ny = 0.0; nz = sz }
+        if t1 < b { b = t1 }
+        if a > b { return 0u32 }
+    }
+    if b < 0.0 { return 0u32 }
+    out[0] = if a > 0.0 { a } else { 0.0 }
+    out[1] = nx
+    out[2] = ny
+    out[3] = nz
+    1u32
+}
+
+/// Integrate a rigid body's kinematics for one substep `h` under gravity `g`
+/// (`bodies[base..base+24]`). Clamps angular velocity to 14 rad/s and normalizes quaternion.
+pub fn integrate_body_impl(mut bodies: [f64], idx: u32, h: f64, g: f64) -> u32 {
+    let base: u64 = idx.to_u64() * BODY_STRIDE
+    if base + BODY_STRIDE > bodies.len() { return 0u32 }
+    let fl: i32 = bodies[base + 20u64].to_i32()
+    if (fl & 1) != 0 { return 0u32 }
+
+    bodies[base + 8u64] -= g * h
+    bodies[base] += bodies[base + 7u64] * h
+    bodies[base + 1u64] += bodies[base + 8u64] * h
+    bodies[base + 2u64] += bodies[base + 9u64] * h
+
+    let wx: f64 = bodies[base + 10u64]
+    let wy: f64 = bodies[base + 11u64]
+    let wz: f64 = bodies[base + 12u64]
+    let wm: f64 = fast_hypot3(wx, wy, wz)
+    if wm > 14.0 {
+        let s: f64 = 14.0 / wm
+        wx *= s
+        wy *= s
+        wz *= s
+        bodies[base + 10u64] = wx
+        bodies[base + 11u64] = wy
+        bodies[base + 12u64] = wz
+    }
+
+    let qx: f64 = bodies[base + 3u64]
+    let qy: f64 = bodies[base + 4u64]
+    let qz: f64 = bodies[base + 5u64]
+    let qw: f64 = bodies[base + 6u64]
+    let hh: f64 = h * 0.5
+    let ax: f64 = wx * hh
+    let ay: f64 = wy * hh
+    let az: f64 = wz * hh
+    // dq = (ax, ay, az, 0) * q
+    let nqx: f64 = qx + (ax * qw + ay * qz - az * qy)
+    let nqy: f64 = qy + (ay * qw + az * qx - ax * qz)
+    let nqz: f64 = qz + (az * qw + ax * qy - ay * qx)
+    let nqw: f64 = qw + (-ax * qx - ay * qy - az * qz)
+    let ql: f64 = std.f64.sqrt(nqx * nqx + nqy * nqy + nqz * nqz + nqw * nqw)
+    if ql > 1.0e-12 {
+        let inv: f64 = 1.0 / ql
+        bodies[base + 3u64] = nqx * inv
+        bodies[base + 4u64] = nqy * inv
+        bodies[base + 5u64] = nqz * inv
+        bodies[base + 6u64] = nqw * inv
+    }
+    1u32
+}
+
+@export("eb_integrate_body")
+pub fn eb_integrate_body(mut bodies: [f64], idx: u32, h: f64, g: f64) -> u32 {
+    integrate_body_impl(mut bodies, idx, h, g)
+}

@@ -1,0 +1,272 @@
+namespace everbrick
+
+// Brick Assembly Connectivity, Overlap, Touching & Rig/Vehicle Stats Engine in Blood.
+// Packed part record stride = 12 i32s:
+//   [0] x   (studs)
+//   [1] y   (plates)
+//   [2] z   (studs)
+//   [3] dx  (turned width in studs)
+//   [4] dy  (turned height in plates)
+//   [5] dz  (turned length in studs)
+//   [6] sw  (raw size[0])
+//   [7] sh  (raw size[1])
+//   [8] sl  (raw size[2])
+//   [9] facing (0..5)
+//   [10] fn_id (0=hull,1=armor,2=seat,3=canopy,4=gun,5=blade,6=drill,7=engine,8=hover,
+//               9=wing,10=wheel,11=sail,12=fuel,13=oxygen,14=power,15=shield,16=light,17=sensor,18=cargo)
+//   [11] flags (bit0: directional part, bit1: is_rotor, bits8..15: density * 100)
+
+pub const PART_STRIDE: u64 = 12u64
+
+@inline(always)
+priv fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+@inline(always)
+priv fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+/// True (1) if two grid-aligned brick boxes strictly overlap.
+@export("eb_parts_overlap")
+pub fn eb_parts_overlap(
+    ax: i32, ay: i32, az: i32, adx: i32, ady: i32, adz: i32,
+    bx: i32, by: i32, bz: i32, bdx: i32, bdy: i32, bdz: i32,
+) -> u32 {
+    if ax < bx + bdx && bx < ax + adx && ay < by + bdy && by < ay + ady && az < bz + bdz && bz < az + adz {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+/// True (1) if two brick boxes share a face/clutch contact (touching on >= 2 overlapping axes).
+@inline(always)
+pub fn parts_touching_impl(
+    ax: i32, ay: i32, az: i32, adx: i32, ady: i32, adz: i32,
+    bx: i32, by: i32, bz: i32, bdx: i32, bdy: i32, bdz: i32,
+) -> u32 {
+    let ox: i32 = min_i32(ax + adx, bx + bdx) - max_i32(ax, bx)
+    let oy: i32 = min_i32(ay + ady, by + bdy) - max_i32(ay, by)
+    let oz: i32 = min_i32(az + adz, bz + bdz) - max_i32(az, bz)
+    if ox < 0 || oy < 0 || oz < 0 { return 0u32 }
+    let pos_axes: i32 = (if ox > 0 { 1 } else { 0 }) + (if oy > 0 { 1 } else { 0 }) + (if oz > 0 { 1 } else { 0 })
+    if pos_axes >= 2 { 1u32 } else { 0u32 }
+}
+
+@export("eb_parts_touching")
+pub fn eb_parts_touching(
+    ax: i32, ay: i32, az: i32, adx: i32, ady: i32, adz: i32,
+    bx: i32, by: i32, bz: i32, bdx: i32, bdy: i32, bdz: i32,
+) -> u32 {
+    parts_touching_impl(ax, ay, az, adx, ady, adz, bx, by, bz, bdx, bdy, bdz)
+}
+
+/// Flood-fill structural clutch connectivity starting from `core_idx`.
+/// Writes `1` to `out_connected[i]` if part `i` is structurally attached to `core_idx`, else `0`.
+/// Returns total number of connected parts (0 on invalid input). Zero heap allocations!
+pub fn connected_mask_impl(
+    parts: [i32],
+    count: u32,
+    core_idx: u32,
+    mut out_connected: [u8],
+) -> u32 {
+    let n: u64 = count.to_u64()
+    if n == 0u64 || n > 1024u64 || core_idx >= count { return 0u32 }
+    if parts.len() < n * PART_STRIDE || out_connected.len() < n { return 0u32 }
+    for i in 0u64..n { out_connected[i] = 0u8 }
+
+    let stack: [u32; 1024] = [0u32; 1024]
+    let top: u64 = 1u64
+    stack[0] = core_idx
+    out_connected[core_idx.to_u64()] = 1u8
+    let kept: u32 = 1u32
+
+    while top > 0u64 {
+        top -= 1u64
+        let ai: u64 = stack[top].to_u64()
+        let ab: u64 = ai * PART_STRIDE
+        let ax: i32 = parts[ab]
+        let ay: i32 = parts[ab + 1u64]
+        let az: i32 = parts[ab + 2u64]
+        let adx: i32 = parts[ab + 3u64]
+        let ady: i32 = parts[ab + 4u64]
+        let adz: i32 = parts[ab + 5u64]
+
+        for bi in 0u64..n {
+            if out_connected[bi] != 0u8 { continue }
+            let bb: u64 = bi * PART_STRIDE
+            if parts_touching_impl(
+                ax, ay, az, adx, ady, adz,
+                parts[bb], parts[bb + 1u64], parts[bb + 2u64],
+                parts[bb + 3u64], parts[bb + 4u64], parts[bb + 5u64],
+            ) != 0u32 {
+                out_connected[bi] = 1u8
+                stack[top] = bi.to_u32()
+                top += 1u64
+                kept += 1u32
+            }
+        }
+    }
+    kept
+}
+
+@export("eb_connected_mask")
+pub fn eb_connected_mask(
+    parts: [i32],
+    count: u32,
+    core_idx: u32,
+    mut out_connected: [u8],
+) -> u32 {
+    connected_mask_impl(parts, count, core_idx, mut out_connected)
+}
+
+/// Compute full physical & functional vehicle/rig capabilities in Blood.
+/// Writes 24 f64 stats into `out_stats[0..24]`:
+///   [0] mass, [1] vol, [2..5] com_x, com_y, com_z,
+///   [5] thrust, [6] lift, [7] wing, [8] drill, [9] o2, [10] fuel, [11] power,
+///   [12] shield, [13] light, [14] sensor, [15] cargo, [16] seats, [17] sail,
+///   [18] blade, [19] armor, [20] liftR, [21] wingR, [22] acc, [23] flags_mask
+///   (flags_mask bits: 0=rolls, 1=flies, 2=glides, 3=boat)
+pub fn rig_stats_impl(parts: [i32], count: u32, mut out_stats: [f64]) -> u32 {
+    let n: u64 = count.to_u64()
+    if out_stats.len() < 24u64 || parts.len() < n * PART_STRIDE { return 0u32 }
+
+    let mass: f64 = 0.0
+    let vol: f64 = 0.0
+    let com_x: f64 = 0.0
+    let com_y: f64 = 0.0
+    let com_z: f64 = 0.0
+
+    for i in 0u64..n {
+        let b: u64 = i * PART_STRIDE
+        let sw: f64 = parts[b + 6u64].to_f64()
+        let sh: f64 = parts[b + 7u64].to_f64()
+        let sl: f64 = parts[b + 8u64].to_f64()
+        let v: f64 = sw * sh * sl / 3.0
+        let den_c: i32 = (parts[b + 11u64] >> 8) & 255
+        let den: f64 = den_c.to_f64() * 0.01
+        let m_raw: f64 = v * den
+        let m: f64 = if m_raw < 0.15 { 0.15 } else { m_raw }
+        let cx: f64 = parts[b].to_f64() + parts[b + 3u64].to_f64() * 0.5
+        let cy: f64 = (parts[b + 1u64].to_f64() + parts[b + 4u64].to_f64() * 0.5) * PLATE_H
+        let cz: f64 = parts[b + 2u64].to_f64() + parts[b + 5u64].to_f64() * 0.5
+        mass += m
+        vol += v
+        com_x += cx * m
+        com_y += cy * m
+        com_z += cz * m
+    }
+    if mass < 1.0 { mass = 1.0 }
+    com_x /= mass
+    com_y /= mass
+    com_z /= mass
+
+    let thrust: f64 = 0.0
+    let lift: f64 = 0.0
+    let wing: f64 = 0.0
+    let drill: f64 = 0.0
+    let o2: f64 = 0.0
+    let fuel: f64 = 0.0
+    let power: f64 = 0.0
+    let shield: f64 = 0.0
+    let light: f64 = 0.0
+    let sensor: f64 = 0.0
+    let cargo: f64 = 0.0
+    let seats: f64 = 0.0
+    let sail: f64 = 0.0
+    let blade: f64 = 0.0
+    let armor: f64 = 0.0
+    let wheels: u32 = 0u32
+
+    for i in 0u64..n {
+        let b: u64 = i * PART_STRIDE
+        let sw: f64 = parts[b + 6u64].to_f64()
+        let sh: f64 = parts[b + 7u64].to_f64()
+        let sl: f64 = parts[b + 8u64].to_f64()
+        let v: f64 = sw * sh * sl / 3.0
+        let f: i32 = parts[b + 9u64]
+        let fn_id: i32 = parts[b + 10u64]
+        let pflags: i32 = parts[b + 11u64]
+
+        match fn_id {
+            1 => { armor += v }
+            2 => { seats += 1.0 }
+            5 => { blade += v * 9.0 }
+            6 => { drill += v }
+            7 => {
+                // engine: facing 5 = down (dy = -1) gives lift; directional horizontal gives full thrust
+                let force: f64 = 330.0 * v + 160.0
+                if f == 5 {
+                    lift += force
+                } else {
+                    let is_dir: bool = (pflags & 1) != 0
+                    let dy_zero: bool = f < 4
+                    thrust += if is_dir && dy_zero { force } else { force * 0.5 }
+                }
+            }
+            8 => {
+                let is_rotor: bool = (pflags & 2) != 0
+                lift += if is_rotor { sw * sl * 62.0 } else { v * 300.0 + 60.0 }
+            }
+            9 => { wing += sw * sl * 55.0 }
+            10 => {
+                wheels += 1u32
+                thrust += 70.0 * v
+            }
+            11 => { sail += sw * sh }
+            12 => { fuel += v * 14.0 }
+            13 => { o2 += v * 30.0 }
+            14 => { power += v }
+            15 => { shield += 18.0 + v * 16.0 }
+            16 => { light += 1.0 }
+            17 => { sensor += v }
+            18 => { cargo += v * 12.0 }
+            _ => {}
+        }
+    }
+
+    let pw: f64 = 1.0 + std.f64.min(0.6, power * 0.04)
+    thrust *= pw
+    shield *= pw
+    let weight: f64 = mass * 24.0
+    let lift_r: f64 = lift / weight
+    let wing_r: f64 = wing / weight
+    let acc: f64 = thrust / mass
+    let rolls: bool = wheels >= 3u32
+    let flies: bool = lift_r >= 1.0
+    let glides: bool = !flies && (lift_r + wing_r >= 1.0) && acc > 5.0
+    let boat: bool = vol * 16.0 > weight * 0.55
+
+    let fmask: u32 = (if rolls { 1u32 } else { 0u32 })
+        | (if flies { 2u32 } else { 0u32 })
+        | (if glides { 4u32 } else { 0u32 })
+        | (if boat { 8u32 } else { 0u32 })
+
+    out_stats[0] = mass
+    out_stats[1] = vol
+    out_stats[2] = com_x
+    out_stats[3] = com_y
+    out_stats[4] = com_z
+    out_stats[5] = thrust
+    out_stats[6] = lift
+    out_stats[7] = wing
+    out_stats[8] = drill
+    out_stats[9] = o2
+    out_stats[10] = fuel
+    out_stats[11] = power
+    out_stats[12] = shield
+    out_stats[13] = light
+    out_stats[14] = sensor
+    out_stats[15] = cargo
+    out_stats[16] = seats
+    out_stats[17] = sail
+    out_stats[18] = blade
+    out_stats[19] = armor
+    out_stats[20] = lift_r
+    out_stats[21] = wing_r
+    out_stats[22] = acc
+    out_stats[23] = fmask.to_f64()
+    1u32
+}
+
+@export("eb_rig_stats")
+pub fn eb_rig_stats(parts: [i32], count: u32, mut out_stats: [f64]) -> u32 {
+    rig_stats_impl(parts, count, mut out_stats)
+}

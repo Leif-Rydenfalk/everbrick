@@ -1,0 +1,25 @@
+import {Replica} from '../js/replica.js';
+import {catalogue} from '../js/library.js';
+import assert from 'node:assert/strict';
+const changes=[];
+const a=new Replica(1,80,(...args)=>changes.push(args));
+const b=new Replica(2,80,()=>{});
+const left=a.write(-1,34,16,2),right=b.write(-1,34,16,0);
+assert(a.accept(right)); assert(!b.accept(left));
+assert.deepEqual(a.cells,b.cells);
+assert.deepEqual(changes,[[-1,34,16,0,34*256+15]]);
+assert(!a.accept(right));
+for(const invalid of [[0,0,0,1,2,1],[0,100,0,1,2,1],[0,1,0,80,2,1],[0,1,0,1,2,0],[1.2,1,1,1,2,2],[0,1,1,1,Infinity,1]])
+  assert(!a.accept(invalid));
+assert.equal(changes.length,1);
+assert(a.accept(b.write(-1,34,16,5)));
+const c=new Replica(3,80,()=>{});
+for(const row of b.cells.values()) c.accept(row);
+assert.deepEqual(a.cells,c.cells);
+await assert.rejects(catalogue(new Blob(['bad'])));
+console.log('PASS concurrent edits, duplicates, replay, invalid rows, negative chunk, invalid library');
+const x=new Replica(3,80,()=>{}),y=new Replica(3,80,()=>{});
+const one=x.write(1,34,2,2),two=y.write(1,34,2,3);
+x.accept(two); y.accept(one);
+assert.deepEqual(x.cells,y.cells);
+console.log('PASS identical clocks and colliding owner IDs');

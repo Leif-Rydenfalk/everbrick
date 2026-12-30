@@ -1,0 +1,302 @@
+namespace everbrick_mp
+
+pub const SERVER_VERSION: str = "1.0.0"
+pub const ENGINE_TAG: str = "everbrick-mp-blood"
+pub const SERVER_BANNER: str = "everbrick-mp-blood/1.0.0"
+pub const DEFAULT_ROOM: str = "MAIN"
+
+pub const MAX_ROOMS: u64 = 64
+pub const MAX_PLAYERS_PER_ROOM: u64 = 32
+pub const MAX_BRICK_LOG: u64 = 16384
+pub const MAX_EVENT_LOG: u64 = 2048
+pub const MAX_FRAME_BYTES: u64 = 65536
+pub const MAX_HTTP_HEADER_BYTES: u64 = 16384
+pub const PEER_STALE_MS: u64 = 12000
+pub const ROOM_IDLE_EVICT_MS: u64 = 300000
+
+pub const MAX_NAME_LEN: u64 = 32
+pub const MAX_ROOM_LEN: u64 = 24
+pub const MAX_ID_LEN: u64 = 48
+pub const MAX_PAYLOAD_LEN: u64 = 2048
+pub const MAX_BRICKS_PER_MSG: u64 = 256
+pub const MAX_EVENTS_PER_MSG: u64 = 64
+pub const MAX_COORD_ABS: f64 = 500000.0
+pub const MAX_VEL_ABS: f64 = 5000.0
+pub const MAX_BRICK_Y: i64 = 255
+pub const MAX_BRICK_ID: u64 = 4096
+
+pub const HTTP_WORKERS: u64 = 16
+pub const WS_MAX_CONNS: u64 = 256
+pub const WS_MAX_TX_QUEUE: u64 = 262144
+
+@derive(std.Json)
+pub struct PlayerState {
+    player_id: str,
+    who: u64,
+    name: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    yaw: f64,
+    pitch: f64,
+    anim_state: str,
+    wardrobe_preset: str,
+    face_id: u64,
+    torso_id: u64,
+    hat_id: u64,
+    gear_id: u64,
+    skin_hex: u64,
+    top_hex: u64,
+    low_hex: u64,
+    hat_hex: u64,
+    equipped_item_id: str,
+    rig_id: str,
+    last_seen_ms: u64,
+    updated_seq: u64,
+}
+
+@derive(std.Json)
+pub struct BrickDelta {
+    seq: u64,
+    x: i64,
+    y: i64,
+    z: i64,
+    id: u64,
+    clock: u64,
+    owner: u64,
+    by: str,
+}
+
+@derive(std.Json)
+pub struct WorldEvent {
+    seq: u64,
+    kind: str,
+    by: str,
+    name: str,
+    rig_id: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    yaw: f64,
+    pitch: f64,
+    radius: f64,
+    power: f64,
+    payload: str,
+    ts_ms: u64,
+}
+
+@derive(Copy)
+pub struct BrickInput {
+    x: i64,
+    y: i64,
+    z: i64,
+    id: u64,
+    clock: u64,
+    owner: u64,
+}
+
+pub struct EventInput {
+    kind: str,
+    name: str,
+    rig_id: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    yaw: f64,
+    pitch: f64,
+    radius: f64,
+    power: f64,
+    payload: str,
+}
+
+pub struct JoinInput {
+    room: str,
+    player_id: str,
+    who: u64,
+    name: str,
+    wardrobe_preset: str,
+    face_id: u64,
+    torso_id: u64,
+    hat_id: u64,
+    gear_id: u64,
+    skin_hex: u64,
+    top_hex: u64,
+    low_hex: u64,
+    hat_hex: u64,
+    equipped_item_id: str,
+}
+
+pub struct SyncInput {
+    msg_type: str,
+    room: str,
+    player_id: str,
+    who: u64,
+    name: str,
+    since_seq: u64,
+    has_pose: bool,
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    yaw: f64,
+    pitch: f64,
+    anim_state: str,
+    has_wardrobe: bool,
+    wardrobe_preset: str,
+    face_id: u64,
+    torso_id: u64,
+    hat_id: u64,
+    gear_id: u64,
+    skin_hex: u64,
+    top_hex: u64,
+    low_hex: u64,
+    hat_hex: u64,
+    equipped_item_id: str,
+    rig_id: str,
+    leave: bool,
+    bricks: Vec<BrickInput>,
+    events: Vec<EventInput>,
+}
+
+@derive(std.Json)
+pub struct HealthResp {
+    ok: bool,
+    service: str,
+    engine: str,
+    version: str,
+    port: u16,
+    default_room: str,
+    rooms: u64,
+    players: u64,
+    ws_connections: u64,
+    max_rooms: u64,
+    max_players_per_room: u64,
+    max_frame_bytes: u64,
+    uptime_ms: u64,
+    total_bricks: u64,
+    total_events: u64,
+    total_requests: u64,
+    rejected_frames: u64,
+}
+
+@derive(std.Json)
+pub struct RoomSummary {
+    room: str,
+    players: u64,
+    max_players: u64,
+    seq: u64,
+    bricks: u64,
+    events: u64,
+    created_ms: u64,
+    last_active_ms: u64,
+}
+
+@derive(std.Json)
+pub struct RoomsResp {
+    ok: bool,
+    default_room: str,
+    rooms: Vec<RoomSummary>,
+}
+
+@derive(std.Json)
+pub struct CreateRoomResp {
+    ok: bool,
+    room: str,
+    join_query: str,
+    max_players: u64,
+}
+
+@derive(std.Json)
+pub struct DeltaResp {
+    ok: bool,
+    kind: str,
+    room: str,
+    player_id: str,
+    who: u64,
+    seq: u64,
+    server_ms: u64,
+    full_sync: bool,
+    players: Vec<PlayerState>,
+    bricks: Vec<BrickDelta>,
+    events: Vec<WorldEvent>,
+}
+
+@derive(std.Json)
+pub struct LeaveResp {
+    ok: bool,
+    room: str,
+    player_id: str,
+}
+
+@derive(std.Json)
+pub struct ErrorResp {
+    ok: bool,
+    error: str,
+    detail: str,
+}
+
+pub fn default_join_input() -> JoinInput {
+    JoinInput {
+        room: DEFAULT_ROOM,
+        player_id: "",
+        who: 0,
+        name: "Builder",
+        wardrobe_preset: "builder",
+        face_id: 0,
+        torso_id: 0,
+        hat_id: 1,
+        gear_id: 2,
+        skin_hex: 0xf7c92a,
+        top_hex: 0x2358b8,
+        low_hex: 0x1f3c7a,
+        hat_hex: 0xf6b91c,
+        equipped_item_id: "hammer",
+    }
+}
+
+pub fn default_sync_input() -> SyncInput {
+    SyncInput {
+        msg_type: "sync",
+        room: DEFAULT_ROOM,
+        player_id: "",
+        who: 0,
+        name: "",
+        since_seq: 0,
+        has_pose: false,
+        x: 24.5,
+        y: 34.0,
+        z: 20.5,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        anim_state: "idle",
+        has_wardrobe: false,
+        wardrobe_preset: "",
+        face_id: 0,
+        torso_id: 0,
+        hat_id: 0,
+        gear_id: 0,
+        skin_hex: 0,
+        top_hex: 0,
+        low_hex: 0,
+        hat_hex: 0,
+        equipped_item_id: "",
+        rig_id: "",
+        leave: false,
+        bricks: [],
+        events: [],
+    }
+}

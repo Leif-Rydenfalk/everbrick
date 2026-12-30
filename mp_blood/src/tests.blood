@@ -1,0 +1,262 @@
+namespace everbrick_mp
+
+priv fn make_masked_client_frame(opcode: u8, fin: bool, payload: [u8], mask: [u8; 4]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload.len + 14)
+    let b0 = (if fin { 0x80u8 } else { 0u8 }) | (opcode & 0x0Fu8)
+    out.push_byte(b0)
+    if payload.len < 126 {
+        out.push_byte(0x80u8 | payload.len.to_u8())
+    } else if payload.len <= 65535 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_u16_be(payload.len.to_u16())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        out.push_u64_be(payload.len)
+    }
+    out.push_byte(mask[0])
+    out.push_byte(mask[1])
+    out.push_byte(mask[2])
+    out.push_byte(mask[3])
+    for i in 0..payload.len {
+        out.push_byte(payload[i] ^ mask[i & 3])
+    }
+    out
+}
+
+test "rfc6455_ws_accept_key_exact_vector" {
+    let accept = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert(accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+}
+
+test "ws_frame_encode_and_masked_decode_roundtrip" {
+    let msg = "{\"type\":\"sync\",\"x\":12.5,\"y\":35.0,\"z\":-4.25}"
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(msg)
+    let wire = make_masked_client_frame(WS_OP_TEXT, true, raw.view_of(), [0x37u8, 0xFAu8, 0x21u8, 0x3Du8])
+    match ws_try_decode_frame(wire.view_of()) {
+        .Frame { opcode, fin, payload, consumed } => {
+            assert(opcode == WS_OP_TEXT)
+            assert(fin)
+            assert(consumed == wire.len())
+            let decoded = std.text.from_utf8_slice(payload.view_of()) catch {
+                std.Malformed { .. } => {
+                    assert(false)
+                    "utf8_error"
+                },
+            }
+            assert(decoded == msg)
+        },
+        _ => assert(false),
+    }
+
+    // Medium frame (>= 126 bytes)
+    let big = std.bytes.Bytes.with_capacity(300)
+    for _i in 0..300 {
+        big.push_byte(65u8)
+    }
+    let big_wire = make_masked_client_frame(WS_OP_TEXT, true, big.view_of(), [0x11u8, 0x22u8, 0x33u8, 0x44u8])
+    match ws_try_decode_frame(big_wire.view_of()) {
+        .Frame { opcode, fin, payload, consumed } => {
+            assert(opcode == WS_OP_TEXT)
+            assert(fin)
+            assert(payload.len() == 300)
+            assert(consumed == big_wire.len())
+        },
+        _ => assert(false),
+    }
+
+    // Server->Client unmasked frame encoding
+    let srv = std.bytes.Bytes.new()
+    ws_encode_text("hello", mut srv)
+    assert(srv.len() == 7)
+    assert(srv.view_of()[0] == 0x81u8)
+    assert(srv.view_of()[1] == 5u8)
+}
+
+test "ws_fail_closed_malformed_and_oversized_frames" {
+    // 1. Unmasked client frame -> ProtocolError 1002
+    let unmasked = std.bytes.Bytes.new()
+    unmasked.push_byte(0x81u8)
+    unmasked.push_byte(0x05u8)
+    unmasked.push_str("hello")
+    match ws_try_decode_frame(unmasked.view_of()) {
+        .ProtocolError { close_code, .. } => assert(close_code == 1002),
+        _ => assert(false),
+    }
+
+    // 2. Non-zero RSV bit -> ProtocolError 1002
+    let bad_rsv = std.bytes.Bytes.new()
+    bad_rsv.push_byte(0xC1u8)
+    bad_rsv.push_byte(0x80u8)
+    bad_rsv.push_u32_be(0)
+    match ws_try_decode_frame(bad_rsv.view_of()) {
+        .ProtocolError { close_code, .. } => assert(close_code == 1002),
+        _ => assert(false),
+    }
+
+    // 3. Oversized (> 64 KB) 64-bit length frame rejected immediately without full payload -> 1009
+    let huge = std.bytes.Bytes.new()
+    huge.push_byte(0x81u8)
+    huge.push_byte(0x80u8 | 127u8)
+    huge.push_u64_be(MAX_FRAME_BYTES + 1024)
+    huge.push_u32_be(0x12345678)
+    match ws_try_decode_frame(huge.view_of()) {
+        .ProtocolError { close_code, .. } => assert(close_code == 1009),
+        _ => assert(false),
+    }
+
+    // 4. Truncated header -> Incomplete (0 panics)
+    let trunc = std.bytes.Bytes.new()
+    trunc.push_byte(0x81u8)
+    match ws_try_decode_frame(trunc.view_of()) {
+        .Incomplete => assert(true),
+        _ => assert(false),
+    }
+}
+
+test "default_main_room_and_private_room_codes" {
+    let mgr = RoomManager.new(1000)
+    let rooms = mgr.list_rooms(1000)
+    assert(rooms.default_room == "MAIN")
+    assert(rooms.rooms.len() == 1)
+    assert(rooms.rooms[0].room == "MAIN")
+
+    let c1 = match mgr.create_private_room(1005) {
+        .Ok(r) => r,
+        .Err(_) => { assert(false); return },
+    }
+    assert(c1.room.len() == 4)
+    assert(c1.room != "MAIN")
+    assert(mgr.list_rooms(1005).rooms.len() == 2)
+}
+
+test "late_joiner_receives_50_bricks_and_blast_events" {
+    let mgr = RoomManager.new(1000)
+    let j_a = default_join_input()
+    j_a.room = "MAIN"
+    j_a.player_id = "alice"
+    j_a.name = "Alice"
+    j_a.wardrobe_preset = "spaceman"
+    let w_a = match mgr.join_room(j_a, 1000) {
+        .Ok(d) => d,
+        .Err(_) => { assert(false); return },
+    }
+    assert(w_a.players.len() == 1)
+
+    // Alice places 50 bricks + throws Dynamite + triggers Explosion
+    let syn = default_sync_input()
+    syn.room = "MAIN"
+    syn.player_id = "alice"
+    syn.has_pose = true
+    syn.x = 42.0
+    syn.y = 36.5
+    syn.z = -18.0
+    syn.equipped_item_id = "dynamite"
+    for i in 0..50 {
+        syn.bricks.push(BrickInput { x: i.to_i64(), y: 35, z: 10, id: 7, clock: i + 1, owner: 1 })
+    }
+    syn.events.push(EventInput {
+        kind: "DYNAMITE_THROW",
+        name: "Alice",
+        rig_id: "",
+        x: 42.0,
+        y: 38.0,
+        z: -18.0,
+        vx: 10.0,
+        vy: 6.0,
+        vz: 0.0,
+        yaw: 0.5,
+        pitch: 0.2,
+        radius: 4.5,
+        power: 34.0,
+        payload: "fuse=1.5",
+    })
+    syn.events.push(EventInput {
+        kind: "EXPLOSION_BLAST",
+        name: "Alice",
+        rig_id: "",
+        x: 52.0,
+        y: 35.0,
+        z: -18.0,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        radius: 6.0,
+        power: 52.0,
+        payload: "c4",
+    })
+    let d_a = match mgr.apply_sync(syn, 1100) {
+        .Ok(d) => d,
+        .Err(_) => { assert(false); return },
+    }
+    assert(d_a.seq == 52)
+
+    // Bob joins late -> receives ALL 50 bricks + both events + Alice's updated state
+    let j_b = default_join_input()
+    j_b.room = "MAIN"
+    j_b.player_id = "bob"
+    j_b.name = "Bob"
+    let w_b = match mgr.join_room(j_b, 2000) {
+        .Ok(d) => d,
+        .Err(_) => { assert(false); return },
+    }
+    assert(w_b.full_sync)
+    assert(w_b.players.len() == 2)
+    assert(w_b.bricks.len() == 50)
+    assert(w_b.events.len() == 2)
+    assert(w_b.events[0].kind == "DYNAMITE_THROW")
+    assert(w_b.events[1].kind == "EXPLOSION_BLAST")
+}
+
+test "player_cap_32_and_stale_reaping_12s" {
+    let mgr = RoomManager.new(1000)
+    for i in 0..32 {
+        let j = default_join_input()
+        j.room = "CAP"
+        j.player_id = "p-$i"
+        j.name = "Player $i"
+        assert(mgr.join_room(j, 1000).is_ok())
+    }
+    // 33rd player rejected fail-closed!
+    let extra = default_join_input()
+    extra.room = "CAP"
+    extra.player_id = "p-33"
+    extra.name = "Overflow"
+    assert(mgr.join_room(extra, 1500).is_err())
+
+    // After > 12s inactivity, stale peers are reaped and new peer joins cleanly!
+    let reaped = mgr.reap_all_stale(14000)
+    assert(reaped == 32)
+    let fresh = default_join_input()
+    fresh.room = "CAP"
+    fresh.player_id = "fresh-1"
+    fresh.name = "Fresh"
+    let ok_join = mgr.join_room(fresh, 14001)
+    assert(ok_join.is_ok())
+}
+
+test "tolerant_json_parser_and_bounds_rejection" {
+    // Valid partial sync JSON
+    let ok = parse_sync_json("{\"room\":\"brick-42\",\"player_id\":\"p1\",\"x\":10,\"y\":20.5,\"z\":-5,\"bricks\":[[1,34,2,5,1,99]],\"events\":[{\"kind\":\"TSUNAMI_WAVE\",\"x\":-68,\"y\":2,\"z\":22,\"radius\":20,\"power\":1.6}]}")
+    match ok {
+        .Ok(s) => {
+            assert(s.room == "BRICK-42")
+            assert(s.has_pose)
+            assert(s.bricks.len() == 1)
+            assert(s.events.len() == 1)
+            assert(s.events[0].kind == "TSUNAMI_WAVE")
+        },
+        .Err(_) => assert(false),
+    }
+
+    // Malformed JSON -> Err (0 panics)
+    assert(parse_sync_json("{broken json").is_err())
+    // Out-of-bounds coordinates -> Err
+    assert(parse_sync_json("{\"x\":9999999,\"y\":1,\"z\":1}").is_err())
+    // Prefix stripping works for all proxy paths
+    assert(strip_mp_prefix("/everbrick/mp/health") == "/health")
+    assert(strip_mp_prefix("/ce/everbrick/mp/ws") == "/ws")
+    assert(strip_mp_prefix("/mp/sync") == "/sync")
+}

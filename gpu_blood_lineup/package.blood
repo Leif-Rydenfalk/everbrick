@@ -1,0 +1,22 @@
+Package {
+    name: "everbrick_lineup"
+    version: "0.1.0"
+    entry: "everbrick_lineup.main"
+    ffi: Ffi {
+        symbols: [
+            "vk*",
+            "memmove",
+            "memcpy",
+            "memset",
+            "popen",
+            "pclose",
+            "fwrite",
+            "fflush",
+            "fopen",
+            "fclose"
+        ]
+        linux: Link {
+            libs: ["vulkan", "m"]
+        }
+    }
+}

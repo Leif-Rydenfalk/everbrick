@@ -1,0 +1,687 @@
+namespace everbrick_lineup
+
+// Pure Blood 0.0.23 Feature-Film Vulkan GTX 1060 Driver — EVERBRICK GRAND OPEN-SOURCE LEGO EXPO!
+// Renders a razor-sharp, bright, ultra-detailed 22.0s (660 frames @ 30fps, 1280x720) showcase:
+//   - Zone A: ALL 40/40 Real Official LDraw OMR .mpd 3D LEGO Sets (2,727 real 3D bricks) + Shimmering Harbor Pool
+//   - Zone B: 25,235-Part LEGO Brick & 16-Material PBR Gallery + Spinning 8T->24T Technic Gears + 10 Minifigures
+//   - Zone C: All 6 Procedural City Styles Diorama Islands (Modern, Medieval, Vitruvian, Cyberpunk, Japanese, Spaceport)
+//   - Real Injection-Molded ABS Plastic PBR + Frosted Slopes + Dual-Lobe Clearcoat + Backlit SSS + 3D Volumetric Clouds
+//     + 12-Step Shadow-Map Volumetric Sun God-Rays + 16-Tap SSAO + Bloom + Macro Tilt-Shift HDR DoF + AgX Color Grading!
+
+pub const TOTAL_FRAMES: u32 = 660u32
+pub const POOL_W: u32       = 72u32
+pub const POOL_H: u32       = 34u32
+pub const POOL_MIN_X: f32   = 29.5f32
+pub const POOL_MIN_Z: f32   = 92.8f32
+pub const POOL_PITCH: f32   = 1.62f32
+pub const POOL_Y: f32       = 1.25f32
+
+pub struct CameraShot {
+    pub start_frame: u32
+    pub end_frame: u32
+    pub ex0: f32
+    pub ey0: f32
+    pub ez0: f32
+    pub ex1: f32
+    pub ey1: f32
+    pub ez1: f32
+    pub tx0: f32
+    pub ty0: f32
+    pub tz0: f32
+    pub tx1: f32
+    pub ty1: f32
+    pub tz1: f32
+    pub fov_deg: f32
+    pub shadow_ext: f32
+    pub dof_focus: f32
+    pub dof_range: f32
+    pub dof_blur: f32
+    pub vol_fog: f32
+}
+
+priv fn vec3_sub(a: [f32], b: [f32]) -> Vec<f32> {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+priv fn vec3_cross(a: [f32], b: [f32]) -> Vec<f32> {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64]
+    ]
+}
+
+priv fn vec3_dot(a: [f32], b: [f32]) -> f32 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+priv fn vec3_norm(a: [f32]) -> Vec<f32> {
+    let l: f32 = std.f32.sqrt(vec3_dot(a, a))
+    let inv: f32 = if l > 0.000001f32 { 1.0f32 / l } else { 1.0f32 }
+    [a[0u64] * inv, a[1u64] * inv, a[2u64] * inv]
+}
+
+priv fn mat4_mul(a: [f32], b: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(16u64, 0.0f32)
+    for col in 0u64..4u64 {
+        for row in 0u64..4u64 {
+            let sum: f32 = 0.0f32
+            for k in 0u64..4u64 {
+                sum += a[k * 4u64 + row] * b[col * 4u64 + k]
+            }
+            out[col * 4u64 + row] = sum
+        }
+    }
+    out
+}
+
+priv fn mat4_invert(m: [f32]) -> Vec<f32> {
+    let inv: Vec<f32> = Vec.filled(16u64, 0.0f32)
+    inv[0u64] = m[5u64] * m[10u64] * m[15u64] - m[5u64] * m[11u64] * m[14u64] - m[9u64] * m[6u64] * m[15u64] + m[9u64] * m[7u64] * m[14u64] + m[13u64] * m[6u64] * m[11u64] - m[13u64] * m[7u64] * m[10u64]
+    inv[4u64] = -m[4u64] * m[10u64] * m[15u64] + m[4u64] * m[11u64] * m[14u64] + m[8u64] * m[6u64] * m[15u64] - m[8u64] * m[7u64] * m[14u64] - m[12u64] * m[6u64] * m[11u64] + m[12u64] * m[7u64] * m[10u64]
+    inv[8u64] = m[4u64] * m[9u64] * m[15u64] - m[4u64] * m[11u64] * m[13u64] - m[8u64] * m[5u64] * m[15u64] + m[8u64] * m[7u64] * m[13u64] + m[12u64] * m[5u64] * m[11u64] - m[12u64] * m[7u64] * m[9u64]
+    inv[12u64] = -m[4u64] * m[9u64] * m[14u64] + m[4u64] * m[10u64] * m[13u64] + m[8u64] * m[5u64] * m[14u64] - m[8u64] * m[6u64] * m[13u64] - m[12u64] * m[5u64] * m[10u64] + m[12u64] * m[6u64] * m[9u64]
+
+    inv[1u64] = -m[1u64] * m[10u64] * m[15u64] + m[1u64] * m[11u64] * m[14u64] + m[9u64] * m[2u64] * m[15u64] - m[9u64] * m[3u64] * m[14u64] - m[13u64] * m[2u64] * m[11u64] + m[13u64] * m[3u64] * m[10u64]
+    inv[5u64] = m[0u64] * m[10u64] * m[15u64] - m[0u64] * m[11u64] * m[14u64] - m[8u64] * m[2u64] * m[15u64] + m[8u64] * m[3u64] * m[14u64] + m[12u64] * m[2u64] * m[11u64] - m[12u64] * m[3u64] * m[10u64]
+    inv[9u64] = -m[0u64] * m[9u64] * m[15u64] + m[0u64] * m[11u64] * m[13u64] + m[8u64] * m[1u64] * m[15u64] - m[8u64] * m[3u64] * m[13u64] - m[12u64] * m[1u64] * m[11u64] + m[12u64] * m[3u64] * m[9u64]
+    inv[13u64] = m[0u64] * m[9u64] * m[14u64] - m[0u64] * m[10u64] * m[13u64] - m[8u64] * m[1u64] * m[14u64] + m[8u64] * m[2u64] * m[13u64] + m[12u64] * m[1u64] * m[10u64] - m[12u64] * m[2u64] * m[9u64]
+
+    inv[2u64] = m[1u64] * m[6u64] * m[15u64] - m[1u64] * m[7u64] * m[14u64] - m[5u64] * m[2u64] * m[15u64] + m[5u64] * m[3u64] * m[14u64] + m[13u64] * m[2u64] * m[7u64] - m[13u64] * m[3u64] * m[6u64]
+    inv[6u64] = -m[0u64] * m[6u64] * m[15u64] + m[0u64] * m[7u64] * m[14u64] + m[4u64] * m[2u64] * m[15u64] - m[4u64] * m[3u64] * m[14u64] - m[12u64] * m[2u64] * m[7u64] + m[12u64] * m[3u64] * m[6u64]
+    inv[10u64] = m[0u64] * m[5u64] * m[15u64] - m[0u64] * m[7u64] * m[13u64] - m[4u64] * m[1u64] * m[15u64] + m[4u64] * m[3u64] * m[13u64] + m[12u64] * m[1u64] * m[7u64] - m[12u64] * m[3u64] * m[5u64]
+    inv[14u64] = -m[0u64] * m[5u64] * m[14u64] + m[0u64] * m[6u64] * m[13u64] + m[4u64] * m[1u64] * m[14u64] - m[4u64] * m[2u64] * m[13u64] - m[12u64] * m[1u64] * m[6u64] + m[12u64] * m[2u64] * m[5u64]
+
+    inv[3u64] = -m[1u64] * m[6u64] * m[11u64] + m[1u64] * m[7u64] * m[10u64] + m[5u64] * m[2u64] * m[11u64] - m[5u64] * m[3u64] * m[10u64] - m[9u64] * m[2u64] * m[7u64] + m[9u64] * m[3u64] * m[6u64]
+    inv[7u64] = m[0u64] * m[6u64] * m[11u64] - m[0u64] * m[7u64] * m[10u64] - m[4u64] * m[2u64] * m[11u64] + m[4u64] * m[3u64] * m[10u64] + m[8u64] * m[2u64] * m[7u64] - m[8u64] * m[3u64] * m[6u64]
+    inv[11u64] = -m[0u64] * m[5u64] * m[11u64] + m[0u64] * m[7u64] * m[9u64] + m[4u64] * m[1u64] * m[11u64] - m[4u64] * m[3u64] * m[9u64] - m[8u64] * m[1u64] * m[7u64] + m[8u64] * m[3u64] * m[5u64]
+    inv[15u64] = m[0u64] * m[5u64] * m[10u64] - m[0u64] * m[6u64] * m[9u64] - m[4u64] * m[1u64] * m[10u64] + m[4u64] * m[2u64] * m[9u64] + m[8u64] * m[1u64] * m[6u64] - m[8u64] * m[2u64] * m[5u64]
+
+    let det: f32 = m[0u64] * inv[0u64] + m[1u64] * inv[4u64] + m[2u64] * inv[8u64] + m[3u64] * inv[12u64]
+    let inv_det: f32 = if std.f32.abs(det) > 0.00000001f32 { 1.0f32 / det } else { 1.0f32 }
+    for i in 0u64..16u64 {
+        inv[i] = inv[i] * inv_det
+    }
+    inv
+}
+
+priv fn mat4_look_at(eye: [f32], target: [f32], up: [f32]) -> Vec<f32> {
+    let f: Vec<f32> = vec3_norm(vec3_sub(target, eye))
+    let s: Vec<f32> = vec3_norm(vec3_cross(f, up))
+    let u: Vec<f32> = vec3_cross(s, f)
+    let m: Vec<f32> = Vec.filled(16u64, 0.0f32)
+    m[0u64] = s[0u64]
+    m[4u64] = s[1u64]
+    m[8u64] = s[2u64]
+    m[12u64] = -vec3_dot(s, eye)
+    m[1u64] = u[0u64]
+    m[5u64] = u[1u64]
+    m[9u64] = u[2u64]
+    m[13u64] = -vec3_dot(u, eye)
+    m[2u64] = -f[0u64]
+    m[6u64] = -f[1u64]
+    m[10u64] = -f[2u64]
+    m[14u64] = vec3_dot(f, eye)
+    m[15u64] = 1.0f32
+    m
+}
+
+priv fn mat4_persp_vk(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Vec<f32> {
+    let f: f32 = 1.0f32 / std.f32.tan(fov_y_rad * 0.5f32)
+    let m: Vec<f32> = Vec.filled(16u64, 0.0f32)
+    m[0u64] = f / aspect
+    m[5u64] = -f
+    m[10u64] = far / (near - far)
+    m[11u64] = -1.0f32
+    m[14u64] = (near * far) / (near - far)
+    m
+}
+
+priv fn mat4_ortho_vk(l: f32, r: f32, b: f32, t: f32, near: f32, far: f32) -> Vec<f32> {
+    let m: Vec<f32> = Vec.filled(16u64, 0.0f32)
+    m[0u64] = 2.0f32 / (r - l)
+    m[5u64] = -2.0f32 / (t - b)
+    m[10u64] = -1.0f32 / (far - near)
+    m[12u64] = -(r + l) / (r - l)
+    m[13u64] = (t + b) / (t - b)
+    m[14u64] = -near / (far - near)
+    m[15u64] = 1.0f32
+    m
+}
+
+priv fn smoothstep_f32(t: f32) -> f32 {
+    let c: f32 = std.f32.clamp(t, 0.0f32, 1.0f32)
+    c * c * (3.0f32 - 2.0f32 * c)
+}
+
+// 4-Shot Feature-Film Camera Director (660 frames = 22.0s @ 30fps)
+// Remember handedness: looking +Z, +X is LEFT of screen (Catalog +200, Harbor +87, Spaceport +135) and -X is RIGHT!
+priv fn build_camera_shots() -> Vec<CameraShot> {
+    [
+        // Shot 1 (F0..179, 0.0-6.0s): LOW CLOSE-UP CAR & AIRCRAFT LINEUP GLIDE!
+        // Glides right past Real OMR Police Car (7236), Repair Truck (6521), Tipper (6527),
+        // Pick-Up Tow Truck (9395, 421p!), Logging Truck (9397, 427p!), Sopwith Camel (10226, 423p!),
+        // X-Wing (7140, 205p!) & Rescue Heli (9396, 422p!)
+        CameraShot {
+            start_frame: 0u32, end_frame: 179u32,
+            ex0: -88.0f32, ey0: 15.5f32, ez0: -32.0f32,
+            ex1:  94.0f32, ey1: 21.5f32, ez1: -26.0f32,
+            tx0: -34.0f32, ty0:  6.0f32, tz0:  16.0f32,
+            tx1:  76.0f32, ty1:  8.5f32, tz1:  34.0f32,
+            fov_deg: 44.0f32, shadow_ext: 115.0f32,
+            dof_focus: 54.0f32, dof_range: 52.0f32, dof_blur: 2.5f32, vol_fog: 0.14f32,
+        },
+        // Shot 2A (F180..249, 6.0-8.3s): MACRO CLOSE-UP PARTS CATALOG, 16 PBR MATERIALS, GLOSSY TOMATOES, SPINNING GEARS & MINIFIGS!
+        CameraShot {
+            start_frame: 180u32, end_frame: 249u32,
+            ex0: 224.0f32, ey0: 16.0f32, ez0:  22.0f32,
+            ex1: 204.0f32, ey1: 20.5f32, ez1:  46.0f32,
+            tx0: 196.0f32, ty0:  5.0f32, tz0:  62.0f32,
+            tx1: 188.0f32, ty1:  5.8f32, tz1:  94.0f32,
+            fov_deg: 46.0f32, shadow_ext: 90.0f32,
+            dof_focus: 44.0f32, dof_range: 42.0f32, dof_blur: 2.8f32, vol_fog: 0.12f32,
+        },
+        // Shot 2B (F250..344, 8.3-11.5s): DUAL HERO SWOOP — PARTS CATALOG + SPINNING GEARS ON LEFT & HARBOR POOL + 5 OMR SHIPS ON RIGHT!
+        CameraShot {
+            start_frame: 250u32, end_frame: 344u32,
+            ex0: 202.0f32, ey0: 23.0f32, ez0:  48.0f32,
+            ex1: 112.0f32, ey1: 24.0f32, ez1:  60.0f32,
+            tx0: 160.0f32, ty0:  5.5f32, tz0: 100.0f32,
+            tx1:  96.0f32, ty1:  5.5f32, tz1: 120.0f32,
+            fov_deg: 49.0f32, shadow_ext: 115.0f32,
+            dof_focus: 66.0f32, dof_range: 56.0f32, dof_blur: 2.0f32, vol_fog: 0.14f32,
+        },
+        // Shot 3A (F345..429, 11.5-14.3s): CLOSE FLYOVER ACROSS ALL 6 CITY STYLES!
+        CameraShot {
+            start_frame: 345u32, end_frame: 429u32,
+            ex0: -146.0f32, ey0: 32.0f32, ez0: 132.0f32,
+            ex1:  128.0f32, ey1: 34.0f32, ez1: 128.0f32,
+            tx0: -112.0f32, ty0: 13.0f32, tz0: 194.0f32,
+            tx1:  106.0f32, ty1: 13.0f32, tz1: 194.0f32,
+            fov_deg: 48.0f32, shadow_ext: 135.0f32,
+            dof_focus: 78.0f32, dof_range: 64.0f32, dof_blur: 1.5f32, vol_fog: 0.16f32,
+        },
+        // Shot 3B (F430..509, 14.3-17.0s): GRAND ALL-6-CITY-STYLES PANORAMIC REVEAL (ALL 6 ISLANDS EDGE-TO-EDGE!)
+        CameraShot {
+            start_frame: 430u32, end_frame: 509u32,
+            ex0:  38.0f32, ey0: 52.0f32, ez0: 66.0f32,
+            ex1:   0.0f32, ey1: 62.0f32, ez1: 18.0f32,
+            tx0:   8.0f32, ty0: 13.0f32, tz0: 194.0f32,
+            tx1:   0.0f32, ty1: 13.0f32, tz1: 194.0f32,
+            fov_deg: 58.0f32, shadow_ext: 195.0f32,
+            dof_focus: 175.0f32, dof_range: 130.0f32, dof_blur: 1.0f32, vol_fog: 0.16f32,
+        },
+        // Shot 4 (F510..659, 17.0-22.0s): EPIC WIDE PANORAMA + LIVE MOTION FINALE!
+        // Reveals ALL 40 Real OMR Sets, FULL Parts Catalog Gallery (left), Harbor Pool & ALL 6 City Styles while Sopwith Camel & X-Wing lift off & cars roll!
+        CameraShot {
+            start_frame: 510u32, end_frame: 659u32,
+            ex0:  -12.0f32, ey0:  56.0f32, ez0:  -84.0f32,
+            ex1:   32.0f32, ey1: 112.0f32, ez1: -142.0f32,
+            tx0:   22.0f32, ty0:  10.0f32, tz0:   80.0f32,
+            tx1:   28.0f32, ty1:  10.0f32, tz1:   96.0f32,
+            fov_deg: 52.0f32, shadow_ext: 255.0f32,
+            dof_focus: 210.0f32, dof_range: 160.0f32, dof_blur: 0.8f32, vol_fog: 0.15f32,
+        }
+    ]
+}
+
+priv fn write_anim_group(mut data: Vec<f32>, ag: u32, dx: f32, dy: f32, dz: f32, rx: f32, ry: f32, rz: f32) {
+    let base: u64 = ag.to_u64() * 16u64
+    let q: Vec<f32> = quat_euler(rx, ry, rz)
+    data[base + 4u64] = dx
+    data[base + 5u64] = dy
+    data[base + 6u64] = dz
+    data[base + 8u64] = q[0u64]
+    data[base + 9u64] = q[1u64]
+    data[base + 10u64] = q[2u64]
+    data[base + 11u64] = q[3u64]
+}
+
+// Updates all 64 AnimGroup rigid-body transforms on the GPU every frame!
+priv fn update_anim_groups(eng: GpuEngine, meta: ExpoMeta, frame: u32, t: f32) needs { CMem } {
+    let data: Vec<f32> = Vec.filled(MAX_ANIM_GROUPS.to_u64() * 16u64, 0.0f32)
+    // Default identity quaternion for every group
+    for g in 0u64..MAX_ANIM_GROUPS.to_u64() {
+        let base: u64 = g * 16u64
+        data[base + 0u64] = meta.pivots_x[g]
+        data[base + 1u64] = meta.pivots_y[g]
+        data[base + 2u64] = meta.pivots_z[g]
+        data[base + 11u64] = 1.0f32
+        data[base + 13u64] = 1.0f32
+    }
+
+    // 1. Live Spinning 9396 Technic Rescue Helicopter Main Rotor (all 22 seconds!)
+    write_anim_group(mut data, AG_HELI_ROTOR, 0.0f32, 0.0f32, 0.0f32, 0.0f32, t * 11.0f32, 0.0f32)
+
+    // 2. Live Meshing Counter-Rotating 8T -> 16T -> 24T -> 12T Technic Gears (exact angular ratios!)
+    let w_base: f32 = t * 1.4f32
+    write_anim_group(mut data, AG_GEAR_8T,  0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,  w_base * 3.0f32)
+    write_anim_group(mut data, AG_GEAR_16T, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -w_base * 1.5f32 + 0.26f32)
+    write_anim_group(mut data, AG_GEAR_24T, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,  w_base * 1.0f32)
+    write_anim_group(mut data, AG_GEAR_12T, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -w_base * 2.0f32 + 0.26f32)
+
+    // 3. Gentle Buoyant Bobbing & Wave Pitching of ALL 5 Real OMR Boats & Submarine in Harbor Pool!
+    write_anim_group(mut data, AG_BOAT_0, 0.0f32, std.f32.sin(t * 2.2f32) * 0.34f32, 0.0f32, std.f32.sin(t * 1.8f32) * 0.045f32, 0.0f32, std.f32.cos(t * 2.0f32) * 0.04f32)
+    write_anim_group(mut data, AG_BOAT_1, 0.0f32, std.f32.sin(t * 2.0f32 + 1.1f32) * 0.38f32, 0.0f32, std.f32.cos(t * 1.7f32) * 0.04f32, 0.0f32, std.f32.sin(t * 1.9f32) * 0.04f32)
+    write_anim_group(mut data, AG_BOAT_2, 0.0f32, std.f32.sin(t * 1.8f32 + 2.2f32) * 0.32f32, 0.0f32, std.f32.sin(t * 1.5f32) * 0.035f32, 0.0f32, std.f32.cos(t * 1.6f32) * 0.035f32)
+    write_anim_group(mut data, AG_BOAT_3, 0.0f32, std.f32.sin(t * 2.4f32 + 3.1f32) * 0.36f32, 0.0f32, std.f32.cos(t * 2.1f32) * 0.05f32, 0.0f32, std.f32.sin(t * 2.3f32) * 0.045f32)
+    write_anim_group(mut data, AG_SUB,    std.f32.sin(t * 0.7f32) * 1.8f32, std.f32.sin(t * 1.6f32 + 0.5f32) * 0.42f32, 0.0f32, std.f32.sin(t * 1.2f32) * 0.03f32, 0.0f32, 0.0f32)
+
+    // 4. Articulated Minifigure Friendly Arm Waving!
+    write_anim_group(mut data, AG_FIG_WAVE_1, 0.0f32, 0.0f32, 0.0f32, -2.35f32, 0.0f32, 0.25f32 + std.f32.sin(t * 6.5f32) * 0.42f32)
+    write_anim_group(mut data, AG_FIG_WAVE_2, 0.0f32, 0.0f32, 0.0f32, -2.10f32, 0.0f32, 0.20f32 + std.f32.sin(t * 5.8f32 + 1.4f32) * 0.38f32)
+    write_anim_group(mut data, AG_FIG_WAVE_3, 0.0f32, 0.0f32, 0.0f32, -2.40f32, 0.0f32, 0.22f32 + std.f32.sin(t * 6.0f32 + 2.6f32) * 0.40f32)
+
+    // 5. Cyberpunk Neon Megacity Gliding Sky-Tram!
+    write_anim_group(mut data, AG_CYBER_TRAM, std.f32.sin(t * 0.85f32) * 15.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+    // 6. SHOT 4 LIVE MOTION FINALE (Frames 505..659)
+    if frame >= 505u32 {
+        let u: f32 = smoothstep_f32((frame - 505u32).to_f32() / 148.0f32)
+        let sc_x: f32 = -u * 34.0f32
+        let sc_y: f32 = u * u * 36.0f32
+        let sc_z: f32 = -u * 62.0f32
+        write_anim_group(mut data, AG_SOPWITH, sc_x, sc_y, sc_z, -u * 0.34f32, 0.38f32 * u, -0.18f32 * u)
+
+        let xw_x: f32 = u * 44.0f32
+        let xw_y: f32 = u * u * 44.0f32 + u * 6.0f32
+        let xw_z: f32 = -u * 78.0f32
+        write_anim_group(mut data, AG_XWING, xw_x, xw_y, xw_z, -u * 0.28f32, -0.35f32 * u, 0.24f32 * u)
+
+        let car_fwd: f32 = u * 22.0f32
+        write_anim_group(mut data, AG_CAR_POLICE, -car_fwd * 0.28f32, 0.0f32, -car_fwd, 0.0f32, 0.0f32, 0.0f32)
+        write_anim_group(mut data, AG_CAR_REPAIR, -car_fwd * 0.26f32, 0.0f32, -car_fwd * 0.88f32, 0.0f32, 0.0f32, 0.0f32)
+        write_anim_group(mut data, AG_CAR_TIPPER, -car_fwd * 0.26f32, 0.0f32, -car_fwd * 0.82f32, 0.0f32, 0.0f32, 0.0f32)
+        write_anim_group(mut data, AG_CAR_TOW,    -car_fwd * 0.24f32, 0.0f32, -car_fwd * 0.92f32, 0.0f32, 0.0f32, 0.0f32)
+        write_anim_group(mut data, AG_CAR_LOG,    -car_fwd * 0.22f32, 0.0f32, -car_fwd * 0.78f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+
+    let _ = CMem.copy_f32_to_raw(eng.anim_buf.mapped, data, MAX_ANIM_GROUPS.to_u64() * 64u64)
+}
+
+priv fn write_frame_ubo(eng: GpuEngine, src_count: u32, shot: CameraShot, frame: u32, time_sec: f32) needs { CMem } {
+    let span: f32 = std.f32.max((shot.end_frame - shot.start_frame).to_f32(), 1.0f32)
+    let u: f32 = smoothstep_f32((frame - shot.start_frame).to_f32() / span)
+
+    let eye: Vec<f32> = [
+        shot.ex0 + (shot.ex1 - shot.ex0) * u,
+        shot.ey0 + (shot.ey1 - shot.ey0) * u,
+        shot.ez0 + (shot.ez1 - shot.ez0) * u
+    ]
+    let tgt: Vec<f32> = [
+        shot.tx0 + (shot.tx1 - shot.tx0) * u,
+        shot.ty0 + (shot.ty1 - shot.ty0) * u,
+        shot.tz0 + (shot.tz1 - shot.tz0) * u
+    ]
+    let up: Vec<f32> = [0.0f32, 1.0f32, 0.0f32]
+    let fov_rad: f32 = shot.fov_deg * (std.f32.PI / 180.0f32)
+    let aspect: f32 = RENDER_W.to_f32() / RENDER_H.to_f32()
+
+    let view: Vec<f32> = mat4_look_at(eye, tgt, up)
+    let proj: Vec<f32> = mat4_persp_vk(fov_rad, aspect, 0.50f32, 2400.0f32)
+    let vp: Vec<f32> = mat4_mul(proj, view)
+    let inv_vp: Vec<f32> = mat4_invert(vp)
+
+    // Bright late-morning golden-white sun illuminating front (-Z) facades with crisp shadows!
+    let sun_dir: Vec<f32> = vec3_norm([0.54f32, 0.72f32, -0.43f32])
+    let sext: f32 = shot.shadow_ext
+    let snap: f32 = (sext * 2.0f32) / SHADOW_RES.to_f32()
+    let sx: f32 = std.f32.floor(tgt[0u64] / snap) * snap
+    let sy: f32 = std.f32.floor(tgt[1u64] / snap) * snap
+    let sz: f32 = std.f32.floor(tgt[2u64] / snap) * snap
+    let sun_eye: Vec<f32> = [sun_dir[0u64] * 280.0f32 + sx, sun_dir[1u64] * 280.0f32 + sy, sun_dir[2u64] * 280.0f32 + sz]
+    let l_view: Vec<f32> = mat4_look_at(sun_eye, [sx, sy, sz], up)
+    let l_proj: Vec<f32> = mat4_ortho_vk(-sext, sext, -sext, sext, 8.0f32, 680.0f32)
+    let l_vp: Vec<f32> = mat4_mul(l_proj, l_view)
+
+    let takeoff_t: f32 = if frame >= 505u32 { smoothstep_f32((frame - 505u32).to_f32() / 148.0f32) } else { 0.0f32 }
+
+    let ubo_data: Vec<f32> = Vec.with_capacity(80u64)
+    for i in 0u64..16u64 { ubo_data.push(vp[i]) }
+    for i in 0u64..16u64 { ubo_data.push(inv_vp[i]) }
+    for i in 0u64..16u64 { ubo_data.push(l_vp[i]) }
+    // cam_pos_time
+    ubo_data.push(eye[0u64])
+    ubo_data.push(eye[1u64])
+    ubo_data.push(eye[2u64])
+    ubo_data.push(time_sec)
+    // sun_dir_int
+    ubo_data.push(sun_dir[0u64])
+    ubo_data.push(sun_dir[1u64])
+    ubo_data.push(sun_dir[2u64])
+    ubo_data.push(1.22f32)
+    // pool_params
+    ubo_data.push(POOL_MIN_X)
+    ubo_data.push(POOL_MIN_Z)
+    ubo_data.push(POOL_PITCH)
+    ubo_data.push(POOL_Y)
+    // counts
+    ubo_data.push(std.f32.from_bits(src_count))
+    ubo_data.push(std.f32.from_bits(POOL_W))
+    ubo_data.push(std.f32.from_bits(POOL_H))
+    ubo_data.push(std.f32.from_bits(SHADOW_RES))
+    // post_params (render_w, render_h, ssao_strength, bloom_strength)
+    ubo_data.push(RENDER_W.to_f32())
+    ubo_data.push(RENDER_H.to_f32())
+    ubo_data.push(0.58f32)
+    ubo_data.push(0.32f32)
+    // dof_params (focus_dist, focus_range, max_blur_px, vol_fog_strength)
+    ubo_data.push(shot.dof_focus)
+    ubo_data.push(shot.dof_range)
+    ubo_data.push(shot.dof_blur)
+    ubo_data.push(shot.vol_fog)
+    // fx_params (takeoff_t, rocket_t, sun_shaft_str, exposure)
+    ubo_data.push(takeoff_t)
+    ubo_data.push(1.0f32)
+    ubo_data.push(0.42f32)
+    ubo_data.push(1.18f32)
+
+    let _ = CMem.copy_f32_to_raw(eng.ubo_buf.mapped, ubo_data, 76u64 * 4u64)
+}
+
+priv fn make_draw_reset_pc(slices: [MeshSlice]) -> Vec<u32> {
+    let pc: Vec<u32> = Vec.filled(32u64, 0u32)
+    for i in 0u64..16u64 {
+        pc[i] = slices[i].index_count
+        pc[16u64 + i] = slices[i].first_index
+    }
+    pc
+}
+
+priv fn render_single_frame(eng: GpuEngine, src_count: u32, mesh_pc: [u32],
+                            mut out_gpu_ms: f64) needs { Vk, CMem, std.sys.Stdio } {
+    let _ = Vk.reset_command_buffer(eng.cmd_buf, 0u32)
+    let bi: VkCommandBufferBeginInfo = VkCommandBufferBeginInfo {
+        s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, pad0: 0u32, p_next: 0u64,
+        flags: 1u32, pad1: 0u32, p_inheritance_info: 0u64,
+    }
+    let _ = Vk.begin_command_buffer(eng.cmd_buf, bi)
+    Vk.cmd_reset_query_pool(eng.cmd_buf, eng.query_pool, 0u32, 4u32)
+    Vk.cmd_write_timestamp(eng.cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, eng.query_pool, 0u32)
+
+    let sets0: Vec<u64> = [eng.set0]
+    let sets1: Vec<u64> = [eng.set1]
+    let sets_post: Vec<u64> = [eng.set0, eng.set2]
+
+    // 1. Reset 32 indirect draw commands & pack all showroom + water + smoke/fire instances
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_draw_reset)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.compute_pipe_layout, 0u32, 1u32, sets0, 0u32, 0u64)
+    Vk.cmd_push_constants_u32(eng.cmd_buf, eng.compute_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, 128u32, mesh_pc)
+    Vk.cmd_dispatch(eng.cmd_buf, 1u32, 1u32, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+
+    let total_pack: u32 = src_count + (POOL_W * POOL_H) + 640u32
+    let pack_groups: u32 = (total_pack + 255u32) / 256u32
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_draw_pack)
+    Vk.cmd_dispatch(eng.cmd_buf, pack_groups, 1u32, 1u32)
+    cmd_barrier_compute_to_draw(eng.cmd_buf)
+
+    // 2. 4096x4096 Directional Shadow Pass (16 opaque buckets)
+    let s_clr: Vec<VkClearValue> = [VkClearValue { c0: 1.0f32, c1: 0.0f32, c2: 0.0f32, c3: 0.0f32 }]
+    let srpbi: VkRenderPassBeginInfo = VkRenderPassBeginInfo {
+        s_type: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, pad0: 0u32, p_next: 0u64,
+        render_pass: eng.shadow_rp, framebuffer: eng.shadow_fb,
+        ox: 0i32, oy: 0i32, w: SHADOW_RES, h: SHADOW_RES,
+        clear_value_count: 1u32, pad1: 0u32, p_clear_values: CMem.ptr_clear(s_clr, s_clr, 0u64),
+    }
+    Vk.cmd_begin_render_pass(eng.cmd_buf, srpbi, 0u32)
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.pipe_shadow)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.graphics_pipe_layout, 0u32, 1u32, sets0, 0u32, 0u64)
+    let vbufs: Vec<u64> = [eng.vert_buf.handle]
+    let voffs: Vec<u64> = [0u64]
+    Vk.cmd_bind_vertex_buffers(eng.cmd_buf, 0u32, 1u32, vbufs, voffs)
+    Vk.cmd_bind_index_buffer(eng.cmd_buf, eng.idx_buf.handle, 0u64, VK_INDEX_TYPE_UINT32)
+    Vk.cmd_draw_indexed_indirect(eng.cmd_buf, eng.indirect_buf.handle, 0u64, NUM_SHAPES, 20u32)
+    Vk.cmd_end_render_pass(eng.cmd_buf)
+    keep(s_clr)
+
+    // 3. Main Linear-HDR Render Pass (Volumetric Sky Clouds + 16 Opaque Real-ABS PBR + 16 Translucent Glass/Water/Smoke)
+    let m_clr: Vec<VkClearValue> = [
+        VkClearValue { c0: 0.24f32, c1: 0.56f32, c2: 0.96f32, c3: 1.0f32 },
+        VkClearValue { c0: 1.0f32, c1: 0.0f32, c2: 0.0f32, c3: 0.0f32 }
+    ]
+    let mrpbi: VkRenderPassBeginInfo = VkRenderPassBeginInfo {
+        s_type: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, pad0: 0u32, p_next: 0u64,
+        render_pass: eng.main_rp, framebuffer: eng.main_fb,
+        ox: 0i32, oy: 0i32, w: RENDER_W, h: RENDER_H,
+        clear_value_count: 2u32, pad1: 0u32, p_clear_values: CMem.ptr_clear(m_clr, m_clr, 0u64),
+    }
+    Vk.cmd_begin_render_pass(eng.cmd_buf, mrpbi, 0u32)
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.pipe_sky)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.graphics_pipe_layout, 0u32, 1u32, sets0, 0u32, 0u64)
+    Vk.cmd_draw(eng.cmd_buf, 3u32, 1u32, 0u32, 0u32)
+
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.pipe_opaque)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.graphics_pipe_layout, 0u32, 1u32, sets0, 0u32, 0u64)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.graphics_pipe_layout, 1u32, 1u32, sets1, 0u32, 0u64)
+    Vk.cmd_bind_vertex_buffers(eng.cmd_buf, 0u32, 1u32, vbufs, voffs)
+    Vk.cmd_bind_index_buffer(eng.cmd_buf, eng.idx_buf.handle, 0u64, VK_INDEX_TYPE_UINT32)
+    Vk.cmd_draw_indexed_indirect(eng.cmd_buf, eng.indirect_buf.handle, 0u64, NUM_SHAPES, 20u32)
+
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, eng.pipe_translucent)
+    Vk.cmd_draw_indexed_indirect(eng.cmd_buf, eng.indirect_buf.handle, NUM_SHAPES.to_u64() * 20u64, NUM_SHAPES, 20u32)
+    Vk.cmd_end_render_pass(eng.cmd_buf)
+    keep(m_clr)
+    keep(vbufs)
+    keep(voffs)
+
+    // 4. Feature-Film GPU Post-FX: Bloom Extract + Dual-Radius Blur + 16-Tap SSAO + Shadow-Map God-Rays + Macro DoF + AgX!
+    cmd_transition_image(eng.cmd_buf, ImgBarrier {
+        image: eng.bloom_a_img.handle, old_layout: VK_IMAGE_LAYOUT_UNDEFINED, new_layout: VK_IMAGE_LAYOUT_GENERAL,
+        src_stage: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst_stage: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        src_access: 0u32, dst_access: VK_ACCESS_SHADER_WRITE_BIT,
+    })
+    cmd_transition_image(eng.cmd_buf, ImgBarrier {
+        image: eng.bloom_b_img.handle, old_layout: VK_IMAGE_LAYOUT_UNDEFINED, new_layout: VK_IMAGE_LAYOUT_GENERAL,
+        src_stage: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst_stage: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        src_access: 0u32, dst_access: VK_ACCESS_SHADER_WRITE_BIT,
+    })
+    cmd_transition_image(eng.cmd_buf, ImgBarrier {
+        image: eng.final_img.handle, old_layout: VK_IMAGE_LAYOUT_UNDEFINED, new_layout: VK_IMAGE_LAYOUT_GENERAL,
+        src_stage: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst_stage: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        src_access: 0u32, dst_access: VK_ACCESS_SHADER_WRITE_BIT,
+    })
+
+    let bgx: u32 = (BLOOM_W + 15u32) / 16u32
+    let bgy: u32 = (BLOOM_H + 15u32) / 16u32
+    let fgx: u32 = (RENDER_W + 15u32) / 16u32
+    let fgy: u32 = (RENDER_H + 15u32) / 16u32
+
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_post_bloom_extract)
+    Vk.cmd_bind_desc_sets(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.post_pipe_layout, 0u32, 2u32, sets_post, 0u32, 0u64)
+    Vk.cmd_dispatch(eng.cmd_buf, bgx, bgy, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_post_bloom_blur)
+    let pc_h1: Vec<u32> = [1u32, 0u32, 1u32, 1u32]
+    let pc_v1: Vec<u32> = [0u32, 1u32, 1u32, 0u32]
+    let pc_h2: Vec<u32> = [1u32, 0u32, 2u32, 1u32]
+    let pc_v2: Vec<u32> = [0u32, 1u32, 2u32, 0u32]
+    Vk.cmd_push_constants_u32(eng.cmd_buf, eng.post_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, 16u32, pc_h1)
+    Vk.cmd_dispatch(eng.cmd_buf, bgx, bgy, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+    Vk.cmd_push_constants_u32(eng.cmd_buf, eng.post_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, 16u32, pc_v1)
+    Vk.cmd_dispatch(eng.cmd_buf, bgx, bgy, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+    Vk.cmd_push_constants_u32(eng.cmd_buf, eng.post_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, 16u32, pc_h2)
+    Vk.cmd_dispatch(eng.cmd_buf, bgx, bgy, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+    Vk.cmd_push_constants_u32(eng.cmd_buf, eng.post_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, 16u32, pc_v2)
+    Vk.cmd_dispatch(eng.cmd_buf, bgx, bgy, 1u32)
+    cmd_barrier_compute_to_compute(eng.cmd_buf)
+
+    Vk.cmd_bind_pipeline(eng.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, eng.pipe_post_ssao_tonemap)
+    Vk.cmd_dispatch(eng.cmd_buf, fgx, fgy, 1u32)
+
+    cmd_transition_image(eng.cmd_buf, ImgBarrier {
+        image: eng.final_img.handle, old_layout: VK_IMAGE_LAYOUT_GENERAL, new_layout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        src_stage: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst_stage: VK_PIPELINE_STAGE_TRANSFER_BIT,
+        src_access: VK_ACCESS_SHADER_WRITE_BIT, dst_access: VK_ACCESS_TRANSFER_READ_BIT,
+    })
+
+    Vk.cmd_write_timestamp(eng.cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, eng.query_pool, 1u32)
+
+    let bic: VkBufferImageCopy = VkBufferImageCopy {
+        buffer_offset: 0u64,
+        buffer_row_length: 0u32,
+        buffer_image_height: 0u32,
+        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+        mip_level: 0u32,
+        base_array_layer: 0u32,
+        layer_count: 1u32,
+        img_ox: 0i32, img_oy: 0i32, img_oz: 0i32,
+        img_w: RENDER_W, img_h: RENDER_H, img_d: 1u32,
+    }
+    Vk.cmd_copy_image_to_buffer(eng.cmd_buf, eng.final_img.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                eng.readback_buf.handle, 1u32, bic)
+
+    let _ = Vk.end_command_buffer(eng.cmd_buf)
+    gpu_submit_wait(eng)
+
+    let ts: Vec<u64> = Vec.filled(4u64, 0u64)
+    let _ = Vk.get_query_pool_results(eng.device, eng.query_pool, 0u32, 2u32, 16u64, mut ts, 8u64,
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT)
+    let dt_ticks: u64 = if ts[1u64] > ts[0u64] { ts[1u64] - ts[0u64] } else { 0u64 }
+    out_gpu_ms = (dt_ticks.to_f64() * eng.timestamp_period.to_f64()) / 1000000.0
+}
+
+priv fn extract_keyframe_png(mp4_path: str, frame_idx: u32, png_path: str) needs { std.sys.Process, std.sys.Stdio } {
+    let filter: str = "select=eq(n\\,$frame_idx)"
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/ffmpeg")
+    cmd.args.push("-y")
+    cmd.args.push("-v")
+    cmd.args.push("error")
+    cmd.args.push("-i")
+    cmd.args.push(mp4_path.clone())
+    cmd.args.push("-vf")
+    cmd.args.push(filter)
+    cmd.args.push("-vframes")
+    cmd.args.push("1")
+    cmd.args.push(png_path.clone())
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        log_line("  [PNG] Extracted frame $frame_idx -> $png_path")
+    } catch {
+        std.sys.IoError { .. } => log_line("  [WARN] PNG extract IO error on $png_path")
+        std.sys.Nonzero { .. } => log_line("  [WARN] PNG extract nonzero on $png_path")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Vk, CMem } {
+        log_line("======================================================================")
+        log_line("EVERBRICK PURE BLOOD VULKAN REAL-PLASTIC PBR EXPO LINEUP")
+        log_line("40/40 REAL LDRAW OMR SETS + 16-MAT CATALOG + HARBOR POOL + 6 CITIES")
+        log_line("======================================================================")
+
+        if !vk_assert_abi_sizes() {
+            log_line("FATAL: Vulkan C ABI struct size mismatch!")
+            return 1u8
+        }
+
+        let omr_path: str = if std.os.args().len() > 0u64 {
+            std.os.args()[0u64]
+        } else {
+            "omr-models.json"
+        }
+
+        let shaders: CompiledShaders = try {
+            build_all_shaders("/tmp/everbrick_lineup_spv")?
+        } catch {
+            std.sys.IoError { .. } => {
+                log_line("FATAL: Shader IO error")
+                return 2u8
+            }
+            std.sys.Nonzero { .. } => {
+                log_line("FATAL: glslc or spirv-val failed!")
+                return 3u8
+            }
+        }
+
+        let meshes: BrickMeshPack = build_all_lego_meshes()
+        let v_bytes: u64 = meshes.verts.len() * 4u64
+        let i_bytes: u64 = meshes.indices.len() * 4u64
+        log_line("[OK] 16-Shape LEGO Meshes: ${meshes.verts.len() / 8u64} verts, ${meshes.indices.len() / 3u64} tris (incl. Arch, 12T Gear, Wheel, Dome!)")
+
+        let expo: ExpoScene = try {
+            build_full_expo_scene(omr_path)?
+        } catch {
+            std.sys.IoError { .. } => {
+                log_line("FATAL: Could not read $omr_path")
+                return 4u8
+            }
+        }
+        let sb: SceneBuf = expo.buf
+        let meta: ExpoMeta = expo.meta
+        log_line("[OK] EXPO BUILT: ${meta.omr_loaded}/40 REAL OMR SETS (${meta.omr_raw_parts} raw LDraw parts -> ${meta.omr_gpu_instances} micro-bevel bricks)")
+        log_line("     Total static+animated showroom instances: ${meta.total_instances} (+ ${POOL_W * POOL_H} Harbor Pool water + 640 live smoke/fire/splash!)")
+
+        let eng: GpuEngine = init_gpu_engine(v_bytes, i_bytes, shaders)
+        gpu_upload_f32(eng, eng.vert_buf, meshes.verts)
+        gpu_upload_u32(eng, eng.idx_buf, meshes.indices)
+        gpu_upload_f32(eng, eng.src_inst_buf, sb.data)
+
+        let mp4_path: str = "/tmp/Everbrick-Blood-OpenSets-Vehicles-Catalog-Lineup.mp4"
+        let ff_cmd: std.ffi.CStr = c"/usr/bin/ffmpeg -y -v warning -f rawvideo -pixel_format rgba -video_size 1280x720 -framerate 30 -i - -c:v h264_nvenc -preset fast -cq 20 -b:v 4500k -maxrate 4900k -bufsize 9800k -pix_fmt yuv420p -movflags +faststart /tmp/Everbrick-Blood-OpenSets-Vehicles-Catalog-Lineup.mp4"
+        let mode_w: std.ffi.CStr = c"w"
+        let ff_fp: u64 = CMem.popen(ff_cmd, mode_w)
+        if ff_fp == 0u64 {
+            log_line("FATAL: popen(ffmpeg) failed!")
+            return 5u8
+        }
+
+        let shots: Vec<CameraShot> = build_camera_shots()
+        let mesh_pc: Vec<u32> = make_draw_reset_pc(meshes.slices)
+        let frame_bytes: u64 = RENDER_W.to_u64() * RENDER_H.to_u64() * 4u64
+        let sum_gpu_ms: f64 = 0.0
+        let wall_t0: u64 = std.perf.now_ns()
+
+        log_line("Rendering $TOTAL_FRAMES frames (22.0s @ 30fps, 1280x720 Real-ABS PBR + 4096 Shadows + God-Rays + Macro DoF + AgX) on ${eng.gpu_name}...")
+        for f in 0u32..TOTAL_FRAMES {
+            let t_sec: f32 = f.to_f32() / 30.0f32
+            let s_idx: u64 = 0u64
+            for si in 0u64..shots.len() {
+                if f >= shots[si].start_frame && f <= shots[si].end_frame {
+                    s_idx = si
+                    break
+                }
+            }
+            update_anim_groups(eng, meta, f, t_sec)
+            write_frame_ubo(eng, meta.total_instances, shots[s_idx], f, t_sec)
+
+            let gpu_ms: f64 = 0.0
+            render_single_frame(eng, meta.total_instances, mesh_pc, mut gpu_ms)
+            sum_gpu_ms += gpu_ms
+
+            let _ = CMem.fwrite_raw(eng.readback_buf.mapped, 1u64, frame_bytes, ff_fp)
+
+            if (f % 60u32) == 0u32 || f == 75u32 || f == 275u32 || f == 435u32 || f == 615u32 || f == (TOTAL_FRAMES - 1u32) {
+                let raw_st: Vec<u32> = Vec.filled(8u64, 0u32)
+                let _ = CMem.copy_raw_to_u32(mut raw_st, eng.stats_buf.mapped, 32u64)
+                log_line("  F$f | opaque=${raw_st[0u64]} trans=${raw_st[1u64]} water=${raw_st[2u64]} fx=${raw_st[3u64]} | gpu=${gpu_ms}ms")
+            }
+        }
+
+        let _ = CMem.fflush_fp(ff_fp)
+        let rc: i32 = CMem.pclose(ff_fp)
+        let wall_t1: u64 = std.perf.now_ns()
+        let wall_sec: f64 = (wall_t1 - wall_t0).to_f64() / 1000000000.0
+        let avg_ms: f64 = sum_gpu_ms / TOTAL_FRAMES.to_f64()
+        let gpu_fps: f64 = if avg_ms > 0.001 { 1000.0 / avg_ms } else { 0.0 }
+
+        log_line("======================================================================")
+        log_line("GRAND OPEN-SOURCE LEGO EXPO RENDER COMPLETE (ffmpeg rc=$rc, wall=${wall_sec}s)")
+        log_line("  Real OMR Sets Loaded     : ${meta.omr_loaded}/40 (${meta.omr_raw_parts} raw LDraw parts -> ${meta.omr_gpu_instances} bricks)")
+        log_line("  Total Scene Instances    : ${meta.total_instances} (+ ${POOL_W * POOL_H} water + 640 FX)")
+        log_line("  Avg GTX 1060 GPU Time    : $avg_ms ms/frame ($gpu_fps FPS @ 1280x720!)")
+        log_line("======================================================================")
+
+        extract_keyframe_png(mp4_path,  82u32, "/tmp/lineup-s1-vehicles.png")
+        extract_keyframe_png(mp4_path, 258u32, "/tmp/lineup-s2-catalog-water.png")
+        extract_keyframe_png(mp4_path, 495u32, "/tmp/lineup-s3-six-cities.png")
+        extract_keyframe_png(mp4_path, 620u32, "/tmp/lineup-s4-wide-expo.png")
+
+        destroy_gpu_engine(eng)
+        0u8
+    }
+}

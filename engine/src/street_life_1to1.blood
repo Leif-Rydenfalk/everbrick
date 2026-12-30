@@ -1,0 +1,1902 @@
+namespace everbrick
+
+// ============================================================================
+// Everbrick Pure-Blood (0.0.26) 1:1 LEGO Street Life, Vehicles, Streetlamps,
+// Furniture & Minifigure Prop Generator (`street_life_1to1.blood`, `caps: []`)
+// ============================================================================
+//
+// Single source of truth compiled cleanly into BOTH:
+//   - `engine/everbrick.wasm` (live playable browser / iPad / phone runtime)
+//   - `gpu_blood/src/street_life_1to1.blood` (Pure-Blood Vulkan renderer)
+//
+// Zero external module dependencies (only `std.f64.*`), zero heap allocations
+// (`@budget(max_heap_allocs: 0)` on all hot & exported paths), and strict
+// 1:1 LEGO brick dimension invariant on every stride-8 emitted brick:
+//   `[cx, cy, cz, sx, sy, sz, rgb_f64, kind_f64]`
+//   with `0 < sx <= 4.01`, `0 < sz <= 4.01`, `0 < sy <= 1.25`.
+//
+// Strict symbol isolation: `SL_*`, `sl_*`, `eb_sl_*` (zero collisions).
+
+// ----------------------------------------------------------------------------
+// 1. Canonical LEGO Constants, Kind IDs & Color Palette (24-bit 0xRRGGBB)
+// ----------------------------------------------------------------------------
+
+pub const SL_STRIDE: u64 = 8u64
+pub const SL_MAX_SX: f64 = 4.01
+pub const SL_MAX_SZ: f64 = 4.01
+pub const SL_MAX_SY: f64 = 1.25
+pub const SL_BRICK_H: f64 = 1.2
+pub const SL_PLATE_H: f64 = 0.4
+
+// Shared `brick_lod_decomposer` brick geometry kind IDs
+pub const SL_KIND_STUDDED_BRICK: f64 = 0.0
+pub const SL_KIND_SMOOTH_TILE: f64 = 1.0
+pub const SL_KIND_SLOPE_PX: f64 = 2.0
+pub const SL_KIND_SLOPE_NX: f64 = 3.0
+pub const SL_KIND_SLOPE_PZ: f64 = 4.0
+pub const SL_KIND_SLOPE_NZ: f64 = 5.0
+pub const SL_KIND_GLASS: f64 = 6.0
+pub const SL_KIND_ROUND_COL: f64 = 7.0
+pub const SL_KIND_ARCH: f64 = 8.0
+pub const SL_KIND_LEAF_PLATE: f64 = 9.0
+pub const SL_KIND_WHEEL: f64 = 10.0
+pub const SL_KIND_LIGHT_STUD: f64 = 11.0
+
+// City IDs aligned with `mega_world_gen.blood`
+pub const SL_CITY_METROPOLIS: u32 = 0u32
+pub const SL_CITY_VITRUVIAN: u32 = 1u32
+pub const SL_CITY_HARBOR: u32 = 2u32
+pub const SL_CITY_SPACEPORT: u32 = 3u32
+pub const SL_CITY_ALPINE: u32 = 4u32
+pub const SL_CITY_GIZA_CANYON: u32 = 5u32
+
+// Mathematical constant for 90-degree LEGO stud-grid yaw snapping
+priv const SL_HALF_PI: f64 = 1.5707963267948966
+
+// LEGO Color Palette (24-bit RGB stored as exact f64)
+priv const SL_COL_BLACK: u32          = 0x1B2026u32
+priv const SL_COL_DARK_GREY: u32      = 0x4C545Eu32
+priv const SL_COL_ASPHALT_A: u32      = 0x343A42u32
+priv const SL_COL_ASPHALT_B: u32      = 0x3C434Cu32
+priv const SL_COL_LIGHT_GREY: u32     = 0xA6AEB8u32
+priv const SL_COL_LIGHT_GREY_B: u32   = 0xB2BAC4u32
+priv const SL_COL_CURB_STONE: u32     = 0xD0D5DCu32
+priv const SL_COL_WHITE: u32          = 0xF4F6FAu32
+priv const SL_COL_SNOW: u32           = 0xF6F9FFu32
+priv const SL_COL_CREAM: u32          = 0xEFE6D4u32
+priv const SL_COL_TAN: u32            = 0xE2C48Cu32
+priv const SL_COL_SANDSTONE: u32      = 0xD8B474u32
+priv const SL_COL_REDDISH_BROWN: u32  = 0x7A3E24u32
+priv const SL_COL_DARK_BROWN: u32     = 0x4E2C1Au32
+priv const SL_COL_TERRACOTTA: u32     = 0xC85238u32
+priv const SL_COL_RED: u32            = 0xD62824u32
+priv const SL_COL_DARK_RED: u32       = 0x5A1614u32
+priv const SL_COL_ORANGE: u32         = 0xF07820u32
+priv const SL_COL_YELLOW: u32         = 0xF5C828u32
+priv const SL_COL_AMBER_GLOW: u32     = 0xFFE066u32
+priv const SL_COL_AMBER_DIM: u32      = 0x5E4412u32
+priv const SL_COL_GREEN_LEAF: u32     = 0x2C9E42u32
+priv const SL_COL_PINE_LEAF: u32      = 0x1E6A34u32
+priv const SL_COL_GREEN_LIT: u32      = 0x24EC60u32
+priv const SL_COL_GREEN_DIM: u32      = 0x144824u32
+priv const SL_COL_BLUE: u32           = 0x1E64B8u32
+priv const SL_COL_TEAL: u32           = 0x24A8A0u32
+priv const SL_COL_CYAN_GLOW: u32      = 0x58E8FFu32
+priv const SL_COL_PINK: u32           = 0xF068A8u32
+priv const SL_COL_MAGENTA: u32        = 0xC8348Cu32
+priv const SL_COL_GLASS: u32          = 0x98DCFFu32
+priv const SL_COL_LAMP_WHITE: u32     = 0xFFF8D8u32
+priv const SL_COL_RED_GLOW: u32       = 0xFF3024u32
+priv const SL_COL_SILVER: u32         = 0xC4CCD6u32
+// Bricksburg (The LEGO Movie) authentic streetscape palette
+priv const SL_COL_WARM_TAN: u32       = 0xE6D3B3u32
+priv const SL_COL_LAMP_CREAM: u32     = 0xF2E5CEu32
+priv const SL_COL_WARM_GLOBE: u32     = 0xFFE999u32
+priv const SL_COL_DUMPSTER_GREEN: u32 = 0x227838u32
+priv const SL_COL_TRASH_GREY: u32     = 0x9BA3AEu32
+priv const SL_COL_AWNING_GREEN: u32   = 0x1E8F4Eu32
+priv const SL_COL_MONORAIL_BLUE: u32  = 0x1668C4u32
+priv const SL_COL_MONORAIL_RAIL: u32  = 0x98A2AEu32
+priv const SL_COL_INSULATOR_WHITE: u32 = 0xEAEFF5u32
+priv const SL_COL_DARK_WOOD: u32      = 0x6A3A22u32
+priv const SL_COL_KEBAB_BROWN: u32    = 0xA84B28u32
+
+// ----------------------------------------------------------------------------
+// 2. Zero-Alloc Helpers: Hashing, Color, Yaw Rotation & Bounds-Safe Writer
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn sl_rgb(hex: u32) -> f64 {
+    (hex & 0x00FFFFFFu32).to_f64()
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn sl_hash_u32(x: u32) -> u32 {
+    let h: u32 = x ^ 0x9E3779B9u32
+    h = (h ^ (h >> 16u32)) * 0x7FEB352Du32
+    h = (h ^ (h >> 15u32)) * 0x846CA68Bu32
+    h ^ (h >> 16u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sl_min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sl_buf_cap_bricks(out: [f64]) -> u32 {
+    let cap64: u64 = out.len() / SL_STRIDE
+    if cap64 > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { cap64.to_u32() }
+}
+
+// Snap arbitrary finite yaw (radians) to a 90-degree LEGO stud-grid quadrant (0..3).
+@budget(max_heap_allocs: 0)
+priv fn sl_yaw_quad(yaw: f64) -> u32 {
+    let q_f: f64 = std.f64.floor(yaw / SL_HALF_PI + 0.5)
+    let q_i: i64 = q_f.to_i64()
+    let m: i64 = ((q_i % 4i64) + 4i64) % 4i64
+    m.to_u32()
+}
+
+// Rotate directional slope kinds (`2=px, 3=nx, 4=pz, 5=nz`) by `q` quarter-turns.
+@budget(max_heap_allocs: 0)
+priv fn sl_rot_kind(kind: f64, q: u32) -> f64 {
+    if q == 0u32 {
+        return kind
+    }
+    if kind == SL_KIND_SLOPE_PX {
+        if q == 1u32 { return SL_KIND_SLOPE_PZ }
+        if q == 2u32 { return SL_KIND_SLOPE_NX }
+        return SL_KIND_SLOPE_NZ
+    }
+    if kind == SL_KIND_SLOPE_NX {
+        if q == 1u32 { return SL_KIND_SLOPE_NZ }
+        if q == 2u32 { return SL_KIND_SLOPE_PX }
+        return SL_KIND_SLOPE_PZ
+    }
+    if kind == SL_KIND_SLOPE_PZ {
+        if q == 1u32 { return SL_KIND_SLOPE_NX }
+        if q == 2u32 { return SL_KIND_SLOPE_NZ }
+        return SL_KIND_SLOPE_PX
+    }
+    if kind == SL_KIND_SLOPE_NZ {
+        if q == 1u32 { return SL_KIND_SLOPE_PX }
+        if q == 2u32 { return SL_KIND_SLOPE_PZ }
+        return SL_KIND_SLOPE_NX
+    }
+    kind
+}
+
+// Write one world-space brick if within `limit` and satisfying 1:1 LEGO bounds.
+@budget(max_heap_allocs: 0)
+priv fn sl_push_brick(
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    rgb_hex: u32,
+    kind: f64,
+) -> u32 {
+    if cursor >= limit {
+        return cursor
+    }
+    if !std.f64.is_finite(cx) || !std.f64.is_finite(cy) || !std.f64.is_finite(cz) {
+        return cursor
+    }
+    if sx <= 0.0 || sx > SL_MAX_SX || sy <= 0.0 || sy > SL_MAX_SY || sz <= 0.0 || sz > SL_MAX_SZ {
+        return cursor
+    }
+    let base: u64 = cursor.to_u64() * SL_STRIDE
+    if base + SL_STRIDE > out.len() {
+        return cursor
+    }
+    out[base] = cx
+    out[base + 1u64] = cy
+    out[base + 2u64] = cz
+    out[base + 3u64] = sx
+    out[base + 4u64] = sy
+    out[base + 5u64] = sz
+    out[base + 6u64] = sl_rgb(rgb_hex)
+    out[base + 7u64] = kind
+    cursor + 1u32
+}
+
+// Write one local-space brick positioned by bottom offset `ly_bot` above `oy`,
+// rotated around `(ox, oy, oz)` by 90-degree quadrant `q`.
+@budget(max_heap_allocs: 0)
+priv fn sl_push_local(
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    q: u32,
+    lx: f64,
+    ly_bot: f64,
+    lz: f64,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    rgb_hex: u32,
+    kind: f64,
+) -> u32 {
+    let wx: f64 = ox + lx
+    let wz: f64 = oz + lz
+    let wsx: f64 = sx
+    let wsz: f64 = sz
+    if q == 1u32 {
+        wx = ox - lz
+        wz = oz + lx
+        wsx = sz
+        wsz = sx
+    } else if q == 2u32 {
+        wx = ox - lx
+        wz = oz - lz
+    } else if q == 3u32 {
+        wx = ox + lz
+        wz = oz - lx
+        wsx = sz
+        wsz = sx
+    }
+    let wy: f64 = oy + ly_bot + sy * 0.5
+    let rk: f64 = sl_rot_kind(kind, q)
+    sl_push_brick(mut out, cursor, limit, wx, wy, wz, wsx, sy, wsz, rgb_hex, rk)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sl_flower_color(seed: u32, slot: u32) -> u32 {
+    let pick: u32 = sl_hash_u32(seed ^ sl_hash_u32(slot)) % 5u32
+    match pick {
+        0u32 => SL_COL_RED,
+        1u32 => SL_COL_YELLOW,
+        2u32 => SL_COL_PINK,
+        3u32 => SL_COL_ORANGE,
+        _ => SL_COL_MAGENTA,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sl_car_body_color(seed: u32) -> u32 {
+    let pick: u32 = sl_hash_u32(seed ^ 0x51A7C3u32) % 6u32
+    match pick {
+        0u32 => SL_COL_YELLOW,
+        1u32 => SL_COL_RED,
+        2u32 => SL_COL_BLUE,
+        3u32 => SL_COL_WHITE,
+        4u32 => SL_COL_TEAL,
+        _ => SL_COL_ORANGE,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. Generator 1: Ornate Bricksburg Cream/Warm-Tan Streetlamp (11 bricks;
+//    Alpine Snow Lamp: 12 bricks) + Dark-Iron Twin-Arm Variant (14 bricks)
+// ----------------------------------------------------------------------------
+// Inspired by Bricksburg street corners: 2x2 dark-grey curb plinth (0.4),
+// warm-tan fluted pedestal & ornamental collar, slim cream cylindrical shaft,
+// scrollwork overhang arm, glowing warm translucent lantern globe (`kind = 11`
+// at index 7 for strict caller/test parity), parasol hood cap, and finial stud.
+
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_streetlamp_into(
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f64,
+    snow_cap: bool,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) || !std.f64.is_finite(yaw) {
+        return cursor
+    }
+    let q: u32 = sl_yaw_quad(yaw)
+    let c: u32 = cursor
+    let base_col: u32 = if snow_cap { SL_COL_DARK_BROWN } else { SL_COL_WARM_TAN }
+    let shaft_col: u32 = if snow_cap { SL_COL_REDDISH_BROWN } else { SL_COL_LAMP_CREAM }
+    let hood_col: u32 = if snow_cap { SL_COL_DARK_GREY } else { SL_COL_LAMP_CREAM }
+
+    // 0: 2x2 dark-grey sidewalk plinth plate (0.0..0.4)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 0.0, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    // 1: Fluted warm-tan lower pedestal cylinder (0.4..1.6)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 0.4, 0.0, 1.6, SL_BRICK_H, 1.6, base_col, SL_KIND_ROUND_COL)
+    // 2: Stepped ornamental collar ring (1.6..2.0)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 1.6, 0.0, 1.3, SL_PLATE_H, 1.3, base_col, SL_KIND_ROUND_COL)
+    // 3: Slim cream pole lower shaft (2.0..3.2)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 2.0, 0.0, 0.9, SL_BRICK_H, 0.9, shaft_col, SL_KIND_ROUND_COL)
+    // 4: Slim cream pole upper shaft (3.2..4.4)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 3.2, 0.0, 0.9, SL_BRICK_H, 0.9, shaft_col, SL_KIND_ROUND_COL)
+    // 5: Ornate flared capital collar (4.4..4.8)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 4.4, 0.0, 1.3, SL_PLATE_H, 1.3, base_col, SL_KIND_ROUND_COL)
+    // 6: 2x1 overhang lantern bracket arm (4.8..5.2)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.5, 4.8, 0.0, 2.0, SL_PLATE_H, 1.0, base_col, SL_KIND_SMOOTH_TILE)
+    // 7: Glowing warm translucent lantern globe (`kind = 11`, overhangs +X at yaw=0)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.0, 4.0, 0.0, 1.1, 0.8, 1.1, SL_COL_WARM_GLOBE, SL_KIND_LIGHT_STUD)
+    // 8: Wide cream parasol lantern hood cap (5.2..5.6)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.0, 5.2, 0.0, 1.8, SL_PLATE_H, 1.8, hood_col, SL_KIND_SMOOTH_TILE)
+    // 9: Ornate lantern finial stud (5.6..6.0)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.0, 5.6, 0.0, 0.8, SL_PLATE_H, 0.8, base_col, SL_KIND_ROUND_COL)
+    // 10: Main shaft decorative crown cap (5.2..5.6)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 5.2, 0.0, 1.0, SL_PLATE_H, 1.0, base_col, SL_KIND_ROUND_COL)
+    if snow_cap {
+        // 11: Alpine snow-capped top plate (6.0..6.4)
+        c = sl_push_local(mut out, c, limit, x, y, z, q, 1.0, 6.0, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_SNOW, SL_KIND_SMOOTH_TILE)
+    }
+    c
+}
+
+// Optional Dark-Iron Twin-Arm Boulevard Streetlamp (14 bricks)
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_streetlamp_twin_into(
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f64,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) || !std.f64.is_finite(yaw) {
+        return cursor
+    }
+    let q: u32 = sl_yaw_quad(yaw)
+    let c: u32 = cursor
+
+    // Dark-iron stepped base + fluted pedestal + slim shaft (0.0..4.8)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 0.0, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 0.4, 0.0, 1.5, SL_BRICK_H, 1.5, SL_COL_BLACK, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 1.6, 0.0, 1.2, SL_PLATE_H, 1.2, SL_COL_DARK_GREY, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 2.0, 0.0, 0.9, SL_BRICK_H, 0.9, SL_COL_BLACK, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 3.2, 0.0, 0.9, SL_BRICK_H, 0.9, SL_COL_BLACK, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 4.4, 0.0, 1.2, SL_PLATE_H, 1.2, SL_COL_DARK_GREY, SL_KIND_ROUND_COL)
+    // Symmetric twin-arm cross-bracket (3.6x0.4x0.8, 4.8..5.2) + central finial
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 4.8, 0.0, 3.6, SL_PLATE_H, 0.8, SL_COL_BLACK, SL_KIND_SMOOTH_TILE)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 5.2, 0.0, 0.8, SL_PLATE_H, 0.8, SL_COL_DARK_GREY, SL_KIND_ROUND_COL)
+    // Left arm lantern globe, hood & finial
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.4, 4.0, 0.0, 1.0, 0.8, 1.0, SL_COL_WARM_GLOBE, SL_KIND_LIGHT_STUD)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.4, 5.2, 0.0, 1.6, SL_PLATE_H, 1.6, SL_COL_BLACK, SL_KIND_SMOOTH_TILE)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.4, 5.6, 0.0, 0.6, SL_PLATE_H, 0.6, SL_COL_DARK_GREY, SL_KIND_ROUND_COL)
+    // Right arm lantern globe, hood & finial
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.4, 4.0, 0.0, 1.0, 0.8, 1.0, SL_COL_WARM_GLOBE, SL_KIND_LIGHT_STUD)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.4, 5.2, 0.0, 1.6, SL_PLATE_H, 1.6, SL_COL_BLACK, SL_KIND_SMOOTH_TILE)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.4, 5.6, 0.0, 0.6, SL_PLATE_H, 0.6, SL_COL_DARK_GREY, SL_KIND_ROUND_COL)
+    c
+}
+
+@budget(max_heap_allocs: 0)
+pub fn sl_emit_streetlamp_impl(x: f64, y: f64, z: f64, yaw: f64, mut out: [f64]) -> u32 {
+    let lim: u32 = sl_buf_cap_bricks(out)
+    sl_emit_streetlamp_into(x, y, z, yaw, false, mut out, 0u32, lim)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn sl_emit_streetlamp_twin_impl(x: f64, y: f64, z: f64, yaw: f64, mut out: [f64]) -> u32 {
+    let lim: u32 = sl_buf_cap_bricks(out)
+    sl_emit_streetlamp_twin_into(x, y, z, yaw, mut out, 0u32, lim)
+}
+
+// ----------------------------------------------------------------------------
+// 4. Generator 2: Cantilevered LEGO Traffic Light (14 bricks)
+// ----------------------------------------------------------------------------
+// Pole + cantilevered boom + signal housing with red/amber/green 1x1 light studs.
+// `phase % 3`: 0 = red lit, 1 = amber lit, 2 = green lit.
+
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_traffic_light_into(
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f64,
+    phase: u32,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) || !std.f64.is_finite(yaw) {
+        return cursor
+    }
+    let q: u32 = sl_yaw_quad(yaw)
+    let p: u32 = phase % 3u32
+    let col_red: u32 = if p == 0u32 { SL_COL_RED_GLOW } else { SL_COL_DARK_RED }
+    let col_amb: u32 = if p == 1u32 { SL_COL_AMBER_GLOW } else { SL_COL_AMBER_DIM }
+    let col_grn: u32 = if p == 2u32 { SL_COL_GREEN_LIT } else { SL_COL_GREEN_DIM }
+    let c: u32 = cursor
+
+    // Base plate + 5-segment vertical mast (0.0..6.4)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 0.0, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 0.4, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_DARK_GREY, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 1.6, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_DARK_GREY, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 2.8, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_DARK_GREY, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 4.0, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_DARK_GREY, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 5.2, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_DARK_GREY, SL_KIND_ROUND_COL)
+
+    // 4x1 cantilevered boom arm (6.4..6.8)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.5, 6.4, 0.0, 4.0, SL_PLATE_H, 1.0, SL_COL_DARK_GREY, SL_KIND_SMOOTH_TILE)
+
+    // Black 3-brick vertical signal head hanging at x = 3.0 (2.8..6.4)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.0, 5.2, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_BLACK, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.0, 4.0, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_BLACK, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.0, 2.8, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_BLACK, SL_KIND_STUDDED_BRICK)
+
+    // Yellow signal visor hood cap (6.8..7.2)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.0, 6.8, 0.0, 2.0, SL_PLATE_H, 1.0, SL_COL_YELLOW, SL_KIND_SMOOTH_TILE)
+
+    // Red / Amber / Green 1x1 light studs mounted on the traffic-facing (-Z) side
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.0, 5.6, -0.7, 1.0, SL_PLATE_H, 0.4, col_red, SL_KIND_LIGHT_STUD)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.0, 4.4, -0.7, 1.0, SL_PLATE_H, 0.4, col_amb, SL_KIND_LIGHT_STUD)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.0, 3.2, -0.7, 1.0, SL_PLATE_H, 0.4, col_grn, SL_KIND_LIGHT_STUD)
+    c
+}
+
+@budget(max_heap_allocs: 0)
+pub fn sl_emit_traffic_light_impl(x: f64, y: f64, z: f64, yaw: f64, phase: u32, mut out: [f64]) -> u32 {
+    let lim: u32 = sl_buf_cap_bricks(out)
+    sl_emit_traffic_light_into(x, y, z, yaw, phase, mut out, 0u32, lim)
+}
+
+// ----------------------------------------------------------------------------
+// 5. Generator 3: LEGO Park Bench, Lush Flowerbed & Round Trash Can (19 bricks)
+// ----------------------------------------------------------------------------
+// Reddish-brown 1x4 seat & backrest slats on dark-grey 1x2 legs + lush 2x2
+// terracotta flowerbed brimming with red/yellow/pink 1x1 flower studs +
+// classic Bricksburg round LEGO trash can with silver lid beside the bench.
+
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_park_bench_and_planter_into(
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f64,
+    seed: u32,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) || !std.f64.is_finite(yaw) {
+        return cursor
+    }
+    let q: u32 = sl_yaw_quad(yaw)
+    let c: u32 = cursor
+    let f4: u32 = sl_flower_color(seed, 4u32)
+    let f5: u32 = sl_flower_color(seed, 5u32)
+
+    // Park bench: 2 dark-grey 1x2 leg supports (0.0..0.8)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -2.5, 0.0, 0.0, 1.0, 0.8, 2.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.5, 0.0, 0.0, 1.0, 0.8, 2.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    // Reddish-brown 1x4 bench seat plates (0.8..1.2)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.0, 0.8, -0.5, 4.0, SL_PLATE_H, 1.0, SL_COL_REDDISH_BROWN, SL_KIND_SMOOTH_TILE)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.0, 0.8, 0.5, 4.0, SL_PLATE_H, 1.0, SL_COL_REDDISH_BROWN, SL_KIND_STUDDED_BRICK)
+    // Dark-grey 1x1 backrest upright brackets (1.2..2.4)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -2.5, 1.2, 0.5, 1.0, SL_BRICK_H, 1.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.5, 1.2, 0.5, 1.0, SL_BRICK_H, 1.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    // Reddish-brown 1x4 backrest slats (1.6..2.4)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.0, 1.6, 0.7, 4.0, SL_PLATE_H, 0.6, SL_COL_REDDISH_BROWN, SL_KIND_SMOOTH_TILE)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.0, 2.0, 0.7, 4.0, SL_PLATE_H, 0.6, SL_COL_REDDISH_BROWN, SL_KIND_SMOOTH_TILE)
+
+    // Adjacent 2x2 brick flowerbed planter at lx = 2.5 with lush red/yellow/pink 1x1 flower studs
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 2.5, 0.0, 0.0, 2.0, SL_BRICK_H, 2.0, SL_COL_TERRACOTTA, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 2.5, 1.2, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_DARK_BROWN, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 2.5, 1.6, 0.0, 2.4, SL_PLATE_H, 2.4, SL_COL_GREEN_LEAF, SL_KIND_LEAF_PLATE)
+    // 5 lush 1x1 flower studs (guaranteed red, yellow, pink + 2 seeded blooms)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.9, 2.0, -0.6, 0.8, SL_PLATE_H, 0.8, SL_COL_RED, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.1, 2.0, -0.6, 0.8, SL_PLATE_H, 0.8, SL_COL_YELLOW, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.9, 2.0, 0.6, 0.8, SL_PLATE_H, 0.8, SL_COL_PINK, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.1, 2.0, 0.6, 0.8, SL_PLATE_H, 0.8, f4, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 2.5, 2.4, 0.0, 0.8, SL_PLATE_H, 0.8, f5, SL_KIND_ROUND_COL)
+
+    // Classic Bricksburg round LEGO trash can with silver lid beside the bench (lx = -3.9)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -3.9, 0.0, 0.0, 1.2, SL_BRICK_H, 1.2, SL_COL_TRASH_GREY, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -3.9, 1.2, 0.0, 1.4, SL_PLATE_H, 1.4, SL_COL_SILVER, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -3.9, 1.6, 0.0, 0.5, SL_PLATE_H, 0.5, SL_COL_SILVER, SL_KIND_ROUND_COL)
+    c
+}
+
+@budget(max_heap_allocs: 0)
+pub fn sl_emit_park_bench_and_planter_impl(x: f64, y: f64, z: f64, yaw: f64, seed: u32, mut out: [f64]) -> u32 {
+    let lim: u32 = sl_buf_cap_bricks(out)
+    sl_emit_park_bench_and_planter_into(x, y, z, yaw, seed, mut out, 0u32, lim)
+}
+
+// ----------------------------------------------------------------------------
+// 6. Generator 4: Fire Hydrant (kind=0, 6b), Mailbox (kind=1, 6b),
+//    Red Telephone Booth / Newsstand (kind=2, 18b),
+//    Bricksburg Round Trash Can + Tipped Crate (kind=3, 9b),
+//    Bricksburg Green Street Dumpster + Side Bin (kind>=4, 8b)
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_fire_hydrant_and_mailbox_into(
+    x: f64,
+    y: f64,
+    z: f64,
+    kind: u32,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+        return cursor
+    }
+    let c: u32 = cursor
+    if kind == 0u32 {
+        // Classic Red LEGO 1x1 Fire Hydrant (6 bricks)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 0.0, 0.0, 1.0, SL_PLATE_H, 1.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 0.4, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_RED, SL_KIND_ROUND_COL)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, -0.6, 1.0, 0.0, 0.4, SL_PLATE_H, 0.4, SL_COL_SILVER, SL_KIND_ROUND_COL)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.6, 1.0, 0.0, 0.4, SL_PLATE_H, 0.4, SL_COL_SILVER, SL_KIND_ROUND_COL)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 1.6, 0.0, 1.0, SL_PLATE_H, 1.0, SL_COL_RED, SL_KIND_SMOOTH_TILE)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 2.0, 0.0, 0.6, SL_PLATE_H, 0.6, SL_COL_YELLOW, SL_KIND_ROUND_COL)
+        return c
+    }
+    if kind == 1u32 {
+        // Classic Blue LEGO City Mailbox (6 bricks)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 0.0, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 0.4, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_DARK_GREY, SL_KIND_ROUND_COL)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 1.6, 0.0, 2.0, SL_BRICK_H, 2.0, SL_COL_BLUE, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 2.0, -1.1, 1.0, SL_PLATE_H, 0.2, SL_COL_WHITE, SL_KIND_SMOOTH_TILE)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 2.8, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_BLUE, SL_KIND_SMOOTH_TILE)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 3.2, 0.0, 1.0, SL_PLATE_H, 1.0, SL_COL_YELLOW, SL_KIND_SMOOTH_TILE)
+        return c
+    }
+    if kind == 2u32 {
+        // Red Telephone Booth / Newsstand (kind == 2, 18 bricks)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 0.0, 0.0, 3.0, SL_PLATE_H, 3.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+        // Lower corner columns (0.4..1.6)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, -1.0, 0.4, -1.0, 1.0, SL_BRICK_H, 1.0, SL_COL_RED, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 1.0, 0.4, -1.0, 1.0, SL_BRICK_H, 1.0, SL_COL_RED, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, -1.0, 0.4, 1.0, 1.0, SL_BRICK_H, 1.0, SL_COL_RED, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 1.0, 0.4, 1.0, 1.0, SL_BRICK_H, 1.0, SL_COL_RED, SL_KIND_STUDDED_BRICK)
+        // Upper corner columns (1.6..2.8)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, -1.0, 1.6, -1.0, 1.0, SL_BRICK_H, 1.0, SL_COL_RED, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 1.0, 1.6, -1.0, 1.0, SL_BRICK_H, 1.0, SL_COL_RED, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, -1.0, 1.6, 1.0, 1.0, SL_BRICK_H, 1.0, SL_COL_RED, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 1.0, 1.6, 1.0, 1.0, SL_BRICK_H, 1.0, SL_COL_RED, SL_KIND_STUDDED_BRICK)
+        // Trans-clear glass panes on 3 sides (lower + upper, kind = 6)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, -1.0, 0.4, 0.0, 0.4, SL_BRICK_H, 1.0, SL_COL_GLASS, SL_KIND_GLASS)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 1.0, 0.4, 0.0, 0.4, SL_BRICK_H, 1.0, SL_COL_GLASS, SL_KIND_GLASS)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 0.4, 1.0, 1.0, SL_BRICK_H, 0.4, SL_COL_GLASS, SL_KIND_GLASS)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, -1.0, 1.6, 0.0, 0.4, SL_BRICK_H, 1.0, SL_COL_GLASS, SL_KIND_GLASS)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 1.0, 1.6, 0.0, 0.4, SL_BRICK_H, 1.0, SL_COL_GLASS, SL_KIND_GLASS)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 1.6, 1.0, 1.0, SL_BRICK_H, 0.4, SL_COL_GLASS, SL_KIND_GLASS)
+        // Front doorway header arch + roof cap + interior top dome lamp
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 2.4, -1.0, 1.0, SL_PLATE_H, 1.0, SL_COL_RED, SL_KIND_ARCH)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 2.8, 0.0, 3.0, SL_PLATE_H, 3.0, SL_COL_RED, SL_KIND_SMOOTH_TILE)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 3.2, 0.0, 1.0, SL_PLATE_H, 1.0, SL_COL_LAMP_WHITE, SL_KIND_LIGHT_STUD)
+        return c
+    }
+    if kind == 3u32 {
+        // Bricksburg Round LEGO Trash Can with Silver Lid + Tipped Reddish-Brown Crate (9 bricks)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 0.0, 0.0, 1.6, SL_PLATE_H, 1.6, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 0.4, 0.0, 1.4, SL_BRICK_H, 1.4, SL_COL_TRASH_GREY, SL_KIND_ROUND_COL)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, -0.8, 1.2, 0.0, 0.4, SL_PLATE_H, 0.4, SL_COL_TRASH_GREY, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.8, 1.2, 0.0, 0.4, SL_PLATE_H, 0.4, SL_COL_TRASH_GREY, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 1.6, 0.0, 1.6, SL_PLATE_H, 1.6, SL_COL_SILVER, SL_KIND_ROUND_COL)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 2.0, 0.0, 0.6, SL_PLATE_H, 0.6, SL_COL_SILVER, SL_KIND_ROUND_COL)
+        // Adjacent tipped reddish-brown supply crate & parcel
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 1.9, 0.0, 0.2, 1.8, 0.8, 1.6, SL_COL_REDDISH_BROWN, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 2.0, 0.8, 0.2, 1.6, 0.8, 1.4, SL_COL_DARK_WOOD, SL_KIND_SLOPE_PX)
+        c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 1.3, 0.8, -0.3, 0.8, SL_PLATE_H, 0.8, SL_COL_TAN, SL_KIND_STUDDED_BRICK)
+        return c
+    }
+    // Bricksburg Green Street Dumpster with Dark Sloped Lid + Side Curb Bin (kind >= 4, 8 bricks)
+    c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 0.0, 0.0, 3.0, SL_PLATE_H, 2.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 0.4, 0.0, 3.0, SL_BRICK_H, 2.0, SL_COL_DUMPSTER_GREEN, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 1.6, 0.0, 3.0, 0.8, 2.0, SL_COL_DUMPSTER_GREEN, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 0.0, 2.4, 0.0, 3.2, SL_PLATE_H, 2.2, SL_COL_DARK_GREY, SL_KIND_SLOPE_NZ)
+    c = sl_push_local(mut out, c, limit, x, y, z, 0u32, -1.7, 1.6, 0.0, 0.4, SL_PLATE_H, 0.8, SL_COL_BLACK, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 1.7, 1.6, 0.0, 0.4, SL_PLATE_H, 0.8, SL_COL_BLACK, SL_KIND_STUDDED_BRICK)
+    // Side green round curb bin + silver lid
+    c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 2.6, 0.0, 0.0, 1.2, SL_BRICK_H, 1.2, SL_COL_DUMPSTER_GREEN, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, 0u32, 2.6, 1.2, 0.0, 1.4, SL_PLATE_H, 1.4, SL_COL_SILVER, SL_KIND_ROUND_COL)
+    c
+}
+
+@budget(max_heap_allocs: 0)
+pub fn sl_emit_fire_hydrant_and_mailbox_impl(x: f64, y: f64, z: f64, kind: u32, mut out: [f64]) -> u32 {
+    let lim: u32 = sl_buf_cap_bricks(out)
+    sl_emit_fire_hydrant_and_mailbox_into(x, y, z, kind, mut out, 0u32, lim)
+}
+
+// ----------------------------------------------------------------------------
+// 7. Generator 5: Sidewalk & Road Tiling Block (2x4 / 2x2 plates & smooth tiles)
+// ----------------------------------------------------------------------------
+// Each (ix, iz) cell spans 4x2 studs:
+// - `is_road != 0`: dark-bluish-grey smooth asphalt tiles (`kind = 1`, `sy = 0.4`)
+//   with crisp white/yellow dashed lane tiles along the center row.
+// - `is_road == 0`: light-bluish-grey studded 2x4 sidewalk plates (`kind = 0`,
+//   `sy = 0.4`) with smooth light-stone curb tiles (`kind = 1`) along outer edges.
+
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_sidewalk_block_into(
+    x0: f64,
+    y: f64,
+    z0: f64,
+    nx: u32,
+    nz: u32,
+    is_road: u32,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    if !std.f64.is_finite(x0) || !std.f64.is_finite(y) || !std.f64.is_finite(z0) {
+        return cursor
+    }
+    if nx == 0u32 || nz == 0u32 {
+        return cursor
+    }
+    let c: u32 = cursor
+    let cy: f64 = y + SL_PLATE_H * 0.5
+    let center_row: u32 = nz / 2u32
+
+    for iz in 0u32..nz {
+        let cell_z: f64 = z0 + iz.to_f64() * 2.0
+        for ix in 0u32..nx {
+            if c >= limit {
+                return c
+            }
+            let cell_x: f64 = x0 + ix.to_f64() * 4.0
+            let checker: bool = ((ix + iz) & 1u32) == 0u32
+
+            if is_road != 0u32 {
+                let asp_col: u32 = if checker { SL_COL_ASPHALT_A } else { SL_COL_ASPHALT_B }
+                let is_center_dash: bool = (nz >= 2u32) && (iz == center_row) && ((ix & 1u32) == 0u32)
+                if is_center_dash {
+                    let stripe_col: u32 = if (ix & 2u32) == 0u32 { SL_COL_YELLOW } else { SL_COL_WHITE }
+                    // Dashed 2x1 lane tile + flush asphalt neighbors (zero overlap)
+                    c = sl_push_brick(mut out, c, limit, cell_x + 1.0, cy, cell_z + 0.5, 2.0, SL_PLATE_H, 1.0, stripe_col, SL_KIND_SMOOTH_TILE)
+                    c = sl_push_brick(mut out, c, limit, cell_x + 1.0, cy, cell_z + 1.5, 2.0, SL_PLATE_H, 1.0, asp_col, SL_KIND_SMOOTH_TILE)
+                    c = sl_push_brick(mut out, c, limit, cell_x + 3.0, cy, cell_z + 1.0, 2.0, SL_PLATE_H, 2.0, asp_col, SL_KIND_SMOOTH_TILE)
+                } else {
+                    c = sl_push_brick(mut out, c, limit, cell_x + 2.0, cy, cell_z + 1.0, 4.0, SL_PLATE_H, 2.0, asp_col, SL_KIND_SMOOTH_TILE)
+                }
+            } else {
+                let sw_col: u32 = if checker { SL_COL_LIGHT_GREY } else { SL_COL_LIGHT_GREY_B }
+                let is_south_curb: bool = (nz >= 2u32) && (iz == 0u32)
+                let is_north_curb: bool = (nz >= 2u32) && (iz + 1u32 == nz)
+                if is_south_curb {
+                    // Outer 4x1 smooth curb tile + inner 4x1 studded sidewalk plate
+                    c = sl_push_brick(mut out, c, limit, cell_x + 2.0, cy, cell_z + 0.5, 4.0, SL_PLATE_H, 1.0, SL_COL_CURB_STONE, SL_KIND_SMOOTH_TILE)
+                    c = sl_push_brick(mut out, c, limit, cell_x + 2.0, cy, cell_z + 1.5, 4.0, SL_PLATE_H, 1.0, sw_col, SL_KIND_STUDDED_BRICK)
+                } else if is_north_curb {
+                    // Inner 4x1 studded sidewalk plate + outer 4x1 smooth curb tile
+                    c = sl_push_brick(mut out, c, limit, cell_x + 2.0, cy, cell_z + 0.5, 4.0, SL_PLATE_H, 1.0, sw_col, SL_KIND_STUDDED_BRICK)
+                    c = sl_push_brick(mut out, c, limit, cell_x + 2.0, cy, cell_z + 1.5, 4.0, SL_PLATE_H, 1.0, SL_COL_CURB_STONE, SL_KIND_SMOOTH_TILE)
+                } else {
+                    c = sl_push_brick(mut out, c, limit, cell_x + 2.0, cy, cell_z + 1.0, 4.0, SL_PLATE_H, 2.0, sw_col, SL_KIND_STUDDED_BRICK)
+                }
+            }
+        }
+    }
+    c
+}
+
+@budget(max_heap_allocs: 0)
+pub fn sl_emit_sidewalk_block_impl(
+    x0: f64,
+    y: f64,
+    z0: f64,
+    nx: u32,
+    nz: u32,
+    is_road: u32,
+    mut out: [f64],
+) -> u32 {
+    let lim: u32 = sl_buf_cap_bricks(out)
+    sl_emit_sidewalk_block_into(x0, y, z0, nx, nz, is_road, mut out, 0u32, lim)
+}
+
+// ----------------------------------------------------------------------------
+// 8. Bonus 1:1 LEGO Street Vehicle: Classic 4-Wide LEGO City Car (15 bricks)
+// ----------------------------------------------------------------------------
+// Uses `kind = 10` (wheel), `kind = 6` (windshield glass), `kind = 11` (headlights
+// & taillights), and standard 1:1 chassis/body/roof bricks (all <= 4.0 x 1.2 x 2.0).
+
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_parked_car_into(
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f64,
+    seed: u32,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) || !std.f64.is_finite(yaw) {
+        return cursor
+    }
+    let q: u32 = sl_yaw_quad(yaw)
+    let body_col: u32 = sl_car_body_color(seed)
+    let c: u32 = cursor
+
+    // 4 rubber wheels (`kind = 10`, 0.0..1.2)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.5, 0.0, -1.1, 1.2, SL_BRICK_H, 0.6, SL_COL_BLACK, SL_KIND_WHEEL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.5, 0.0, 1.1, 1.2, SL_BRICK_H, 0.6, SL_COL_BLACK, SL_KIND_WHEEL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.5, 0.0, -1.1, 1.2, SL_BRICK_H, 0.6, SL_COL_BLACK, SL_KIND_WHEEL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.5, 0.0, 1.1, 1.2, SL_BRICK_H, 0.6, SL_COL_BLACK, SL_KIND_WHEEL)
+
+    // Dark-grey chassis plates (4x2 rear + 2x2 front = 6x2 total, 0.2..0.6)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.0, 0.2, 0.0, 4.0, SL_PLATE_H, 2.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 2.0, 0.2, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+
+    // Painted car lower body (rear 3x2 + front hood 3x2, 0.6..1.4)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.5, 0.6, 0.0, 3.0, 0.8, 2.0, body_col, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.5, 0.6, 0.0, 3.0, 0.8, 2.0, body_col, SL_KIND_STUDDED_BRICK)
+
+    // Cabin windshield (glass) + rear cabin + smooth roof tile
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.5, 1.4, 0.0, 1.0, SL_BRICK_H, 2.0, SL_COL_GLASS, SL_KIND_GLASS)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.5, 1.4, 0.0, 2.0, SL_BRICK_H, 2.0, body_col, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -0.5, 2.6, 0.0, 3.0, SL_PLATE_H, 2.0, SL_COL_WHITE, SL_KIND_SMOOTH_TILE)
+
+    // Headlight & taillight 1x1 light studs (`kind = 11`)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.1, 0.8, -0.6, 0.4, SL_PLATE_H, 0.6, SL_COL_LAMP_WHITE, SL_KIND_LIGHT_STUD)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.1, 0.8, 0.6, 0.4, SL_PLATE_H, 0.6, SL_COL_LAMP_WHITE, SL_KIND_LIGHT_STUD)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -3.1, 0.8, -0.6, 0.4, SL_PLATE_H, 0.6, SL_COL_RED_GLOW, SL_KIND_LIGHT_STUD)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -3.1, 0.8, 0.6, 0.4, SL_PLATE_H, 0.6, SL_COL_RED_GLOW, SL_KIND_LIGHT_STUD)
+    c
+}
+
+@budget(max_heap_allocs: 0)
+pub fn sl_emit_parked_car_impl(x: f64, y: f64, z: f64, yaw: f64, seed: u32, mut out: [f64]) -> u32 {
+    let lim: u32 = sl_buf_cap_bricks(out)
+    sl_emit_parked_car_into(x, y, z, yaw, seed, mut out, 0u32, lim)
+}
+
+// ----------------------------------------------------------------------------
+// 9. City-Specific Street-Life Setpieces (All 6 Cities, 100% 1:1 LEGO Bricks)
+// ----------------------------------------------------------------------------
+
+// City 0 (Metropolis): Striped Cafe Awning & Bistro Table (12 bricks)
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_cafe_awning_into(
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f64,
+    stripe_col: u32,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    let q: u32 = sl_yaw_quad(yaw)
+    let c: u32 = cursor
+    // Two slim 1x1 white corner posts (2 courses = 2.4 tall)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -2.0, 0.0, 1.0, 1.0, SL_BRICK_H, 1.0, SL_COL_WHITE, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -2.0, 1.2, 1.0, 1.0, SL_BRICK_H, 1.0, SL_COL_WHITE, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 2.0, 0.0, 1.0, 1.0, SL_BRICK_H, 1.0, SL_COL_WHITE, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 2.0, 1.2, 1.0, 1.0, SL_BRICK_H, 1.0, SL_COL_WHITE, SL_KIND_ROUND_COL)
+    // Striped sloped cafe awning canopy (alternating color / white 1x2 slopes)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.5, 2.4, 0.0, 1.0, SL_BRICK_H, 2.0, stripe_col, SL_KIND_SLOPE_NZ)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -0.5, 2.4, 0.0, 1.0, SL_BRICK_H, 2.0, SL_COL_WHITE, SL_KIND_SLOPE_NZ)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.5, 2.4, 0.0, 1.0, SL_BRICK_H, 2.0, stripe_col, SL_KIND_SLOPE_NZ)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.5, 2.4, 0.0, 1.0, SL_BRICK_H, 2.0, SL_COL_WHITE, SL_KIND_SLOPE_NZ)
+    // Bistro table (1x1 stem + 2x2 smooth cream tabletop) + 2 stools
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 0.0, -0.5, 1.0, SL_BRICK_H, 1.0, SL_COL_DARK_GREY, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 1.2, -0.5, 2.0, SL_PLATE_H, 2.0, SL_COL_CREAM, SL_KIND_SMOOTH_TILE)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.5, 0.0, -0.5, 1.0, 0.8, 1.0, SL_COL_REDDISH_BROWN, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.5, 0.0, -0.5, 1.0, 0.8, 1.0, SL_COL_REDDISH_BROWN, SL_KIND_ROUND_COL)
+    c
+}
+
+// City 1 (Vitruvian): Venetian Striped Umbrella & Canal Mooring Post (12 bricks)
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_venetian_umbrella_into(
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f64,
+    accent_col: u32,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    let q: u32 = sl_yaw_quad(yaw)
+    let c: u32 = cursor
+    // Marble table base + umbrella pole (3 courses)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 0.0, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_CREAM, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 0.4, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_WHITE, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 1.6, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_WHITE, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 1.2, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_CREAM, SL_KIND_SMOOTH_TILE)
+    // 4-slope Venetian umbrella canopy (terracotta & cream) + finial stud
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.0, 2.8, 0.0, 2.0, 0.8, 2.0, accent_col, SL_KIND_SLOPE_PX)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.0, 2.8, 0.0, 2.0, 0.8, 2.0, SL_COL_CREAM, SL_KIND_SLOPE_NX)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 2.8, 1.0, 2.0, 0.8, 2.0, accent_col, SL_KIND_SLOPE_PZ)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 2.8, -1.0, 2.0, 0.8, 2.0, SL_COL_CREAM, SL_KIND_SLOPE_NZ)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 3.6, 0.0, 1.0, SL_PLATE_H, 1.0, SL_COL_YELLOW, SL_KIND_ROUND_COL)
+    // Adjacent striped Venetian canal mooring bollard (red/white)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.5, 0.0, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_RED, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.5, 1.2, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_WHITE, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.5, 2.4, 0.0, 1.0, SL_PLATE_H, 1.0, SL_COL_RED, SL_KIND_ROUND_COL)
+    c
+}
+
+// City 2 (Harbor): LEGO Cargo Crates, Wooden Pallet & Oil Barrels (12 bricks)
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_harbor_crates_into(
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f64,
+    crate_col: u32,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    let q: u32 = sl_yaw_quad(yaw)
+    let c: u32 = cursor
+    // Timber pallet slats (4x1 x 2, 0.0..0.4)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 0.0, -1.0, 4.0, SL_PLATE_H, 1.0, SL_COL_REDDISH_BROWN, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 0.0, 1.0, 4.0, SL_PLATE_H, 1.0, SL_COL_REDDISH_BROWN, SL_KIND_STUDDED_BRICK)
+    // Lower cargo crate course (2 x 2x3 bricks = 4x3 footprint, 0.4..1.6)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.0, 0.4, 0.0, 2.0, SL_BRICK_H, 3.0, crate_col, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.0, 0.4, 0.0, 2.0, SL_BRICK_H, 3.0, crate_col, SL_KIND_STUDDED_BRICK)
+    // Upper cargo crate course + lid tiles (1.6..3.2)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.0, 1.6, 0.0, 2.0, SL_BRICK_H, 3.0, crate_col, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.0, 1.6, 0.0, 2.0, SL_BRICK_H, 3.0, crate_col, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 2.8, -0.5, 4.0, SL_PLATE_H, 1.0, SL_COL_TAN, SL_KIND_SMOOTH_TILE)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 2.8, 0.5, 4.0, SL_PLATE_H, 1.0, SL_COL_TAN, SL_KIND_SMOOTH_TILE)
+    // Stacked small top crate (3.2..4.4)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -0.5, 3.2, 0.0, 2.0, SL_BRICK_H, 2.0, SL_COL_ORANGE, SL_KIND_STUDDED_BRICK)
+    // Two 1x1 round industrial barrels + heavy steel bollard beside pallet
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.0, 0.0, -0.8, 1.0, SL_BRICK_H, 1.0, SL_COL_BLUE, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.0, 0.0, 0.8, 1.0, SL_BRICK_H, 1.0, SL_COL_RED, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -3.2, 0.0, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_DARK_GREY, SL_KIND_ROUND_COL)
+    c
+}
+
+// City 3 (Spaceport): Runway Approach Beacon Tower & Taxiway Lights (12 bricks)
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_runway_beacon_into(
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f64,
+    seed: u32,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    let q: u32 = sl_yaw_quad(yaw)
+    let c: u32 = cursor
+    let glow_a: u32 = if (seed & 1u32) == 0u32 { SL_COL_CYAN_GLOW } else { SL_COL_AMBER_GLOW }
+    let glow_b: u32 = if (seed & 1u32) == 0u32 { SL_COL_RED_GLOW } else { SL_COL_CYAN_GLOW }
+
+    // Heavy concrete beacon plinth + hazard-striped tower
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 0.0, 0.0, 3.0, SL_PLATE_H, 3.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 0.4, 0.0, 2.0, SL_BRICK_H, 2.0, SL_COL_YELLOW, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 1.6, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_BLACK, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 2.0, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_WHITE, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 3.2, 0.0, 3.0, SL_PLATE_H, 1.0, SL_COL_DARK_GREY, SL_KIND_SMOOTH_TILE)
+    // Triple high-visibility runway beacon light studs (`kind = 11`)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.0, 3.6, 0.0, 1.0, SL_PLATE_H, 1.0, glow_a, SL_KIND_LIGHT_STUD)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 3.6, 0.0, 1.0, SL_PLATE_H, 1.0, glow_b, SL_KIND_LIGHT_STUD)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.0, 3.6, 0.0, 1.0, SL_PLATE_H, 1.0, glow_a, SL_KIND_LIGHT_STUD)
+    // Two ground-level taxiway edge light studs + 2 orange/white safety cones
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -3.0, 0.0, 0.0, 1.0, SL_PLATE_H, 1.0, SL_COL_CYAN_GLOW, SL_KIND_LIGHT_STUD)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 3.0, 0.0, 0.0, 1.0, SL_PLATE_H, 1.0, SL_COL_AMBER_GLOW, SL_KIND_LIGHT_STUD)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -2.5, 0.0, 2.0, 1.0, SL_BRICK_H, 1.0, SL_COL_ORANGE, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 2.5, 0.0, -2.0, 1.0, SL_BRICK_H, 1.0, SL_COL_ORANGE, SL_KIND_ROUND_COL)
+    c
+}
+
+// City 4 (Alpine): Snow-Topped Chalet Lantern & Pine Planter (12 bricks)
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_alpine_snow_feature_into(
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f64,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    let q: u32 = sl_yaw_quad(yaw)
+    let c: u32 = cursor
+    // Timber stone-and-wood chalet lantern kiosk
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.5, 0.0, 0.0, 2.0, SL_BRICK_H, 2.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.5, 1.2, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_DARK_BROWN, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.5, 2.4, 0.0, 1.0, SL_PLATE_H, 1.0, SL_COL_AMBER_GLOW, SL_KIND_LIGHT_STUD)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.5, 2.8, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_REDDISH_BROWN, SL_KIND_SMOOTH_TILE)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.5, 3.2, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_SNOW, SL_KIND_SMOOTH_TILE)
+    // Snow-dusted Alpine pine planter box
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 2.0, 0.0, 0.0, 3.0, SL_BRICK_H, 3.0, SL_COL_DARK_BROWN, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 2.0, 1.2, 0.0, 1.0, SL_BRICK_H, 1.0, SL_COL_REDDISH_BROWN, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 2.0, 2.0, 0.0, 3.0, SL_PLATE_H, 3.0, SL_COL_PINE_LEAF, SL_KIND_LEAF_PLATE)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 2.0, 2.4, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_PINE_LEAF, SL_KIND_LEAF_PLATE)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 2.0, 2.8, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_SNOW, SL_KIND_SMOOTH_TILE)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 2.0, 3.2, 0.0, 1.0, SL_PLATE_H, 1.0, SL_COL_PINE_LEAF, SL_KIND_LEAF_PLATE)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 2.0, 3.6, 0.0, 1.0, SL_PLATE_H, 1.0, SL_COL_SNOW, SL_KIND_ROUND_COL)
+    c
+}
+
+// City 5 (Giza / Canyon): Desert Bazaar Market Stall with Striped Canopy (15 bricks)
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_market_stall_into(
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f64,
+    seed: u32,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    let q: u32 = sl_yaw_quad(yaw)
+    let c: u32 = cursor
+    let canopy_a: u32 = if (seed & 1u32) == 0u32 { SL_COL_TERRACOTTA } else { SL_COL_TEAL }
+    let canopy_b: u32 = SL_COL_YELLOW
+
+    // Sandstone stall counter (4x2) + 4 wooden corner posts (2 courses = 2.4)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 0.0, 0.0, 4.0, SL_BRICK_H, 2.0, SL_COL_SANDSTONE, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.5, 1.2, -0.5, 1.0, SL_BRICK_H, 1.0, SL_COL_REDDISH_BROWN, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.5, 1.2, -0.5, 1.0, SL_BRICK_H, 1.0, SL_COL_REDDISH_BROWN, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.5, 1.2, 0.5, 1.0, SL_BRICK_H, 1.0, SL_COL_REDDISH_BROWN, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.5, 1.2, 0.5, 1.0, SL_BRICK_H, 1.0, SL_COL_REDDISH_BROWN, SL_KIND_ROUND_COL)
+    // Archway front lintel (`kind = 8`)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 2.0, -0.5, 2.0, SL_PLATE_H, 1.0, SL_COL_TAN, SL_KIND_ARCH)
+    // Striped sloped bazaar cloth awning (4 x 1x2 alternating slopes)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -1.5, 2.4, 0.0, 1.0, 0.8, 2.0, canopy_a, SL_KIND_SLOPE_NZ)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -0.5, 2.4, 0.0, 1.0, 0.8, 2.0, canopy_b, SL_KIND_SLOPE_NZ)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.5, 2.4, 0.0, 1.0, 0.8, 2.0, canopy_a, SL_KIND_SLOPE_NZ)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 1.5, 2.4, 0.0, 1.0, 0.8, 2.0, canopy_b, SL_KIND_SLOPE_NZ)
+    // Colorful spice/fruit wares on counter + hanging bazaar lantern stud
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -0.5, 1.2, -0.5, 1.0, SL_PLATE_H, 1.0, SL_COL_RED, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.5, 1.2, -0.5, 1.0, SL_PLATE_H, 1.0, SL_COL_ORANGE, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, -0.5, 1.2, 0.5, 1.0, SL_PLATE_H, 1.0, SL_COL_TEAL, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.5, 1.2, 0.5, 1.0, SL_PLATE_H, 1.0, SL_COL_YELLOW, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, x, y, z, q, 0.0, 2.0, 0.5, 1.0, SL_PLATE_H, 1.0, SL_COL_AMBER_GLOW, SL_KIND_LIGHT_STUD)
+    c
+}
+
+// ----------------------------------------------------------------------------
+// 9B. Bricksburg Signature Setpieces (The LEGO Movie v5.3 Fidelity)
+// ----------------------------------------------------------------------------
+// - Utility Pole (21 bricks): tall reddish-brown pole, crossbars, diagonal
+//   braces, ceramic insulator studs, and pole-mounted transformer cylinder.
+// - Food Truck / Coffee Cart (32 bricks): white van body, rubber tires, glass
+//   serving window, green-and-white or yellow-and-white striped sloped awning,
+//   rooftop giant kebab / coffee-cup brick sign, lights, and side crate.
+// - Monorail Viaduct Bay (21 bricks; 48 bricks with train): elevated light-grey
+//   support pillar, truss viaduct beam, guideway rail, and optional sleek
+//   blue-and-white Bricksburg monorail car riding on top.
+// - Overhead Traffic Billboard Gantry (29..41 bricks by span): twin steel
+//   towers, yellow/red/blue brick mosaic highway banner, and 3 hanging glowing
+//   red/green traffic signal heads.
+
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_utility_pole_into(
+    wx: f64,
+    ground_y: f64,
+    wz: f64,
+    yaw: f64,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    if !std.f64.is_finite(wx) || !std.f64.is_finite(ground_y) || !std.f64.is_finite(wz) || !std.f64.is_finite(yaw) {
+        return cursor
+    }
+    let q: u32 = sl_yaw_quad(yaw)
+    let c: u32 = cursor
+
+    // Sidewalk collar plate (0.0..0.4)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 0.0, 0.0, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    // 9 stacked reddish-brown cylindrical wooden pole courses (0.4..11.2)
+    for seg in 0u32..9u32 {
+        let seg_y: f64 = 0.4 + seg.to_f64() * SL_BRICK_H
+        let w_col: u32 = if (seg & 1u32) == 0u32 { SL_COL_REDDISH_BROWN } else { SL_COL_DARK_WOOD }
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 0.0, seg_y, 0.0, 1.1, SL_BRICK_H, 1.1, w_col, SL_KIND_ROUND_COL)
+    }
+    // Pole cap (11.2..11.6)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 0.0, 11.2, 0.0, 1.1, SL_PLATE_H, 1.1, SL_COL_DARK_GREY, SL_KIND_ROUND_COL)
+    // Main horizontal top crossbar (6 studs wide via 2 contiguous 3x0.6x0.8 arms, 10.0..10.6)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -1.5, 10.0, 0.0, 3.0, 0.6, 0.8, SL_COL_REDDISH_BROWN, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 1.5, 10.0, 0.0, 3.0, 0.6, 0.8, SL_COL_REDDISH_BROWN, SL_KIND_STUDDED_BRICK)
+    // Secondary lower wooden crossbar (8.4..8.8)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 0.0, 8.4, 0.0, 4.0, SL_PLATE_H, 0.6, SL_COL_DARK_WOOD, SL_KIND_STUDDED_BRICK)
+    // Diagonal metal/wood strut braces under the top crossbar (9.0..10.0)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -1.1, 9.0, 0.0, 1.0, 1.0, 0.5, SL_COL_DARK_GREY, SL_KIND_SLOPE_NX)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 1.1, 9.0, 0.0, 1.0, 1.0, 0.5, SL_COL_DARK_GREY, SL_KIND_SLOPE_PX)
+    // 4 white ceramic insulator studs atop the crossbar (10.6..11.2)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -2.6, 10.6, 0.0, 0.5, 0.6, 0.5, SL_COL_INSULATOR_WHITE, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -1.2, 10.6, 0.0, 0.5, 0.6, 0.5, SL_COL_INSULATOR_WHITE, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 1.2, 10.6, 0.0, 0.5, 0.6, 0.5, SL_COL_INSULATOR_WHITE, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 2.6, 10.6, 0.0, 0.5, 0.6, 0.5, SL_COL_INSULATOR_WHITE, SL_KIND_ROUND_COL)
+    // Pole-mounted grey transformer drum (7.2..8.4)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 0.0, 7.2, 1.1, 1.1, SL_BRICK_H, 1.1, SL_COL_DARK_GREY, SL_KIND_ROUND_COL)
+    c
+}
+
+@budget(max_heap_allocs: 0)
+pub fn sl_emit_utility_pole_impl(wx: f64, ground_y: f64, wz: f64, yaw: f64, mut out: [f64]) -> u32 {
+    let lim: u32 = sl_buf_cap_bricks(out)
+    sl_emit_utility_pole_into(wx, ground_y, wz, yaw, mut out, 0u32, lim)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_food_truck_into(
+    wx: f64,
+    ground_y: f64,
+    wz: f64,
+    yaw: f64,
+    variant: u32,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    if !std.f64.is_finite(wx) || !std.f64.is_finite(ground_y) || !std.f64.is_finite(wz) || !std.f64.is_finite(yaw) {
+        return cursor
+    }
+    let q: u32 = sl_yaw_quad(yaw)
+    let c: u32 = cursor
+    let is_coffee: bool = (variant & 1u32) != 0u32
+    let awning_col: u32 = if is_coffee { SL_COL_YELLOW } else { SL_COL_AWNING_GREEN }
+    let trim_col: u32 = if is_coffee { SL_COL_ORANGE } else { SL_COL_TEAL }
+    let sign_body_col: u32 = if is_coffee { SL_COL_AWNING_GREEN } else { SL_COL_KEBAB_BROWN }
+    let sign_top_col: u32 = if is_coffee { SL_COL_WHITE } else { SL_COL_SILVER }
+
+    // 4 rubber wheels (`kind = 10`, 0.0..1.2)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -2.0, 0.0, -1.6, 1.2, SL_BRICK_H, 0.6, SL_COL_BLACK, SL_KIND_WHEEL)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -2.0, 0.0, 1.6, 1.2, SL_BRICK_H, 0.6, SL_COL_BLACK, SL_KIND_WHEEL)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 2.0, 0.0, -1.6, 1.2, SL_BRICK_H, 0.6, SL_COL_BLACK, SL_KIND_WHEEL)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 2.0, 0.0, 1.6, 1.2, SL_BRICK_H, 0.6, SL_COL_BLACK, SL_KIND_WHEEL)
+
+    // Dark-grey chassis frame (0.2..0.6) + curb-side color trim strip (0.6..1.0)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -1.5, 0.2, 0.0, 4.0, SL_PLATE_H, 2.6, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 2.0, 0.2, 0.0, 3.0, SL_PLATE_H, 2.6, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -1.0, 0.6, -1.35, 4.0, SL_PLATE_H, 0.3, trim_col, SL_KIND_SMOOTH_TILE)
+
+    // White van lower body + sloped front hood (0.6..1.8)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -1.5, 0.6, 0.0, 4.0, SL_BRICK_H, 2.4, SL_COL_WHITE, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 1.75, 0.6, 0.0, 2.5, SL_BRICK_H, 2.4, SL_COL_WHITE, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 3.5, 0.6, 0.0, 1.0, 0.8, 2.4, SL_COL_WHITE, SL_KIND_SLOPE_PX)
+
+    // Upper van body, serving counter window, ledge & cab windshield (1.6..3.0)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -1.5, 1.8, 0.6, 4.0, SL_BRICK_H, 1.2, SL_COL_WHITE, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -1.5, 1.8, -0.3, 3.6, SL_BRICK_H, 0.6, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -1.5, 2.0, -1.0, 3.2, 1.0, 0.4, SL_COL_GLASS, SL_KIND_GLASS)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -1.5, 1.6, -1.5, 3.6, SL_PLATE_H, 0.6, trim_col, SL_KIND_SMOOTH_TILE)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 1.0, 1.8, 0.0, 1.0, SL_BRICK_H, 2.4, SL_COL_WHITE, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 2.25, 1.8, 0.0, 1.5, SL_BRICK_H, 2.4, SL_COL_GLASS, SL_KIND_GLASS)
+
+    // Smooth white roof tiles (3.0..3.4)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -1.5, 3.0, 0.0, 4.0, SL_PLATE_H, 2.6, SL_COL_WHITE, SL_KIND_SMOOTH_TILE)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 1.75, 3.0, 0.0, 2.5, SL_PLATE_H, 2.6, SL_COL_WHITE, SL_KIND_SMOOTH_TILE)
+
+    // Iconic green-and-white / yellow-and-white striped sloped awning over serving counter (2.8..3.6)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -3.0, 2.8, -2.1, 1.0, 0.8, 1.6, awning_col, SL_KIND_SLOPE_NZ)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -2.0, 2.8, -2.1, 1.0, 0.8, 1.6, SL_COL_WHITE, SL_KIND_SLOPE_NZ)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -1.0, 2.8, -2.1, 1.0, 0.8, 1.6, awning_col, SL_KIND_SLOPE_NZ)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 0.0, 2.8, -2.1, 1.0, 0.8, 1.6, SL_COL_WHITE, SL_KIND_SLOPE_NZ)
+
+    // Rooftop menu signboard + giant rotating kebab / coffee-cup brick sign (3.4..5.8)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -0.3, 3.4, -0.7, 2.0, 1.0, 0.4, SL_COL_YELLOW, SL_KIND_SMOOTH_TILE)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -2.0, 3.4, 0.2, 1.4, 0.8, 1.4, SL_COL_LIGHT_GREY, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -2.0, 4.2, 0.2, 1.6, SL_BRICK_H, 1.6, sign_body_col, SL_KIND_ROUND_COL)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -2.0, 5.4, 0.2, 1.0, SL_PLATE_H, 1.0, sign_top_col, SL_KIND_ROUND_COL)
+
+    // Headlights & taillights (`kind = 11`)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 4.15, 0.8, -0.8, 0.3, SL_PLATE_H, 0.5, SL_COL_LAMP_WHITE, SL_KIND_LIGHT_STUD)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 4.15, 0.8, 0.8, 0.3, SL_PLATE_H, 0.5, SL_COL_LAMP_WHITE, SL_KIND_LIGHT_STUD)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -3.65, 0.8, -0.8, 0.3, SL_PLATE_H, 0.5, SL_COL_RED_GLOW, SL_KIND_LIGHT_STUD)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -3.65, 0.8, 0.8, 0.3, SL_PLATE_H, 0.5, SL_COL_RED_GLOW, SL_KIND_LIGHT_STUD)
+
+    // Side reddish-brown supply crate beside the rear wheel (0.0..1.5)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -3.4, 0.0, -2.5, 1.6, 0.9, 1.4, SL_COL_REDDISH_BROWN, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -3.4, 0.9, -2.5, 1.4, 0.6, 1.2, SL_COL_DARK_WOOD, SL_KIND_SLOPE_PX)
+    c
+}
+
+@budget(max_heap_allocs: 0)
+pub fn sl_emit_food_truck_impl(wx: f64, ground_y: f64, wz: f64, yaw: f64, variant: u32, mut out: [f64]) -> u32 {
+    let lim: u32 = sl_buf_cap_bricks(out)
+    sl_emit_food_truck_into(wx, ground_y, wz, yaw, variant, mut out, 0u32, lim)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_monorail_bay_into(
+    wx: f64,
+    ground_y: f64,
+    wz: f64,
+    yaw: f64,
+    with_train: u32,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    if !std.f64.is_finite(wx) || !std.f64.is_finite(ground_y) || !std.f64.is_finite(wz) || !std.f64.is_finite(yaw) {
+        return cursor
+    }
+    let q: u32 = sl_yaw_quad(yaw)
+    let c: u32 = cursor
+
+    // Elevated light-grey monorail support pillar (0.0..9.6)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 0.0, 0.0, 0.0, 4.0, 0.8, 4.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 0.0, 0.8, 0.0, 3.0, SL_BRICK_H, 3.0, SL_COL_MONORAIL_RAIL, SL_KIND_STUDDED_BRICK)
+    for col_i in 0u32..6u32 {
+        let cy_bot: f64 = 2.0 + col_i.to_f64() * SL_BRICK_H
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 0.0, cy_bot, 0.0, 2.0, SL_BRICK_H, 2.0, SL_COL_MONORAIL_RAIL, SL_KIND_STUDDED_BRICK)
+    }
+    // Stepped truss corbels + flared capital (8.0..9.6)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -2.0, 8.0, 0.0, 2.0, SL_BRICK_H, 1.8, SL_COL_MONORAIL_RAIL, SL_KIND_SLOPE_NX)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 2.0, 8.0, 0.0, 2.0, SL_BRICK_H, 1.8, SL_COL_MONORAIL_RAIL, SL_KIND_SLOPE_PX)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 0.0, 9.2, 0.0, 4.0, SL_PLATE_H, 2.8, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+
+    // 16-stud stepped truss viaduct girder beam & guideway rail (9.6..10.8)
+    for bi in 0u32..4u32 {
+        let bx: f64 = -6.0 + bi.to_f64() * 4.0
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, bx, 9.6, 0.0, 4.0, 0.8, 2.4, SL_COL_MONORAIL_RAIL, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, bx, 10.4, 0.0, 4.0, SL_PLATE_H, 1.2, SL_COL_DARK_GREY, SL_KIND_SMOOTH_TILE)
+    }
+    // Blue viaduct side accent rails (9.8..10.2)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -2.0, 9.8, -1.35, 4.0, SL_PLATE_H, 0.3, SL_COL_MONORAIL_BLUE, SL_KIND_SMOOTH_TILE)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 2.0, 9.8, -1.35, 4.0, SL_PLATE_H, 0.3, SL_COL_MONORAIL_BLUE, SL_KIND_SMOOTH_TILE)
+
+    if with_train != 0u32 {
+        // Sleek Blue-and-White Bricksburg Monorail Car riding on top (10.8..14.4)
+        // Lower blue chassis skirt (10.8..11.6)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -4.0, 10.8, 0.0, 4.0, 0.8, 2.8, SL_COL_MONORAIL_BLUE, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 0.0, 10.8, 0.0, 4.0, 0.8, 2.8, SL_COL_MONORAIL_BLUE, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 4.0, 10.8, 0.0, 4.0, 0.8, 2.8, SL_COL_MONORAIL_BLUE, SL_KIND_STUDDED_BRICK)
+        // Front & rear blue nose bumpers + aerodynamic white nose slopes
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 6.6, 10.8, 0.0, 1.2, SL_PLATE_H, 2.6, SL_COL_MONORAIL_BLUE, SL_KIND_SMOOTH_TILE)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -6.6, 10.8, 0.0, 1.2, SL_PLATE_H, 2.6, SL_COL_MONORAIL_BLUE, SL_KIND_SMOOTH_TILE)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 6.6, 11.2, 0.0, 1.2, SL_BRICK_H, 2.6, SL_COL_WHITE, SL_KIND_SLOPE_PX)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -6.6, 11.2, 0.0, 1.2, SL_BRICK_H, 2.6, SL_COL_WHITE, SL_KIND_SLOPE_NX)
+        // White structural end & center door pillars (11.6..12.8)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -5.4, 11.6, 0.0, 1.2, SL_BRICK_H, 2.6, SL_COL_WHITE, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 0.0, 11.6, 0.0, 1.2, SL_BRICK_H, 2.6, SL_COL_WHITE, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 5.4, 11.6, 0.0, 1.2, SL_BRICK_H, 2.6, SL_COL_WHITE, SL_KIND_STUDDED_BRICK)
+        // Panoramic tinted glass side windows + front/rear cab windshields (11.6..13.6)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -2.7, 11.6, -1.15, 4.0, SL_BRICK_H, 0.3, SL_COL_GLASS, SL_KIND_GLASS)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 2.7, 11.6, -1.15, 4.0, SL_BRICK_H, 0.3, SL_COL_GLASS, SL_KIND_GLASS)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -2.7, 11.6, 1.15, 4.0, SL_BRICK_H, 0.3, SL_COL_GLASS, SL_KIND_GLASS)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 2.7, 11.6, 1.15, 4.0, SL_BRICK_H, 0.3, SL_COL_GLASS, SL_KIND_GLASS)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 6.2, 12.4, 0.0, 0.4, SL_BRICK_H, 2.2, SL_COL_GLASS, SL_KIND_GLASS)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -6.2, 12.4, 0.0, 0.4, SL_BRICK_H, 2.2, SL_COL_GLASS, SL_KIND_GLASS)
+        // Upper white body frieze (12.8..13.6)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -4.0, 12.8, 0.0, 4.0, 0.8, 2.6, SL_COL_WHITE, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 0.0, 12.8, 0.0, 4.0, 0.8, 2.6, SL_COL_WHITE, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 4.0, 12.8, 0.0, 4.0, 0.8, 2.6, SL_COL_WHITE, SL_KIND_STUDDED_BRICK)
+        // Sleek blue roof crown + central HVAC pod (13.6..14.4)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -4.0, 13.6, 0.0, 4.0, SL_PLATE_H, 2.2, SL_COL_MONORAIL_BLUE, SL_KIND_SMOOTH_TILE)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 0.0, 13.6, 0.0, 4.0, SL_PLATE_H, 2.2, SL_COL_MONORAIL_BLUE, SL_KIND_SMOOTH_TILE)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 4.0, 13.6, 0.0, 4.0, SL_PLATE_H, 2.2, SL_COL_MONORAIL_BLUE, SL_KIND_SMOOTH_TILE)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 0.0, 14.0, 0.0, 2.4, SL_PLATE_H, 1.4, SL_COL_LIGHT_GREY, SL_KIND_SMOOTH_TILE)
+        // Front headlights & rear red tail markers (`kind = 11`)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 7.35, 11.2, -0.8, 0.3, SL_PLATE_H, 0.5, SL_COL_LAMP_WHITE, SL_KIND_LIGHT_STUD)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, 7.35, 11.2, 0.8, 0.3, SL_PLATE_H, 0.5, SL_COL_LAMP_WHITE, SL_KIND_LIGHT_STUD)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -7.35, 11.2, -0.8, 0.3, SL_PLATE_H, 0.5, SL_COL_RED_GLOW, SL_KIND_LIGHT_STUD)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -7.35, 11.2, 0.8, 0.3, SL_PLATE_H, 0.5, SL_COL_RED_GLOW, SL_KIND_LIGHT_STUD)
+    }
+    c
+}
+
+@budget(max_heap_allocs: 0)
+pub fn sl_emit_monorail_bay_impl(wx: f64, ground_y: f64, wz: f64, yaw: f64, with_train: u32, mut out: [f64]) -> u32 {
+    let lim: u32 = sl_buf_cap_bricks(out)
+    sl_emit_monorail_bay_into(wx, ground_y, wz, yaw, with_train, mut out, 0u32, lim)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sl_emit_billboard_gantry_into(
+    wx: f64,
+    ground_y: f64,
+    wz: f64,
+    yaw: f64,
+    span_studs: f64,
+    mut out: [f64],
+    cursor: u32,
+    limit: u32,
+) -> u32 {
+    if !std.f64.is_finite(wx) || !std.f64.is_finite(ground_y) || !std.f64.is_finite(wz) || !std.f64.is_finite(yaw) || !std.f64.is_finite(span_studs) {
+        return cursor
+    }
+    if span_studs <= 0.0 {
+        return cursor
+    }
+    let span: f64 = if span_studs < 8.0 { 8.0 } else if span_studs > 24.0 { 24.0 } else { span_studs }
+    let half_span: f64 = span * 0.5
+    let segs: u32 = 2u32
+    if span > 8.0 { segs = 3u32 }
+    if span > 12.0 { segs = 4u32 }
+    if span > 16.0 { segs = 5u32 }
+    if span > 20.0 { segs = 6u32 }
+    let seg_w: f64 = span / segs.to_f64()
+
+    let q: u32 = sl_yaw_quad(yaw)
+    let c: u32 = cursor
+
+    // Twin steel gantry support towers at -half_span and +half_span (0.0..7.6)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -half_span, 0.0, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, half_span, 0.0, 0.0, 2.0, SL_PLATE_H, 2.0, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+    for ti in 0u32..6u32 {
+        let ty: f64 = 0.4 + ti.to_f64() * SL_BRICK_H
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, -half_span, ty, 0.0, 1.2, SL_BRICK_H, 1.2, SL_COL_LIGHT_GREY, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, half_span, ty, 0.0, 1.2, SL_BRICK_H, 1.2, SL_COL_LIGHT_GREY, SL_KIND_STUDDED_BRICK)
+    }
+
+    // Overhead truss girder + vibrant yellow/red/blue Bricksburg mosaic banner (7.6..9.6)
+    for si in 0u32..segs {
+        let sx_c: f64 = -half_span + (si.to_f64() + 0.5) * seg_w
+        let low_col: u32 = if si == 0u32 { SL_COL_RED } else if si + 1u32 == segs { SL_COL_BLUE } else { SL_COL_YELLOW }
+        let hi_col: u32 = if si == 0u32 { SL_COL_RED } else if si + 1u32 == segs { SL_COL_WHITE } else if (si & 1u32) == 0u32 { SL_COL_YELLOW } else { SL_COL_AMBER_GLOW }
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, sx_c, 7.6, 0.0, seg_w, SL_PLATE_H, 1.2, SL_COL_DARK_GREY, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, sx_c, 8.0, 0.0, seg_w, 0.8, 1.0, low_col, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, sx_c, 8.8, 0.0, seg_w, 0.8, 1.0, hi_col, SL_KIND_SMOOTH_TILE)
+    }
+
+    // 3 hanging glowing red/green traffic signal heads underneath the gantry (6.4..7.6)
+    let sig_off: f64 = half_span * 0.55
+    for hi in 0u32..3u32 {
+        let hx: f64 = if hi == 0u32 { -sig_off } else if hi == 1u32 { 0.0 } else { sig_off }
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, hx, 6.4, 0.0, 1.2, SL_BRICK_H, 0.8, SL_COL_BLACK, SL_KIND_STUDDED_BRICK)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, hx, 7.0, -0.55, 0.8, SL_PLATE_H, 0.3, SL_COL_RED_GLOW, SL_KIND_LIGHT_STUD)
+        c = sl_push_local(mut out, c, limit, wx, ground_y, wz, q, hx, 6.5, -0.55, 0.8, SL_PLATE_H, 0.3, SL_COL_GREEN_LIT, SL_KIND_LIGHT_STUD)
+    }
+    c
+}
+
+@budget(max_heap_allocs: 0)
+pub fn sl_emit_billboard_gantry_impl(
+    wx: f64,
+    ground_y: f64,
+    wz: f64,
+    yaw: f64,
+    span_studs: f64,
+    mut out: [f64],
+) -> u32 {
+    let lim: u32 = sl_buf_cap_bricks(out)
+    sl_emit_billboard_gantry_into(wx, ground_y, wz, yaw, span_studs, mut out, 0u32, lim)
+}
+
+// ----------------------------------------------------------------------------
+// 10. Generator 6: Full 48x48 City Street/Plaza/Canal Prop Cluster
+// ----------------------------------------------------------------------------
+// Deterministically populates a 48x48 block centered at `(block_cx, block_cz)`
+// on `ground_y` with corner streetlamps (snow lamps in Alpine), intersection
+// traffic light, park benches + planters, fire hydrant, mailbox, phone booth,
+// city-themed signature props (cafe awnings / Venetian umbrellas / cargo crates /
+// runway beacons / snow features / market stalls), parked 1:1 LEGO car, and
+// sidewalk tiles — strictly bounded by `max_bricks` and 1:1 LEGO invariants.
+
+@budget(max_heap_allocs: 0)
+pub fn sl_emit_city_prop_cluster_impl(
+    block_cx: f64,
+    ground_y: f64,
+    block_cz: f64,
+    city_id: u32,
+    seed: u32,
+    max_bricks: u32,
+    mut out: [f64],
+) -> u32 {
+    if !std.f64.is_finite(block_cx) || !std.f64.is_finite(ground_y) || !std.f64.is_finite(block_cz) {
+        return 0u32
+    }
+    let cap: u32 = sl_buf_cap_bricks(out)
+    let lim: u32 = sl_min_u32(max_bricks, cap)
+    if lim == 0u32 {
+        return 0u32
+    }
+
+    let c: u32 = 0u32
+    let cid: u32 = city_id % 6u32
+    let h0: u32 = sl_hash_u32(seed ^ sl_hash_u32(cid + 1u32))
+    let is_alpine: bool = cid == SL_CITY_ALPINE
+
+    // 1) Four ornate corner streetlamps around the 48x48 block perimeter (+/-20 studs)
+    c = sl_emit_streetlamp_into(block_cx - 20.0, ground_y, block_cz - 20.0, 0.0, is_alpine, mut out, c, lim)
+    c = sl_emit_streetlamp_into(block_cx + 20.0, ground_y, block_cz - 20.0, SL_HALF_PI, is_alpine, mut out, c, lim)
+    c = sl_emit_streetlamp_into(block_cx + 20.0, ground_y, block_cz + 20.0, SL_HALF_PI * 2.0, is_alpine, mut out, c, lim)
+    c = sl_emit_streetlamp_into(block_cx - 20.0, ground_y, block_cz + 20.0, SL_HALF_PI * 3.0, is_alpine, mut out, c, lim)
+
+    // 2) Corner intersection traffic light with deterministic phase
+    let sig_yaw: f64 = ((h0 & 3u32).to_f64()) * SL_HALF_PI
+    let sig_phase: u32 = (h0 >> 2u32) % 3u32
+    c = sl_emit_traffic_light_into(block_cx - 16.0, ground_y, block_cz + 15.0, sig_yaw, sig_phase, mut out, c, lim)
+
+    // 3) Park bench + lush flowerbed + silver-lid trash can along south plaza edge
+    c = sl_emit_park_bench_and_planter_into(block_cx - 4.0, ground_y, block_cz - 18.0, 0.0, seed ^ 0x11u32, mut out, c, lim)
+
+    // 4) Bricksburg street clutter: hydrant (0), mailbox (1), trash can + crate (3), green dumpster (4)
+    c = sl_emit_fire_hydrant_and_mailbox_into(block_cx + 17.0, ground_y, block_cz - 13.0, 0u32, mut out, c, lim)
+    c = sl_emit_fire_hydrant_and_mailbox_into(block_cx - 17.0, ground_y, block_cz - 11.0, 1u32, mut out, c, lim)
+    c = sl_emit_fire_hydrant_and_mailbox_into(block_cx + 16.0, ground_y, block_cz + 12.0, 3u32, mut out, c, lim)
+    c = sl_emit_fire_hydrant_and_mailbox_into(block_cx + 16.0, ground_y, block_cz - 2.0, 4u32, mut out, c, lim)
+
+    // 5) Tall reddish-brown LEGO telephone/utility pole along the west curb
+    c = sl_emit_utility_pole_into(block_cx - 18.0, ground_y, block_cz + 3.0, SL_HALF_PI, mut out, c, lim)
+
+    // 6) City-specific signature street-life props + Bricksburg food trucks & traffic gantries
+    let ft_var: u32 = h0 & 1u32
+    if cid == SL_CITY_METROPOLIS {
+        let sc_a: u32 = if (h0 & 4u32) == 0u32 { SL_COL_RED } else { SL_COL_BLUE }
+        c = sl_emit_cafe_awning_into(block_cx + 8.0, ground_y, block_cz + 5.0, SL_HALF_PI * 2.0, sc_a, mut out, c, lim)
+        c = sl_emit_food_truck_into(block_cx - 8.0, ground_y, block_cz + 8.0, 0.0, ft_var, mut out, c, lim)
+        c = sl_emit_billboard_gantry_into(block_cx, ground_y, block_cz - 9.0, 0.0, 12.0, mut out, c, lim)
+    } else if cid == SL_CITY_VITRUVIAN {
+        let vc_a: u32 = SL_COL_TERRACOTTA
+        let vc_b: u32 = if (h0 & 4u32) == 0u32 { SL_COL_TEAL } else { SL_COL_RED }
+        c = sl_emit_venetian_umbrella_into(block_cx + 8.0, ground_y, block_cz + 4.0, 0.0, vc_a, mut out, c, lim)
+        c = sl_emit_venetian_umbrella_into(block_cx + 8.0, ground_y, block_cz - 4.0, SL_HALF_PI * 2.0, vc_b, mut out, c, lim)
+        c = sl_emit_food_truck_into(block_cx - 8.0, ground_y, block_cz + 8.0, 0.0, 1u32, mut out, c, lim)
+    } else if cid == SL_CITY_HARBOR {
+        let cc_a: u32 = if (h0 & 4u32) == 0u32 { SL_COL_RED } else { SL_COL_BLUE }
+        let cc_b: u32 = if (h0 & 8u32) == 0u32 { SL_COL_YELLOW } else { SL_COL_TEAL }
+        c = sl_emit_harbor_crates_into(block_cx + 8.0, ground_y, block_cz + 5.0, 0.0, cc_a, mut out, c, lim)
+        c = sl_emit_harbor_crates_into(block_cx - 8.0, ground_y, block_cz - 2.0, SL_HALF_PI, cc_b, mut out, c, lim)
+        c = sl_emit_food_truck_into(block_cx - 8.0, ground_y, block_cz + 8.0, 0.0, 0u32, mut out, c, lim)
+        c = sl_emit_billboard_gantry_into(block_cx, ground_y, block_cz - 9.0, 0.0, 12.0, mut out, c, lim)
+    } else if cid == SL_CITY_SPACEPORT {
+        c = sl_emit_runway_beacon_into(block_cx + 9.0, ground_y, block_cz + 5.0, 0.0, seed ^ 0x33u32, mut out, c, lim)
+        c = sl_emit_runway_beacon_into(block_cx - 9.0, ground_y, block_cz - 3.0, SL_HALF_PI * 2.0, seed ^ 0x44u32, mut out, c, lim)
+        c = sl_emit_billboard_gantry_into(block_cx, ground_y, block_cz - 9.0, 0.0, 12.0, mut out, c, lim)
+    } else if cid == SL_CITY_ALPINE {
+        c = sl_emit_alpine_snow_feature_into(block_cx + 8.0, ground_y, block_cz + 5.0, 0.0, mut out, c, lim)
+        c = sl_emit_alpine_snow_feature_into(block_cx - 8.0, ground_y, block_cz - 2.0, SL_HALF_PI * 2.0, mut out, c, lim)
+        c = sl_emit_food_truck_into(block_cx - 8.0, ground_y, block_cz + 8.0, 0.0, 1u32, mut out, c, lim)
+        c = sl_emit_billboard_gantry_into(block_cx, ground_y, block_cz - 9.0, 0.0, 12.0, mut out, c, lim)
+    } else {
+        c = sl_emit_market_stall_into(block_cx + 8.0, ground_y, block_cz + 5.0, 0.0, seed ^ 0x55u32, mut out, c, lim)
+        c = sl_emit_market_stall_into(block_cx - 8.0, ground_y, block_cz - 2.0, SL_HALF_PI * 2.0, seed ^ 0x66u32, mut out, c, lim)
+        c = sl_emit_food_truck_into(block_cx - 8.0, ground_y, block_cz + 8.0, 0.0, ft_var, mut out, c, lim)
+    }
+
+    // 7) Classic 1:1 LEGO parked street vehicle in the north curbside lane
+    let car_yaw: f64 = if (h0 & 16u32) == 0u32 { 0.0 } else { SL_HALF_PI * 2.0 }
+    c = sl_emit_parked_car_into(block_cx + 2.0, ground_y, block_cz + 14.0, car_yaw, seed ^ 0x77u32, mut out, c, lim)
+
+    // 8) Crisp sidewalk / roadway tile strip along the south curb of the block
+    let strip_is_road: u32 = if cid == SL_CITY_SPACEPORT || cid == SL_CITY_HARBOR { 1u32 } else { 0u32 }
+    c = sl_emit_sidewalk_block_into(block_cx - 8.0, ground_y, block_cz - 15.0, 4u32, 2u32, strip_is_road, mut out, c, lim)
+
+    c
+}
+
+// ----------------------------------------------------------------------------
+// 11. Generator 7: Fail-Closed 1:1 LEGO Dimension & Finiteness Verifier
+// ----------------------------------------------------------------------------
+// Returns `1u32` iff `bricks` holds at least `count * 8` entries, every float
+// is finite, and every brick satisfies `0 < sx <= 4.01`, `0 < sz <= 4.01`,
+// `0 < sy <= 1.25`, `0 <= rgb <= 0xFFFFFF`, and `0 <= kind <= 11`.
+
+@budget(max_heap_allocs: 0)
+pub fn sl_verify_bounds_impl(bricks: [f64], count: u32) -> u32 {
+    let needed: u64 = count.to_u64() * SL_STRIDE
+    if needed > bricks.len() {
+        return 0u32
+    }
+    for i in 0u32..count {
+        let base: u64 = i.to_u64() * SL_STRIDE
+        for k in 0u64..SL_STRIDE {
+            if !std.f64.is_finite(bricks[base + k]) {
+                return 0u32
+            }
+        }
+        let sx: f64 = bricks[base + 3u64]
+        let sy: f64 = bricks[base + 4u64]
+        let sz: f64 = bricks[base + 5u64]
+        let rgb: f64 = bricks[base + 6u64]
+        let kind: f64 = bricks[base + 7u64]
+        if sx <= 0.0 || sx > SL_MAX_SX {
+            return 0u32
+        }
+        if sy <= 0.0 || sy > SL_MAX_SY {
+            return 0u32
+        }
+        if sz <= 0.0 || sz > SL_MAX_SZ {
+            return 0u32
+        }
+        if rgb < 0.0 || rgb > 16777215.0 {
+            return 0u32
+        }
+        if kind < 0.0 || kind > SL_KIND_LIGHT_STUD {
+            return 0u32
+        }
+    }
+    1u32
+}
+
+// ----------------------------------------------------------------------------
+// 12. Thin C-ABI `@export("eb_sl_*")` Wrappers (Never Called Internally)
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@export("eb_sl_emit_streetlamp")
+pub fn eb_sl_emit_streetlamp(x: f64, y: f64, z: f64, yaw: f64, mut out: [f64]) -> u32 {
+    sl_emit_streetlamp_impl(x, y, z, yaw, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_sl_emit_traffic_light")
+pub fn eb_sl_emit_traffic_light(x: f64, y: f64, z: f64, yaw: f64, phase: u32, mut out: [f64]) -> u32 {
+    sl_emit_traffic_light_impl(x, y, z, yaw, phase, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_sl_emit_park_bench_and_planter")
+pub fn eb_sl_emit_park_bench_and_planter(
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f64,
+    seed: u32,
+    mut out: [f64],
+) -> u32 {
+    sl_emit_park_bench_and_planter_impl(x, y, z, yaw, seed, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_sl_emit_fire_hydrant_and_mailbox")
+pub fn eb_sl_emit_fire_hydrant_and_mailbox(
+    x: f64,
+    y: f64,
+    z: f64,
+    kind: u32,
+    mut out: [f64],
+) -> u32 {
+    sl_emit_fire_hydrant_and_mailbox_impl(x, y, z, kind, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_sl_emit_sidewalk_block")
+pub fn eb_sl_emit_sidewalk_block(
+    x0: f64,
+    y: f64,
+    z0: f64,
+    nx: u32,
+    nz: u32,
+    is_road: u32,
+    mut out: [f64],
+) -> u32 {
+    sl_emit_sidewalk_block_impl(x0, y, z0, nx, nz, is_road, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_sl_emit_city_prop_cluster")
+pub fn eb_sl_emit_city_prop_cluster(
+    block_cx: f64,
+    ground_y: f64,
+    block_cz: f64,
+    city_id: u32,
+    seed: u32,
+    max_bricks: u32,
+    mut out: [f64],
+) -> u32 {
+    sl_emit_city_prop_cluster_impl(block_cx, ground_y, block_cz, city_id, seed, max_bricks, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_sl_verify_bounds")
+pub fn eb_sl_verify_bounds(bricks: [f64], count: u32) -> u32 {
+    sl_verify_bounds_impl(bricks, count)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_sl_emit_parked_car")
+pub fn eb_sl_emit_parked_car(x: f64, y: f64, z: f64, yaw: f64, seed: u32, mut out: [f64]) -> u32 {
+    sl_emit_parked_car_impl(x, y, z, yaw, seed, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_sl_emit_streetlamp_twin")
+pub fn eb_sl_emit_streetlamp_twin(x: f64, y: f64, z: f64, yaw: f64, mut out: [f64]) -> u32 {
+    sl_emit_streetlamp_twin_impl(x, y, z, yaw, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_sl_emit_utility_pole")
+pub fn eb_sl_emit_utility_pole(wx: f64, ground_y: f64, wz: f64, yaw: f64, mut out: [f64]) -> u32 {
+    sl_emit_utility_pole_impl(wx, ground_y, wz, yaw, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_sl_emit_food_truck")
+pub fn eb_sl_emit_food_truck(wx: f64, ground_y: f64, wz: f64, yaw: f64, variant: u32, mut out: [f64]) -> u32 {
+    sl_emit_food_truck_impl(wx, ground_y, wz, yaw, variant, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_sl_emit_monorail_bay")
+pub fn eb_sl_emit_monorail_bay(wx: f64, ground_y: f64, wz: f64, yaw: f64, with_train: u32, mut out: [f64]) -> u32 {
+    sl_emit_monorail_bay_impl(wx, ground_y, wz, yaw, with_train, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+@export("eb_sl_emit_billboard_gantry")
+pub fn eb_sl_emit_billboard_gantry(
+    wx: f64,
+    ground_y: f64,
+    wz: f64,
+    yaw: f64,
+    span_studs: f64,
+    mut out: [f64],
+) -> u32 {
+    sl_emit_billboard_gantry_impl(wx, ground_y, wz, yaw, span_studs, mut out)
+}
+
+// ----------------------------------------------------------------------------
+// 13. Pure-Blood Verification Test Suite (14 Tests, VM & Native Release)
+// ----------------------------------------------------------------------------
+
+test "sl streetlamp emits ornate Bricksburg cream lamp and twin-arm variant with glowing globes" {
+    let buf0: [f64; 128] = [0.0; 128]
+    let buf90: [f64; 128] = [0.0; 128]
+    let buft: [f64; 128] = [0.0; 128]
+    let n0: u32 = sl_emit_streetlamp_impl(10.0, 44.0, 20.0, 0.0, mut buf0)
+    let n90: u32 = sl_emit_streetlamp_impl(10.0, 44.0, 20.0, SL_HALF_PI, mut buf90)
+    let nt: u32 = sl_emit_streetlamp_twin_impl(10.0, 44.0, 20.0, 0.0, mut buft)
+    assert n0 == 11u32
+    assert n90 == 11u32
+    assert nt == 14u32
+    assert sl_verify_bounds_impl(buf0, n0) == 1u32
+    assert sl_verify_bounds_impl(buf90, n90) == 1u32
+    assert sl_verify_bounds_impl(buft, nt) == 1u32
+
+    // Base plate rests flush at y = 44.0 (center 44.2, sy = 0.4)
+    assert std.f64.abs(buf0[1] - 44.2) < 1.0e-9
+    assert std.f64.abs(buf0[4] - 0.4) < 1.0e-9
+    // Fluted warm-tan pedestal at index 1
+    assert buf0[1u64 * 8u64 + 6u64] == sl_rgb(SL_COL_WARM_TAN)
+    // Lamp globe (index 7) has kind = 11 (light_stud) and overhangs +X at yaw=0, +Z at yaw=PI/2
+    assert buf0[7u64 * 8u64 + 7u64] == SL_KIND_LIGHT_STUD
+    assert buf0[7u64 * 8u64] > 10.5
+    assert std.f64.abs(buf90[7u64 * 8u64] - 10.0) < 1.0e-9
+    assert buf90[7u64 * 8u64 + 2u64] > 20.5
+
+    // Twin-arm dark-iron variant emits 2 glowing globes
+    let twin_lights: u32 = 0u32
+    for i in 0u32..nt {
+        if buft[i.to_u64() * 8u64 + 7u64] == SL_KIND_LIGHT_STUD {
+            twin_lights += 1u32
+        }
+    }
+    assert twin_lights == 2u32
+}
+
+test "sl traffic light toggles active lit red, amber and green 1x1 light studs by phase" {
+    let b0: [f64; 160] = [0.0; 160]
+    let b1: [f64; 160] = [0.0; 160]
+    let b2: [f64; 160] = [0.0; 160]
+    let n0: u32 = sl_emit_traffic_light_impl(0.0, 40.0, 0.0, 0.0, 0u32, mut b0)
+    let n1: u32 = sl_emit_traffic_light_impl(0.0, 40.0, 0.0, 0.0, 1u32, mut b1)
+    let n2: u32 = sl_emit_traffic_light_impl(0.0, 40.0, 0.0, 0.0, 2u32, mut b2)
+    assert n0 == 14u32 && n1 == 14u32 && n2 == 14u32
+    assert sl_verify_bounds_impl(b0, n0) == 1u32
+    assert sl_verify_bounds_impl(b1, n1) == 1u32
+    assert sl_verify_bounds_impl(b2, n2) == 1u32
+
+    // Indices 11, 12, 13 are red, amber, green light studs
+    assert b0[11u64 * 8u64 + 7u64] == SL_KIND_LIGHT_STUD
+    assert b0[12u64 * 8u64 + 7u64] == SL_KIND_LIGHT_STUD
+    assert b0[13u64 * 8u64 + 7u64] == SL_KIND_LIGHT_STUD
+    // Phase 0 lights red, phase 1 lights amber, phase 2 lights green
+    assert b0[11u64 * 8u64 + 6u64] == sl_rgb(SL_COL_RED_GLOW)
+    assert b1[11u64 * 8u64 + 6u64] == sl_rgb(SL_COL_DARK_RED)
+    assert b1[12u64 * 8u64 + 6u64] == sl_rgb(SL_COL_AMBER_GLOW)
+    assert b2[12u64 * 8u64 + 6u64] == sl_rgb(SL_COL_AMBER_DIM)
+    assert b2[13u64 * 8u64 + 6u64] == sl_rgb(SL_COL_GREEN_LIT)
+}
+
+test "sl park bench, lush flowerbed and silver-lid trash can emit 19 valid 1:1 bricks" {
+    let buf: [f64; 160] = [0.0; 160]
+    let n: u32 = sl_emit_park_bench_and_planter_impl(-20.0, 44.0, 12.0, SL_HALF_PI, 42u32, mut buf)
+    assert n == 19u32
+    assert sl_verify_bounds_impl(buf, n) == 1u32
+
+    let found_leaf: bool = false
+    let found_red: bool = false
+    let found_yellow: bool = false
+    let found_pink: bool = false
+    let found_silver: bool = false
+    for i in 0u32..n {
+        let base: u64 = i.to_u64() * 8u64
+        let rgb: f64 = buf[base + 6u64]
+        if buf[base + 7u64] == SL_KIND_LEAF_PLATE { found_leaf = true }
+        if rgb == sl_rgb(SL_COL_RED) { found_red = true }
+        if rgb == sl_rgb(SL_COL_YELLOW) { found_yellow = true }
+        if rgb == sl_rgb(SL_COL_PINK) { found_pink = true }
+        if rgb == sl_rgb(SL_COL_SILVER) { found_silver = true }
+    }
+    assert found_leaf && found_red && found_yellow && found_pink && found_silver
+}
+
+test "sl hydrant, mailbox, phone booth, round trash can with crate and green dumpster emit valid 1:1 props" {
+    let bh: [f64; 256] = [0.0; 256]
+    let bm: [f64; 256] = [0.0; 256]
+    let bt: [f64; 256] = [0.0; 256]
+    let bc: [f64; 256] = [0.0; 256]
+    let bd: [f64; 256] = [0.0; 256]
+    let nh: u32 = sl_emit_fire_hydrant_and_mailbox_impl(4.0, 42.0, 8.0, 0u32, mut bh)
+    let nm: u32 = sl_emit_fire_hydrant_and_mailbox_impl(4.0, 42.0, 8.0, 1u32, mut bm)
+    let nt: u32 = sl_emit_fire_hydrant_and_mailbox_impl(4.0, 42.0, 8.0, 2u32, mut bt)
+    let nc: u32 = sl_emit_fire_hydrant_and_mailbox_impl(4.0, 42.0, 8.0, 3u32, mut bc)
+    let nd: u32 = sl_emit_fire_hydrant_and_mailbox_impl(4.0, 42.0, 8.0, 4u32, mut bd)
+    assert nh == 6u32
+    assert nm == 6u32
+    assert nt == 18u32
+    assert nc == 9u32
+    assert nd == 8u32
+    assert sl_verify_bounds_impl(bh, nh) == 1u32
+    assert sl_verify_bounds_impl(bm, nm) == 1u32
+    assert sl_verify_bounds_impl(bt, nt) == 1u32
+    assert sl_verify_bounds_impl(bc, nc) == 1u32
+    assert sl_verify_bounds_impl(bd, nd) == 1u32
+
+    // Telephone booth contains glass panes (`kind = 6`), arch (`kind = 8`) and dome light (`kind = 11`)
+    let has_glass: bool = false
+    let has_arch: bool = false
+    let has_light: bool = false
+    for i in 0u32..nt {
+        let k: f64 = bt[i.to_u64() * 8u64 + 7u64]
+        if k == SL_KIND_GLASS { has_glass = true }
+        if k == SL_KIND_ARCH { has_arch = true }
+        if k == SL_KIND_LIGHT_STUD { has_light = true }
+    }
+    assert has_glass && has_arch && has_light
+
+    // Dumpster contains green dumpster body
+    let has_dumpster_green: bool = false
+    for i in 0u32..nd {
+        if bd[i.to_u64() * 8u64 + 6u64] == sl_rgb(SL_COL_DUMPSTER_GREEN) {
+            has_dumpster_green = true
+        }
+    }
+    assert has_dumpster_green
+}
+
+test "sl sidewalk and road tiling blocks emit crisp 2x4 plates, curb tiles and dashed road lanes" {
+    let road: [f64; 1024] = [0.0; 1024]
+    let walk: [f64; 1024] = [0.0; 1024]
+    let nr: u32 = sl_emit_sidewalk_block_impl(0.0, 44.0, 0.0, 6u32, 3u32, 1u32, mut road)
+    let nw: u32 = sl_emit_sidewalk_block_impl(0.0, 44.0, 0.0, 6u32, 3u32, 0u32, mut walk)
+    assert nr > 18u32
+    assert nw > 18u32
+    assert sl_verify_bounds_impl(road, nr) == 1u32
+    assert sl_verify_bounds_impl(walk, nw) == 1u32
+
+    // Every road tile is smooth (kind = 1) with sy = 0.4 and contains yellow/white lane markings
+    let has_lane_mark: bool = false
+    for i in 0u32..nr {
+        let base: u64 = i.to_u64() * 8u64
+        assert road[base + 4u64] == SL_PLATE_H
+        assert road[base + 7u64] == SL_KIND_SMOOTH_TILE
+        let rgb: f64 = road[base + 6u64]
+        if rgb == sl_rgb(SL_COL_YELLOW) || rgb == sl_rgb(SL_COL_WHITE) {
+            has_lane_mark = true
+        }
+    }
+    assert has_lane_mark
+
+    // Sidewalk mixes studded plates (kind = 0) and smooth curb tiles (kind = 1)
+    let has_studded: bool = false
+    let has_curb: bool = false
+    for i in 0u32..nw {
+        let base: u64 = i.to_u64() * 8u64
+        assert walk[base + 4u64] == SL_PLATE_H
+        let k: f64 = walk[base + 7u64]
+        if k == SL_KIND_STUDDED_BRICK { has_studded = true }
+        if k == SL_KIND_SMOOTH_TILE { has_curb = true }
+    }
+    assert has_studded && has_curb
+}
+
+test "sl all 6 city styles populate 48x48 prop clusters within bounds and produce distinct themes" {
+    let buf_a: [f64; 2400] = [0.0; 2400]
+    let buf_b: [f64; 2400] = [0.0; 2400]
+    let counts: [u32; 6] = [0u32; 6]
+
+    for cid in 0u32..6u32 {
+        let n: u32 = sl_emit_city_prop_cluster_impl(100.0, 44.0, -60.0, cid, 777u32, 260u32, mut buf_a)
+        assert n >= 140u32 && n <= 260u32
+        assert sl_verify_bounds_impl(buf_a, n) == 1u32
+        counts[cid.to_u64()] = n
+
+        // Every emitted brick stays cleanly within the 48x48 block footprint (+/-26 studs incl. overhang)
+        for i in 0u32..n {
+            let base: u64 = i.to_u64() * 8u64
+            assert std.f64.abs(buf_a[base] - 100.0) <= 26.0
+            assert std.f64.abs(buf_a[base + 2u64] + 60.0) <= 26.0
+            assert buf_a[base + 1u64] >= 44.0
+        }
+    }
+
+    // Verify Alpine (city 4) has snow lamps (more bricks than Metropolis 4x9 lamps)
+    assert counts[4] > counts[0]
+
+    // Verify adjacent city styles differ in their emitted brick streams
+    let n0: u32 = sl_emit_city_prop_cluster_impl(0.0, 44.0, 0.0, 0u32, 123u32, 260u32, mut buf_a)
+    let n1: u32 = sl_emit_city_prop_cluster_impl(0.0, 44.0, 0.0, 1u32, 123u32, 260u32, mut buf_b)
+    let diff: bool = n0 != n1
+    let min_n: u32 = sl_min_u32(n0, n1)
+    for i in 0u32..min_n {
+        let base: u64 = i.to_u64() * 8u64
+        if buf_a[base + 6u64] != buf_b[base + 6u64] || buf_a[base + 7u64] != buf_b[base + 7u64] {
+            diff = true
+        }
+    }
+    assert diff
+}
+
+test "sl parked 1:1 LEGO vehicle emits 15 bricks with 4 wheels, glass windshield and lights" {
+    let buf: [f64; 200] = [0.0; 200]
+    let n: u32 = sl_emit_parked_car_impl(12.0, 44.0, -8.0, SL_HALF_PI * 3.0, 99u32, mut buf)
+    assert n == 15u32
+    assert sl_verify_bounds_impl(buf, n) == 1u32
+
+    let wheels: u32 = 0u32
+    let lights: u32 = 0u32
+    let glass: u32 = 0u32
+    for i in 0u32..n {
+        let k: f64 = buf[i.to_u64() * 8u64 + 7u64]
+        if k == SL_KIND_WHEEL { wheels += 1u32 }
+        if k == SL_KIND_LIGHT_STUD { lights += 1u32 }
+        if k == SL_KIND_GLASS { glass += 1u32 }
+    }
+    assert wheels == 4u32 && lights == 4u32 && glass == 1u32
+}
+
+test "sl deterministic repeatability across repeated cluster and prop generations" {
+    let a: [f64; 2400] = [0.0; 2400]
+    let b: [f64; 2400] = [0.0; 2400]
+    for cid in 0u32..6u32 {
+        let na: u32 = sl_emit_city_prop_cluster_impl(-40.0, 44.0, 20.0, cid, 2026u32, 240u32, mut a)
+        let nb: u32 = sl_emit_city_prop_cluster_impl(-40.0, 44.0, 20.0, cid, 2026u32, 240u32, mut b)
+        assert na == nb
+        let total_f: u64 = na.to_u64() * SL_STRIDE
+        for i in 0u64..total_f {
+            assert a[i] == b[i]
+        }
+    }
+}
+
+test "sl max_bricks cap and small output buffer strictly bound output without overflow" {
+    let tiny: [f64; 40] = [0.0; 40]
+    let n_tiny: u32 = sl_emit_city_prop_cluster_impl(0.0, 40.0, 0.0, 0u32, 1u32, 500u32, mut tiny)
+    assert n_tiny == 5u32
+    assert sl_verify_bounds_impl(tiny, n_tiny) == 1u32
+
+    let big: [f64; 2400] = [0.0; 2400]
+    let n_capped: u32 = sl_emit_city_prop_cluster_impl(0.0, 40.0, 0.0, 5u32, 7u32, 37u32, mut big)
+    assert n_capped == 37u32
+    assert sl_verify_bounds_impl(big, n_capped) == 1u32
+}
+
+test "sl verify_bounds rejects stretched slabs, NaNs, Inf, negative sizes and short buffers" {
+    let valid: [f64; 16] = [
+        0.0, 1.0, 0.0, 4.0, 1.2, 4.0, 16777215.0, 0.0,
+        2.0, 2.0, 2.0, 1.0, 0.4, 1.0, 255.0, 11.0,
+    ]
+    assert sl_verify_bounds_impl(valid, 2u32) == 1u32
+    // Short buffer check
+    assert sl_verify_bounds_impl(valid, 3u32) == 0u32
+
+    // Stretched slab sx > 4.01 rejected
+    let bad_sx: [f64; 8] = [0.0, 1.0, 0.0, 4.5, 1.2, 2.0, 255.0, 0.0]
+    assert sl_verify_bounds_impl(bad_sx, 1u32) == 0u32
+
+    // Tall slab sy > 1.25 rejected
+    let bad_sy: [f64; 8] = [0.0, 1.0, 0.0, 2.0, 2.4, 2.0, 255.0, 0.0]
+    assert sl_verify_bounds_impl(bad_sy, 1u32) == 0u32
+
+    // Stretched slab sz > 4.01 rejected
+    let bad_sz: [f64; 8] = [0.0, 1.0, 0.0, 2.0, 1.2, 6.0, 255.0, 0.0]
+    assert sl_verify_bounds_impl(bad_sz, 1u32) == 0u32
+
+    // NaN / Inf inputs rejected in verifier and fail-closed in generators
+    let nan: f64 = 0.0 / 0.0
+    let inf: f64 = 1.0 / 0.0
+    let bad_nan: [f64; 8] = [nan, 1.0, 0.0, 2.0, 1.2, 2.0, 255.0, 0.0]
+    let bad_inf: [f64; 8] = [0.0, inf, 0.0, 2.0, 1.2, 2.0, 255.0, 0.0]
+    assert sl_verify_bounds_impl(bad_nan, 1u32) == 0u32
+    assert sl_verify_bounds_impl(bad_inf, 1u32) == 0u32
+
+    let out_buf: [f64; 64] = [0.0; 64]
+    assert sl_emit_streetlamp_impl(nan, 0.0, 0.0, 0.0, mut out_buf) == 0u32
+    assert sl_emit_traffic_light_impl(0.0, inf, 0.0, 0.0, 0u32, mut out_buf) == 0u32
+    assert sl_emit_park_bench_and_planter_impl(0.0, 0.0, nan, 0.0, 1u32, mut out_buf) == 0u32
+    assert sl_emit_fire_hydrant_and_mailbox_impl(0.0, 0.0, inf, 0u32, mut out_buf) == 0u32
+    assert sl_emit_sidewalk_block_impl(nan, 0.0, 0.0, 4u32, 4u32, 0u32, mut out_buf) == 0u32
+    assert sl_emit_sidewalk_block_impl(0.0, 0.0, 0.0, 0u32, 4u32, 0u32, mut out_buf) == 0u32
+    assert sl_emit_city_prop_cluster_impl(nan, 0.0, 0.0, 0u32, 1u32, 100u32, mut out_buf) == 0u32
+    assert sl_emit_utility_pole_impl(nan, 0.0, 0.0, 0.0, mut out_buf) == 0u32
+    assert sl_emit_food_truck_impl(0.0, inf, 0.0, 0.0, 0u32, mut out_buf) == 0u32
+    assert sl_emit_monorail_bay_impl(0.0, 0.0, nan, 0.0, 1u32, mut out_buf) == 0u32
+    assert sl_emit_billboard_gantry_impl(0.0, 0.0, 0.0, 0.0, 0.0, mut out_buf) == 0u32
+    assert sl_emit_billboard_gantry_impl(0.0, 0.0, 0.0, 0.0, nan, mut out_buf) == 0u32
+}
+
+test "sl utility pole emits 21 valid 1:1 bricks with crossbar, braces and ceramic insulators" {
+    let buf: [f64; 256] = [0.0; 256]
+    let n: u32 = sl_emit_utility_pole_impl(-12.0, 44.0, 8.0, SL_HALF_PI, mut buf)
+    assert n == 21u32
+    assert sl_verify_bounds_impl(buf, n) == 1u32
+
+    let insulators: u32 = 0u32
+    let max_y: f64 = 0.0
+    for i in 0u32..n {
+        let base: u64 = i.to_u64() * 8u64
+        if buf[base + 1u64] > max_y { max_y = buf[base + 1u64] }
+        if buf[base + 6u64] == sl_rgb(SL_COL_INSULATOR_WHITE) {
+            insulators += 1u32
+        }
+    }
+    assert insulators == 4u32
+    assert max_y > 54.0
+}
+
+test "sl food truck emits 32 valid 1:1 bricks for kebab and coffee variants with striped awning" {
+    let b0: [f64; 320] = [0.0; 320]
+    let b1: [f64; 320] = [0.0; 320]
+    let n0: u32 = sl_emit_food_truck_impl(0.0, 44.0, 0.0, 0.0, 0u32, mut b0)
+    let n1: u32 = sl_emit_food_truck_impl(0.0, 44.0, 0.0, SL_HALF_PI, 1u32, mut b1)
+    assert n0 == 32u32 && n1 == 32u32
+    assert sl_verify_bounds_impl(b0, n0) == 1u32
+    assert sl_verify_bounds_impl(b1, n1) == 1u32
+
+    let wheels: u32 = 0u32
+    let lights: u32 = 0u32
+    let has_green_awning: bool = false
+    let has_yellow_awning: bool = false
+    for i in 0u32..n0 {
+        let base: u64 = i.to_u64() * 8u64
+        let k: f64 = b0[base + 7u64]
+        if k == SL_KIND_WHEEL { wheels += 1u32 }
+        if k == SL_KIND_LIGHT_STUD { lights += 1u32 }
+        if b0[base + 6u64] == sl_rgb(SL_COL_AWNING_GREEN) { has_green_awning = true }
+    }
+    for i in 0u32..n1 {
+        let base: u64 = i.to_u64() * 8u64
+        if b1[base + 6u64] == sl_rgb(SL_COL_YELLOW) { has_yellow_awning = true }
+    }
+    assert wheels == 4u32 && lights == 4u32 && has_green_awning && has_yellow_awning
+}
+
+test "sl monorail bay emits 21 viaduct bricks and 48 bricks with blue-and-white monorail car" {
+    let b_rail: [f64; 512] = [0.0; 512]
+    let b_train: [f64; 512] = [0.0; 512]
+    let nr: u32 = sl_emit_monorail_bay_impl(24.0, 44.0, -16.0, 0.0, 0u32, mut b_rail)
+    let nt: u32 = sl_emit_monorail_bay_impl(24.0, 44.0, -16.0, SL_HALF_PI, 1u32, mut b_train)
+    assert nr == 21u32
+    assert nt == 48u32
+    assert sl_verify_bounds_impl(b_rail, nr) == 1u32
+    assert sl_verify_bounds_impl(b_train, nt) == 1u32
+
+    let glass_n: u32 = 0u32
+    let light_n: u32 = 0u32
+    for i in 0u32..nt {
+        let k: f64 = b_train[i.to_u64() * 8u64 + 7u64]
+        if k == SL_KIND_GLASS { glass_n += 1u32 }
+        if k == SL_KIND_LIGHT_STUD { light_n += 1u32 }
+    }
+    assert glass_n == 6u32 && light_n == 4u32
+}
+
+test "sl billboard gantry spans dynamically with mosaic banner and 3 glowing traffic signal heads" {
+    let b12: [f64; 512] = [0.0; 512]
+    let b20: [f64; 512] = [0.0; 512]
+    let n12: u32 = sl_emit_billboard_gantry_impl(0.0, 44.0, 0.0, 0.0, 12.0, mut b12)
+    let n20: u32 = sl_emit_billboard_gantry_impl(0.0, 44.0, 0.0, SL_HALF_PI, 20.0, mut b20)
+    assert n12 == 32u32
+    assert n20 == 38u32
+    assert sl_verify_bounds_impl(b12, n12) == 1u32
+    assert sl_verify_bounds_impl(b20, n20) == 1u32
+
+    let red_sigs: u32 = 0u32
+    let grn_sigs: u32 = 0u32
+    for i in 0u32..n12 {
+        let base: u64 = i.to_u64() * 8u64
+        if b12[base + 7u64] == SL_KIND_LIGHT_STUD {
+            if b12[base + 6u64] == sl_rgb(SL_COL_RED_GLOW) { red_sigs += 1u32 }
+            if b12[base + 6u64] == sl_rgb(SL_COL_GREEN_LIT) { grn_sigs += 1u32 }
+        }
+    }
+    assert red_sigs == 3u32 && grn_sigs == 3u32
+}

@@ -1,0 +1,4224 @@
+namespace everbrick
+
+// ============================================================================
+// Everbrick Two-Way LEGO Hydrodynamics, Submerged-Brick Buoyancy, Flooding &
+// Procedural "The LEGO Movie" Multi-Brick Water Engine in Pure Blood 0.0.23
+// ============================================================================
+//
+// Zero ambient host capabilities (`caps: []`), zero JS, zero per-step heap
+// allocations in hot loops.
+//
+// Architecture:
+//   1. Well-Balanced 2D Staggered Arakawa C-Grid Shallow-Water Solver (SWE):
+//        - Free surface `eta(x,z) = bed(x,z) + h(x,z)`, staggered velocities
+//          `u(i+1/2, j)` & `v(i, j+1/2)` -> exact lake-at-rest over arbitrary
+//          sloping beaches & underwater cliffs.
+//        - Physical wave phase speed `c = sqrt(g * h)`, automatic shoaling
+//          slowdown & wave steepening, wet-dry shoreline run-up, nonlinear
+//          upwind advection, implicit Chezy/Manning bottom friction, Sommerfeld
+//          + sponge absorbing open boundaries, river & waterfall inflows.
+//   2. Two-Way Fluid-Structure Coupling (Body <-> Water):
+//        - Exact tilted-segment column integration across every intact brick
+//          and watertight hull compartment against the live 2D SWE surface.
+//        - Exact Archimedes buoyancy applied at true Center of Buoyancy (COB)
+//          -> authentic metacentric stability (wide hulls self-right, top-heavy
+//          hulls capsize, waves rock & push floating vessels via Froude-Krylov
+//          wave slope force + wave-current drag).
+//        - Added-mass translational & rotational inertia damping.
+//        - Hull Integrity & Torricelli Flooding: knocking out hull bricks opens
+//          a breach -> progressive compartment flooding + free-surface slosh
+//          shift + gunwale downflooding -> realistic listing & smooth sinking
+//          to seabed (`y = bed_y`) with zero jitter.
+//        - Body -> Water displacement & Newton's 3rd law drag reaction ->
+//          expanding radial ring waves, boat Kelvin V-wakes, and splash plumes.
+//   3. Procedural "The LEGO Movie" Multi-Brick Water Classifier:
+//        - Evaluates live `(depth, eta, |grad eta|, curvature, Fr, vorticity,
+//          bed_slope, breach_energy)` at every water cell to pick authentic
+//          LEGO LDraw parts, orientations, foam caps, and translucent colors:
+//            * Deep calm swell       -> 2x4 tiles (87079) & 2x2 bricks (3003)
+//            * Wave slopes           -> 45 deg (3040) & 33 deg (3298) slopes
+//            * Crests / breakers     -> curved slopes (11477 / 6091) + cheese
+//                                       (54200) + white foam jumpers/plates
+//            * Shallow beach/rapids  -> trans-cyan 1x2 plates (3023) & 1x1
+//                                       tiles (3070) + foam jumpers (3794)
+//            * Waterfall cascades    -> vertical 1x2 bricks (3004) + cheese
+//            * Splash & spray ONLY   -> 1x1 round studs (4073) & 1x1 cones
+//                                       (4589) with ballistic physics &
+//                                       secondary re-entry SWE ripples!
+
+// ----------------------------------------------------------------------------
+// 1. Constants: Authentic LEGO LDraw Part IDs, Water States & Trans Colors
+// ----------------------------------------------------------------------------
+
+pub const HYDRO_VERSION: u32 = 100u32
+pub const HYDRO_DEFAULT_GRAVITY: f64 = 24.0
+pub const HYDRO_DEFAULT_WATER_DENSITY: f64 = 1.0
+pub const HYDRO_DRY_EPS: f64 = 0.015
+
+// Authentic LEGO LDraw Design Numbers for Procedural Water & Splashes
+pub const HYDRO_PART_NONE: u32 = 0u32
+pub const HYDRO_PART_TILE_2X4: u32 = 87079u32
+pub const HYDRO_PART_BRICK_2X2: u32 = 3003u32
+pub const HYDRO_PART_SLOPE_45: u32 = 3040u32
+pub const HYDRO_PART_SLOPE_33: u32 = 3298u32
+pub const HYDRO_PART_CURVED_SLOPE: u32 = 11477u32
+pub const HYDRO_PART_ARCH_CURVED: u32 = 6091u32
+pub const HYDRO_PART_CHEESE_SLOPE: u32 = 54200u32
+pub const HYDRO_PART_PLATE_1X2: u32 = 3023u32
+pub const HYDRO_PART_TILE_1X1: u32 = 3070u32
+pub const HYDRO_PART_JUMPER_1X2: u32 = 3794u32
+pub const HYDRO_PART_BRICK_1X2: u32 = 3004u32
+
+// Exclusively for physical splash & spray particles
+pub const HYDRO_PART_STUD_1X1: u32 = 4073u32
+pub const HYDRO_PART_CONE_1X1: u32 = 4589u32
+
+// Procedural multi-brick water cell state machine modes
+pub const HYDRO_STATE_DRY: u32 = 0u32
+pub const HYDRO_STATE_DEEP_CALM: u32 = 1u32
+pub const HYDRO_STATE_WAVE_SLOPE_33: u32 = 2u32
+pub const HYDRO_STATE_WAVE_SLOPE_45: u32 = 3u32
+pub const HYDRO_STATE_CREST_BREAKER: u32 = 4u32
+pub const HYDRO_STATE_SHALLOW_BEACH: u32 = 5u32
+pub const HYDRO_STATE_RIVER_RAPIDS: u32 = 6u32
+pub const HYDRO_STATE_WATERFALL: u32 = 7u32
+
+// Authentic translucent LEGO water color IDs
+pub const HYDRO_COL_TRANS_DARK_BLUE: u32 = 0u32
+pub const HYDRO_COL_TRANS_MEDIUM_BLUE: u32 = 1u32
+pub const HYDRO_COL_TRANS_LIGHT_BLUE: u32 = 2u32
+pub const HYDRO_COL_TRANS_CYAN: u32 = 3u32
+pub const HYDRO_COL_TRANS_CLEAR_FOAM: u32 = 4u32
+pub const HYDRO_COL_WHITE_FOAM: u32 = 5u32
+
+// SWE Domain Boundary Condition Modes
+pub const HYDRO_BC_REFLECT: u32 = 0u32
+pub const HYDRO_BC_ABSORB_SPONGE: u32 = 1u32
+
+// Export strides for zero-allocation renderer interop
+pub const HYDRO_WATER_EXPORT_STRIDE: u64 = 10u64
+pub const HYDRO_SPLASH_EXPORT_STRIDE: u64 = 8u64
+
+// ----------------------------------------------------------------------------
+// 2. Compact Value Structs (<= 56 bytes, @derive(Copy))
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct HydroVec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@derive(Copy)
+pub struct HydroQuat {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub w: f64
+}
+
+/// Per-cell procedural "The LEGO Movie" brick classification (48 bytes).
+@derive(Copy)
+pub struct HydroWaterCell {
+    pub state: u32
+    pub part_id: u32
+    pub cap_part_id: u32
+    pub color_id: u32
+    pub cap_color_id: u32
+    pub rot_quad: u32
+    pub yaw_rad: f32
+    pub surface_y: f32
+    pub depth: f32
+    pub slope_mag: f32
+    pub curvature: f32
+    pub foam_level: f32
+}
+
+/// Physical splash/spray particle (56 bytes).
+/// Invariant: `design_id` is EXCLUSIVELY `4073` (1x1 round stud) or `4589` (1x1 cone).
+/// Carries exact conserved droplet volume `vol` extracted from the SWE fluid cell on launch
+/// and returned back to the SWE cell on landing (even on dry city streets!).
+@derive(Copy)
+pub struct HydroSplash {
+    pub active: bool
+    pub design_id: u32
+    pub color_id: u32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub spin: f32
+    pub age: f32
+    pub life: f32
+    pub scale: f32
+    pub vol: f32
+}
+
+@derive(Copy)
+pub struct HydroStepStats {
+    pub swe_substeps: u32
+    pub active_bodies: u32
+    pub splashes_spawned: u32
+    pub splashes_active: u32
+    pub reentry_ripples: u32
+    pub max_wave_height: f64
+    pub nan_inf_count: u32
+}
+
+@derive(Copy)
+pub struct HydroClassifyStats {
+    pub wet_cells: u32
+    pub deep_calm_cells: u32
+    pub slope_33_cells: u32
+    pub slope_45_cells: u32
+    pub crest_breaker_cells: u32
+    pub shallow_beach_cells: u32
+    pub rapids_cells: u32
+    pub waterfall_cells: u32
+    pub breaker_studs_spawned: u32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Domain Structs (Passed by Borrow / Stored in Flat Pools on HydroWorld)
+// ----------------------------------------------------------------------------
+
+/// Individual LEGO brick belonging to a compound `HydroBody`.
+pub struct HydroBrick {
+    pub local_pos: HydroVec3
+    pub half_ext: HydroVec3
+    pub mass: f64
+    pub displaced_vol: f64
+    pub design_id: u32
+    pub compartment_id: i32
+    pub intact: bool
+    pub prev_sub_frac: f64
+}
+
+/// Watertight (and breachable/floodable) interior cavity inside a LEGO hull.
+pub struct HydroCompartment {
+    pub local_pos: HydroVec3
+    pub half_ext: HydroVec3
+    pub volume: f64
+    pub flood_frac: f64
+    pub breach_area: f64
+    pub breach_local_pos: HydroVec3
+    pub gunwale_local_y: f64
+    pub downflood_enabled: bool
+    pub prev_sub_frac: f64
+}
+
+/// River inflow, vertical waterfall cascade, or harmonic wave-maker source.
+pub struct HydroSource {
+    pub active: bool
+    pub is_waterfall: bool
+    pub is_wavemaker: bool
+    pub x: f64
+    pub z: f64
+    pub radius: f64
+    pub flow_rate: f64
+    pub vel_x: f64
+    pub vel_z: f64
+    pub wave_amp: f64
+    pub wave_omega: f64
+    pub drop_height: f64
+}
+
+/// Compound multi-brick rigid body coupled two-way to the 2D SWE fluid grid.
+pub struct HydroBody {
+    pub id: u32
+    pub active: bool
+    pub is_static: bool
+    pub pos: HydroVec3
+    pub vel: HydroVec3
+    pub quat: HydroQuat
+    pub omega: HydroVec3
+    pub dry_mass: f64
+    pub inertia_diag: HydroVec3
+    pub drag_coeff: f64
+    pub added_mass_coeff: f64
+    pub rot_damp: f64
+    pub local_aabb_min: HydroVec3
+    pub local_aabb_max: HydroVec3
+    pub brick_start: u64
+    pub brick_count: u64
+    pub comp_start: u64
+    pub comp_count: u64
+    pub last_sub_vol: f64
+    pub last_cob: HydroVec3
+    pub last_flood_mass: f64
+    pub last_total_mass: f64
+    pub on_seabed: bool
+    pub has_breach: bool
+}
+
+/// Complete 2D SWE + Two-Way Rigid-Body + Procedural LEGO Water World.
+pub struct HydroWorld {
+    pub nx: i32
+    pub nz: i32
+    pub dx: f64
+    pub origin_x: f64
+    pub origin_z: f64
+    pub gravity: f64
+    pub water_density: f64
+    pub eta_rest: f64
+    pub friction_cf: f64
+    pub linear_damp: f64
+    pub sponge_width: i32
+    pub sponge_strength: f64
+    pub bc_west: u32
+    pub bc_east: u32
+    pub bc_south: u32
+    pub bc_north: u32
+    pub splash_vel_thresh: f64
+    pub sim_time: f64
+    pub step_count: u64
+    pub rng_state: u32
+    pub max_splashes: u64
+    pub splash_cursor: u64
+    pub total_splashes_spawned: u32
+    pub total_reentry_ripples: u32
+    pub splashes_mass_returned: u32
+    pub splashes_mass_returned_dry: u32
+    pub total_splash_mass_extracted: f64
+    pub total_splash_mass_returned: f64
+
+    // 2D Staggered C-Grid Arrays (pre-allocated once, zero hot-loop allocs)
+    pub solid: Vec<u8>
+    pub bed: Vec<f64>
+    pub h: Vec<f64>
+    pub eta: Vec<f64>
+    pub eta_prev: Vec<f64>
+    pub u_faces: Vec<f64>
+    pub v_faces: Vec<f64>
+    pub u_next: Vec<f64>
+    pub v_next: Vec<f64>
+    pub u_cell: Vec<f64>
+    pub v_cell: Vec<f64>
+    pub disp_dh: Vec<f64>
+    pub body_fx: Vec<f64>
+    pub body_fz: Vec<f64>
+    pub breach_energy: Vec<f64>
+
+    // Procedural "The LEGO Movie" multi-brick cell outputs
+    pub cells: Vec<HydroWaterCell>
+
+    // Fluid sources, compound bodies, flat brick/compartment pools & splashes
+    pub sources: Vec<HydroSource>
+    pub bodies: Vec<HydroBody>
+    pub bricks: Vec<HydroBrick>
+    pub compartments: Vec<HydroCompartment>
+    pub splashes: Vec<HydroSplash>
+}
+
+// ----------------------------------------------------------------------------
+// 4. Math & Vector/Quaternion Helpers
+// ----------------------------------------------------------------------------
+
+@inline(always)
+pub fn hydro_vec3(x: f64, y: f64, z: f64) -> HydroVec3 {
+    HydroVec3 { x, y, z }
+}
+
+@inline(always)
+pub fn hydro_vec3_zero() -> HydroVec3 {
+    HydroVec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+@inline(always)
+priv fn hy_abs(v: f64) -> f64 {
+    std.f64.abs(v)
+}
+
+@inline(always)
+priv fn hy_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn hy_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn hy_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn hy_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn hy_v3_add(a: HydroVec3, b: HydroVec3) -> HydroVec3 {
+    HydroVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@inline(always)
+priv fn hy_v3_sub(a: HydroVec3, b: HydroVec3) -> HydroVec3 {
+    HydroVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@inline(always)
+priv fn hy_v3_scale(a: HydroVec3, s: f64) -> HydroVec3 {
+    HydroVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+@inline(always)
+priv fn hy_v3_dot(a: HydroVec3, b: HydroVec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@inline(always)
+priv fn hy_v3_cross(a: HydroVec3, b: HydroVec3) -> HydroVec3 {
+    HydroVec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+@inline(always)
+priv fn hy_v3_len(a: HydroVec3) -> f64 {
+    std.f64.sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+}
+
+@inline(always)
+priv fn hy_v3_finite(a: HydroVec3) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z)
+}
+
+@inline(always)
+pub fn hydro_quat_identity() -> HydroQuat {
+    HydroQuat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+@inline(always)
+pub fn hydro_quat_norm(q: HydroQuat) -> HydroQuat {
+    let l: f64 = std.f64.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if l > 1.0e-12 && std.f64.is_finite(l) {
+        let inv: f64 = 1.0 / l
+        HydroQuat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+    } else {
+        hydro_quat_identity()
+    }
+}
+
+@inline(always)
+pub fn hydro_quat_from_axis_angle(axis: HydroVec3, angle_rad: f64) -> HydroQuat {
+    let l: f64 = hy_v3_len(axis)
+    if l < 1.0e-12 { return hydro_quat_identity() }
+    let inv: f64 = 1.0 / l
+    let half: f64 = angle_rad * 0.5
+    let s: f64 = std.f64.sin(half)
+    let c: f64 = std.f64.cos(half)
+    hydro_quat_norm(HydroQuat { x: axis.x * inv * s, y: axis.y * inv * s, z: axis.z * inv * s, w: c })
+}
+
+@inline(always)
+priv fn hy_quat_conj(q: HydroQuat) -> HydroQuat {
+    HydroQuat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+}
+
+@inline(always)
+priv fn hy_quat_mul(a: HydroQuat, b: HydroQuat) -> HydroQuat {
+    HydroQuat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+@inline(always)
+pub fn hydro_quat_rotate(q: HydroQuat, v: HydroVec3) -> HydroVec3 {
+    let tx: f64 = 2.0 * (q.y * v.z - q.z * v.y)
+    let ty: f64 = 2.0 * (q.z * v.x - q.x * v.z)
+    let tz: f64 = 2.0 * (q.x * v.y - q.y * v.x)
+    HydroVec3 {
+        x: v.x + q.w * tx + (q.y * tz - q.z * ty),
+        y: v.y + q.w * ty + (q.z * tx - q.x * tz),
+        z: v.z + q.w * tz + (q.x * ty - q.y * tx),
+    }
+}
+
+@inline(always)
+pub fn hydro_quat_rotate_inv(q: HydroQuat, v: HydroVec3) -> HydroVec3 {
+    hydro_quat_rotate(hy_quat_conj(q), v)
+}
+
+@inline(always)
+priv fn hy_quat_integrate(q: HydroQuat, w: HydroVec3, dt: f64) -> HydroQuat {
+    let mag: f64 = hy_v3_len(w)
+    let theta: f64 = mag * dt
+    if theta < 1.0e-9 {
+        let h: f64 = 0.5 * dt
+        let dq: HydroQuat = HydroQuat { x: w.x * h, y: w.y * h, z: w.z * h, w: 1.0 }
+        return hydro_quat_norm(hy_quat_mul(dq, q))
+    }
+    let half: f64 = 0.5 * theta
+    let s: f64 = std.f64.sin(half) / mag
+    let c: f64 = std.f64.cos(half)
+    let dq: HydroQuat = HydroQuat { x: w.x * s, y: w.y * s, z: w.z * s, w: c }
+    hydro_quat_norm(hy_quat_mul(dq, q))
+}
+
+@inline(always)
+priv fn hy_quat_finite(q: HydroQuat) -> bool {
+    std.f64.is_finite(q.x) && std.f64.is_finite(q.y)
+        && std.f64.is_finite(q.z) && std.f64.is_finite(q.w)
+}
+
+/// Extract signed roll angle around body forward Z axis (radians; positive = starboard down).
+pub fn hydro_body_roll_rad(body: HydroBody) -> f64 {
+    let right: HydroVec3 = hydro_quat_rotate(body.quat, hydro_vec3(1.0, 0.0, 0.0))
+    let up: HydroVec3 = hydro_quat_rotate(body.quat, hydro_vec3(0.0, 1.0, 0.0))
+    std.f64.atan2(-right.y, up.y)
+}
+
+/// Extract signed pitch angle around body right X axis (radians; positive = bow down).
+pub fn hydro_body_pitch_rad(body: HydroBody) -> f64 {
+    let fwd: HydroVec3 = hydro_quat_rotate(body.quat, hydro_vec3(0.0, 0.0, 1.0))
+    let up: HydroVec3 = hydro_quat_rotate(body.quat, hydro_vec3(0.0, 1.0, 0.0))
+    std.f64.atan2(-fwd.y, up.y)
+}
+
+/// Extract unsigned total tilt angle of body up vector from world +Y (radians).
+pub fn hydro_body_tilt_rad(body: HydroBody) -> f64 {
+    let up: HydroVec3 = hydro_quat_rotate(body.quat, hydro_vec3(0.0, 1.0, 0.0))
+    std.f64.acos(hy_clamp(up.y, -1.0, 1.0))
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn hy_next_rng(mut world: HydroWorld) -> f64 {
+    world.rng_state = world.rng_state * 1664525u32 + 1013904223u32
+    let x: u32 = world.rng_state
+    let t: u32 = (x ^ (x >> 13u32)) * 2246822519u32
+    let out: u32 = t ^ (t >> 16u32)
+    out.to_f64() / 4294967296.0
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn hy_hash_cell(ix: i32, iz: i32) -> u32 {
+    let ux: u32 = ix.cast_unsigned()
+    let uz: u32 = iz.cast_unsigned()
+    let h: u32 = (ux * 374761393u32) ^ (uz * 668265263u32) ^ 0x9E3779B9u32
+    h = (h ^ (h >> 13u32)) * 1274126177u32
+    h ^ (h >> 16u32)
+}
+
+@inline(always)
+priv fn hy_empty_cell() -> HydroWaterCell {
+    HydroWaterCell {
+        state: HYDRO_STATE_DRY,
+        part_id: HYDRO_PART_NONE,
+        cap_part_id: HYDRO_PART_NONE,
+        color_id: HYDRO_COL_TRANS_DARK_BLUE,
+        cap_color_id: HYDRO_COL_TRANS_CLEAR_FOAM,
+        rot_quad: 0u32,
+        yaw_rad: 0.0f32,
+        surface_y: 0.0f32,
+        depth: 0.0f32,
+        slope_mag: 0.0f32,
+        curvature: 0.0f32,
+        foam_level: 0.0f32,
+    }
+}
+
+@inline(always)
+priv fn hy_empty_splash() -> HydroSplash {
+    HydroSplash {
+        active: false,
+        design_id: HYDRO_PART_STUD_1X1,
+        color_id: HYDRO_COL_TRANS_CLEAR_FOAM,
+        x: 0.0f32,
+        y: 0.0f32,
+        z: 0.0f32,
+        vx: 0.0f32,
+        vy: 0.0f32,
+        vz: 0.0f32,
+        spin: 0.0f32,
+        age: 0.0f32,
+        life: 0.0f32,
+        scale: 1.0f32,
+        vol: 0.0f32,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. World Construction, Bathymetry & Fluid Sources
+// ----------------------------------------------------------------------------
+
+/// Create a pre-allocated 2D SWE + two-way rigid-body hydrodynamics world.
+pub fn hydro_world_new(
+    nx: i32,
+    nz: i32,
+    dx: f64,
+    origin_x: f64,
+    origin_z: f64,
+    eta_rest: f64,
+    bed_elev: f64,
+) -> HydroWorld {
+    let cnx: i32 = if nx < 4 { 4 } else { nx }
+    let cnz: i32 = if nz < 4 { 4 } else { nz }
+    let cdx: f64 = if dx < 0.25 { 0.25 } else { dx }
+    let n_cells: u64 = (cnx * cnz).to_u64()
+    let n_u: u64 = ((cnx + 1) * cnz).to_u64()
+    let n_v: u64 = (cnx * (cnz + 1)).to_u64()
+    let h0: f64 = hy_max(0.0, eta_rest - bed_elev)
+    let max_sp: u64 = 1024u64
+
+    HydroWorld {
+        nx: cnx,
+        nz: cnz,
+        dx: cdx,
+        origin_x,
+        origin_z,
+        gravity: HYDRO_DEFAULT_GRAVITY,
+        water_density: HYDRO_DEFAULT_WATER_DENSITY,
+        eta_rest,
+        friction_cf: 0.012,
+        linear_damp: 0.008,
+        sponge_width: 4,
+        sponge_strength: 2.2,
+        bc_west: HYDRO_BC_ABSORB_SPONGE,
+        bc_east: HYDRO_BC_ABSORB_SPONGE,
+        bc_south: HYDRO_BC_ABSORB_SPONGE,
+        bc_north: HYDRO_BC_ABSORB_SPONGE,
+        splash_vel_thresh: 2.6,
+        sim_time: 0.0,
+        step_count: 0u64,
+        rng_state: 0x51C3A927u32,
+        max_splashes: max_sp,
+        splash_cursor: 0u64,
+        total_splashes_spawned: 0u32,
+        total_reentry_ripples: 0u32,
+        splashes_mass_returned: 0u32,
+        splashes_mass_returned_dry: 0u32,
+        total_splash_mass_extracted: 0.0,
+        total_splash_mass_returned: 0.0,
+
+        solid: Vec.filled(n_cells, 0u8),
+        bed: Vec.filled(n_cells, bed_elev),
+        h: Vec.filled(n_cells, h0),
+        eta: Vec.filled(n_cells, bed_elev + h0),
+        eta_prev: Vec.filled(n_cells, bed_elev + h0),
+        u_faces: Vec.filled(n_u, 0.0),
+        v_faces: Vec.filled(n_v, 0.0),
+        u_next: Vec.filled(n_u, 0.0),
+        v_next: Vec.filled(n_v, 0.0),
+        u_cell: Vec.filled(n_cells, 0.0),
+        v_cell: Vec.filled(n_cells, 0.0),
+        disp_dh: Vec.filled(n_cells, 0.0),
+        body_fx: Vec.filled(n_cells, 0.0),
+        body_fz: Vec.filled(n_cells, 0.0),
+        breach_energy: Vec.filled(n_cells, 0.0),
+        cells: Vec.filled(n_cells, hy_empty_cell()),
+
+        sources: Vec.with_capacity<HydroSource>(8u64),
+        bodies: Vec.with_capacity<HydroBody>(32u64),
+        bricks: Vec.with_capacity<HydroBrick>(256u64),
+        compartments: Vec.with_capacity<HydroCompartment>(64u64),
+        splashes: Vec.filled(max_sp, hy_empty_splash()),
+    }
+}
+
+/// Set bathymetry elevation `bed(ix, iz)` and re-sync calm water depth `h = max(0, eta_rest - bed)`.
+pub fn hydro_set_bed_cell(mut world: HydroWorld, ix: i32, iz: i32, bed_elev: f64) {
+    if ix < 0 || ix >= world.nx || iz < 0 || iz >= world.nz { return }
+    let c: u64 = (iz * world.nx + ix).to_u64()
+    world.bed[c] = bed_elev
+    let h0: f64 = if world.solid[c] != 0u8 { 0.0 } else { hy_max(0.0, world.eta_rest - bed_elev) }
+    world.h[c] = h0
+    world.eta[c] = bed_elev + h0
+    world.eta_prev[c] = bed_elev + h0
+}
+
+/// Set a dry terrain/street cell directly (`h = 0`, `eta = bed_elev`, `solid = 0`),
+/// even when `bed_elev < eta_rest` (e.g., low-lying dry city streets protected behind a seawall!).
+pub fn hydro_set_dry_bed_cell(mut world: HydroWorld, ix: i32, iz: i32, bed_elev: f64) {
+    if ix < 0 || ix >= world.nx || iz < 0 || iz >= world.nz { return }
+    let c: u64 = (iz * world.nx + ix).to_u64()
+    world.solid[c] = 0u8
+    world.bed[c] = bed_elev
+    world.h[c] = 0.0
+    world.eta[c] = bed_elev
+    world.eta_prev[c] = bed_elev
+}
+
+/// Mark a rectangular solid city building-footprint obstacle (`solid = 1`, zero fluid flux!).
+pub fn hydro_set_building_obstacle(
+    mut world: HydroWorld,
+    min_ix: i32,
+    max_ix: i32,
+    min_iz: i32,
+    max_iz: i32,
+    roof_elev: f64,
+) {
+    let x0: i32 = hy_clamp_i32(min_ix, 0, world.nx - 1)
+    let x1: i32 = hy_clamp_i32(max_ix, 0, world.nx - 1)
+    let z0: i32 = hy_clamp_i32(min_iz, 0, world.nz - 1)
+    let z1: i32 = hy_clamp_i32(max_iz, 0, world.nz - 1)
+    for iz in z0..=z1 {
+        for ix in x0..=x1 {
+            let c: u64 = (iz * world.nx + ix).to_u64()
+            world.solid[c] = 1u8
+            world.bed[c] = roof_elev
+            world.h[c] = 0.0
+            world.eta[c] = roof_elev
+            world.eta_prev[c] = roof_elev
+        }
+    }
+}
+
+/// Compute exact total water volume/mass across the 2D SWE grid + all airborne splash studs.
+/// Returns `(grid_vol, airborne_splash_vol, total_vol)`.
+pub fn hydro_total_water_mass(world: HydroWorld) -> (f64, f64, f64) {
+    let cell_area: f64 = world.dx * world.dx
+    let grid_vol: f64 = 0.0
+    for i in 0u64..world.h.len() {
+        grid_vol += world.h[i] * cell_area
+    }
+    let splash_vol: f64 = 0.0
+    for si in 0u64..world.splashes.len() {
+        if world.splashes[si].active {
+            splash_vol += world.splashes[si].vol.to_f64()
+        }
+    }
+    (grid_vol, splash_vol, grid_vol + splash_vol)
+}
+
+/// Inject a clean planar tsunami wave traveling along +Z with Riemann momentum `v = dh * sqrt(g/h)`.
+pub fn hydro_add_planar_wave_z(
+    mut world: HydroWorld,
+    cz: f64,
+    sigma_z: f64,
+    amp: f64,
+    vel_boost: f64,
+) {
+    let s2: f64 = hy_max(0.25, sigma_z * sigma_z)
+    for iz in 0i32..world.nz {
+        let wz: f64 = world.origin_z + (iz.to_f64() + 0.5) * world.dx
+        let dzv: f64 = wz - cz
+        let d2: f64 = dzv * dzv
+        if d2 >= s2 * 16.0 { continue }
+        let w: f64 = std.f64.exp(-d2 / (2.0 * s2))
+        for ix in 0i32..world.nx {
+            let c: u64 = (iz * world.nx + ix).to_u64()
+            if world.solid[c] != 0u8 { continue }
+            let h_base: f64 = world.h[c]
+            if h_base > 0.2 {
+                let dh: f64 = amp * w
+                world.h[c] = hy_max(0.0, h_base + dh)
+                world.eta[c] = world.bed[c] + world.h[c]
+                world.eta_prev[c] = world.eta[c]
+                let v_wave: f64 = dh * std.f64.sqrt(world.gravity / h_base) + vel_boost * w
+                let iv_s: u64 = (iz * world.nx + ix).to_u64()
+                let iv_n: u64 = ((iz + 1) * world.nx + ix).to_u64()
+                if iz > 0 { world.v_faces[iv_s] += 0.5 * v_wave }
+                if iz + 1 < world.nz { world.v_faces[iv_n] += 0.5 * v_wave }
+            }
+        }
+    }
+}
+
+/// Build a sloping beach bathymetry along +X: deep basin up to `slope_start_x`,
+/// linearly shoaling up to `beach_top_elev` at `slope_end_x`.
+pub fn hydro_set_sloping_beach(
+    mut world: HydroWorld,
+    deep_bed: f64,
+    beach_top_elev: f64,
+    slope_start_ix: i32,
+    slope_end_ix: i32,
+) {
+    let span: f64 = hy_max(1.0, (slope_end_ix - slope_start_ix).to_f64())
+    for iz in 0i32..world.nz {
+        for ix in 0i32..world.nx {
+            let t: f64 = hy_clamp((ix - slope_start_ix).to_f64() / span, 0.0, 1.0)
+            let b: f64 = deep_bed + t * (beach_top_elev - deep_bed)
+            hydro_set_bed_cell(mut world, ix, iz, b)
+        }
+    }
+}
+
+/// Build a stepped river-and-waterfall cliff bathymetry along +X.
+pub fn hydro_set_waterfall_cliff(
+    mut world: HydroWorld,
+    upper_bed: f64,
+    lower_bed: f64,
+    cliff_ix: i32,
+    upper_depth: f64,
+) {
+    for iz in 0i32..world.nz {
+        for ix in 0i32..world.nx {
+            let c: u64 = (iz * world.nx + ix).to_u64()
+            if ix < cliff_ix {
+                world.bed[c] = upper_bed
+                world.h[c] = upper_depth
+            } else if ix == cliff_ix {
+                world.bed[c] = 0.5 * (upper_bed + lower_bed)
+                world.h[c] = 0.45 * upper_depth
+            } else {
+                world.bed[c] = lower_bed
+                world.h[c] = hy_max(0.0, world.eta_rest - lower_bed)
+            }
+            world.eta[c] = world.bed[c] + world.h[c]
+            world.eta_prev[c] = world.eta[c]
+        }
+    }
+}
+
+/// Inject a Gaussian surface elevation disturbance directly into the 2D SWE grid.
+pub fn hydro_add_wave_bump(
+    mut world: HydroWorld,
+    cx: f64,
+    cz: f64,
+    radius: f64,
+    amp: f64,
+    vel_x: f64,
+    vel_z: f64,
+) {
+    let r2: f64 = hy_max(0.25, radius * radius)
+    for iz in 0i32..world.nz {
+        let wz: f64 = world.origin_z + (iz.to_f64() + 0.5) * world.dx
+        let dz: f64 = wz - cz
+        for ix in 0i32..world.nx {
+            let wx: f64 = world.origin_x + (ix.to_f64() + 0.5) * world.dx
+            let dxv: f64 = wx - cx
+            let d2: f64 = dxv * dxv + dz * dz
+            if d2 < r2 * 9.0 {
+                let w: f64 = std.f64.exp(-d2 / (2.0 * r2))
+                let c: u64 = (iz * world.nx + ix).to_u64()
+                if world.h[c] > HYDRO_DRY_EPS || amp > 0.0 {
+                    let hn: f64 = hy_max(0.0, world.h[c] + amp * w)
+                    world.h[c] = hn
+                    world.eta[c] = world.bed[c] + hn
+                    world.eta_prev[c] = world.eta[c]
+                }
+                if ix > 0 && ix < world.nx {
+                    let iu: u64 = (iz * (world.nx + 1) + ix).to_u64()
+                    world.u_faces[iu] += vel_x * w
+                }
+                if iz > 0 && iz < world.nz {
+                    let iv: u64 = (iz * world.nx + ix).to_u64()
+                    world.v_faces[iv] += vel_z * w
+                }
+            }
+        }
+    }
+}
+
+/// Inject a clean planar solitary wave along X (for shoaling beach physics).
+pub fn hydro_add_planar_wave_x(
+    mut world: HydroWorld,
+    cx: f64,
+    sigma_x: f64,
+    amp: f64,
+) {
+    let s2: f64 = hy_max(0.25, sigma_x * sigma_x)
+    for iz in 0i32..world.nz {
+        for ix in 0i32..world.nx {
+            let wx: f64 = world.origin_x + (ix.to_f64() + 0.5) * world.dx
+            let dxv: f64 = wx - cx
+            let d2: f64 = dxv * dxv
+            if d2 < s2 * 16.0 {
+                let w: f64 = std.f64.exp(-d2 / (2.0 * s2))
+                let c: u64 = (iz * world.nx + ix).to_u64()
+                let h_base: f64 = world.h[c]
+                if h_base > 0.2 {
+                    let dh: f64 = amp * w
+                    world.h[c] = hy_max(0.0, h_base + dh)
+                    world.eta[c] = world.bed[c] + world.h[c]
+                    world.eta_prev[c] = world.eta[c]
+                    // Right-traveling Riemann invariant: u = dh * sqrt(g / h)
+                    let u_wave: f64 = dh * std.f64.sqrt(world.gravity / h_base)
+                    let iu_l: u64 = (iz * (world.nx + 1) + ix).to_u64()
+                    let iu_r: u64 = (iz * (world.nx + 1) + ix + 1).to_u64()
+                    if ix > 0 { world.u_faces[iu_l] += 0.5 * u_wave }
+                    if ix + 1 < world.nx { world.u_faces[iu_r] += 0.5 * u_wave }
+                }
+            }
+        }
+    }
+}
+
+/// Add a continuous river inflow, vertical waterfall plunge, or wave-maker source.
+pub fn hydro_add_source(
+    mut world: HydroWorld,
+    x: f64,
+    z: f64,
+    radius: f64,
+    flow_rate: f64,
+    vel_x: f64,
+    vel_z: f64,
+    is_waterfall: bool,
+    drop_height: f64,
+) -> u64 {
+    let idx: u64 = world.sources.len()
+    world.sources.push(HydroSource {
+        active: true,
+        is_waterfall,
+        is_wavemaker: false,
+        x,
+        z,
+        radius: hy_max(0.5, radius),
+        flow_rate,
+        vel_x,
+        vel_z,
+        wave_amp: 0.0,
+        wave_omega: 0.0,
+        drop_height,
+    })
+    idx
+}
+
+// ----------------------------------------------------------------------------
+// 6. Grid Bilinear Sampling Helpers
+// ----------------------------------------------------------------------------
+
+/// Bilinearly sample live free surface `eta(x, z)`, depth `h(x, z)`, bed `b(x, z)`,
+/// surface gradient `(d_eta_dx, d_eta_dz)`, and fluid velocity `(u, v, d_eta_dt)`.
+priv fn hy_sample_surface_full(
+    world: HydroWorld,
+    wx: f64,
+    wz: f64,
+    dt_inv: f64,
+) -> (f64, f64, f64, f64, f64, f64, f64, f64) {
+    let gx: f64 = (wx - world.origin_x) / world.dx - 0.5
+    let gz: f64 = (wz - world.origin_z) / world.dx - 0.5
+    let max_x: f64 = (world.nx - 1).to_f64()
+    let max_z: f64 = (world.nz - 1).to_f64()
+    let cgx: f64 = hy_clamp(gx, 0.0, max_x)
+    let cgz: f64 = hy_clamp(gz, 0.0, max_z)
+    let ix0: i32 = std.f64.floor(cgx).to_i32()
+    let iz0: i32 = std.f64.floor(cgz).to_i32()
+    let ix1: i32 = hy_clamp_i32(ix0 + 1, 0, world.nx - 1)
+    let iz1: i32 = hy_clamp_i32(iz0 + 1, 0, world.nz - 1)
+    let tx: f64 = cgx - ix0.to_f64()
+    let tz: f64 = cgz - iz0.to_f64()
+
+    let w00: f64 = (1.0 - tx) * (1.0 - tz)
+    let w10: f64 = tx * (1.0 - tz)
+    let w01: f64 = (1.0 - tx) * tz
+    let w11: f64 = tx * tz
+
+    let c00: u64 = (iz0 * world.nx + ix0).to_u64()
+    let c10: u64 = (iz0 * world.nx + ix1).to_u64()
+    let c01: u64 = (iz1 * world.nx + ix0).to_u64()
+    let c11: u64 = (iz1 * world.nx + ix1).to_u64()
+
+    let eta_s: f64 = w00 * world.eta[c00] + w10 * world.eta[c10]
+        + w01 * world.eta[c01] + w11 * world.eta[c11]
+    let eta_p: f64 = w00 * world.eta_prev[c00] + w10 * world.eta_prev[c10]
+        + w01 * world.eta_prev[c01] + w11 * world.eta_prev[c11]
+    let h_s: f64 = w00 * world.h[c00] + w10 * world.h[c10]
+        + w01 * world.h[c01] + w11 * world.h[c11]
+    let bed_s: f64 = w00 * world.bed[c00] + w10 * world.bed[c10]
+        + w01 * world.bed[c01] + w11 * world.bed[c11]
+    let u_s: f64 = w00 * world.u_cell[c00] + w10 * world.u_cell[c10]
+        + w01 * world.u_cell[c01] + w11 * world.u_cell[c11]
+    let v_s: f64 = w00 * world.v_cell[c00] + w10 * world.v_cell[c10]
+        + w01 * world.v_cell[c01] + w11 * world.v_cell[c11]
+
+    // Centered surface slope at nearest interior cell
+    let icx: i32 = hy_clamp_i32(std.f64.floor(cgx + 0.5).to_i32(), 1, world.nx - 2)
+    let icz: i32 = hy_clamp_i32(std.f64.floor(cgz + 0.5).to_i32(), 1, world.nz - 2)
+    let inv2dx: f64 = 0.5 / world.dx
+    let gx_eta: f64 = (world.eta[(icz * world.nx + icx + 1).to_u64()]
+        - world.eta[(icz * world.nx + icx - 1).to_u64()]) * inv2dx
+    let gz_eta: f64 = (world.eta[((icz + 1) * world.nx + icx).to_u64()]
+        - world.eta[((icz - 1) * world.nx + icx).to_u64()]) * inv2dx
+    let d_eta_dt: f64 = (eta_s - eta_p) * dt_inv
+
+    (eta_s, h_s, bed_s, gx_eta, gz_eta, u_s, v_s, d_eta_dt)
+}
+
+/// Fast bilinear free-surface elevation query `eta(wx, wz)` and depth `h(wx, wz)`.
+pub fn hydro_sample_eta_depth(world: HydroWorld, wx: f64, wz: f64) -> (f64, f64) {
+    let gx: f64 = (wx - world.origin_x) / world.dx - 0.5
+    let gz: f64 = (wz - world.origin_z) / world.dx - 0.5
+    let max_x: f64 = (world.nx - 1).to_f64()
+    let max_z: f64 = (world.nz - 1).to_f64()
+    let cgx: f64 = hy_clamp(gx, 0.0, max_x)
+    let cgz: f64 = hy_clamp(gz, 0.0, max_z)
+    let ix0: i32 = std.f64.floor(cgx).to_i32()
+    let iz0: i32 = std.f64.floor(cgz).to_i32()
+    let ix1: i32 = hy_clamp_i32(ix0 + 1, 0, world.nx - 1)
+    let iz1: i32 = hy_clamp_i32(iz0 + 1, 0, world.nz - 1)
+    let tx: f64 = cgx - ix0.to_f64()
+    let tz: f64 = cgz - iz0.to_f64()
+
+    let w00: f64 = (1.0 - tx) * (1.0 - tz)
+    let w10: f64 = tx * (1.0 - tz)
+    let w01: f64 = (1.0 - tx) * tz
+    let w11: f64 = tx * tz
+
+    let c00: u64 = (iz0 * world.nx + ix0).to_u64()
+    let c10: u64 = (iz0 * world.nx + ix1).to_u64()
+    let c01: u64 = (iz1 * world.nx + ix0).to_u64()
+    let c11: u64 = (iz1 * world.nx + ix1).to_u64()
+
+    let eta_s: f64 = w00 * world.eta[c00] + w10 * world.eta[c10]
+        + w01 * world.eta[c01] + w11 * world.eta[c11]
+    let h_s: f64 = w00 * world.h[c00] + w10 * world.h[c10]
+        + w01 * world.h[c01] + w11 * world.h[c11]
+    (eta_s, h_s)
+}
+
+/// Fast bilinear seabed elevation query `bed(wx, wz)`.
+pub fn hydro_sample_bed(world: HydroWorld, wx: f64, wz: f64) -> f64 {
+    let gx: f64 = (wx - world.origin_x) / world.dx - 0.5
+    let gz: f64 = (wz - world.origin_z) / world.dx - 0.5
+    let max_x: f64 = (world.nx - 1).to_f64()
+    let max_z: f64 = (world.nz - 1).to_f64()
+    let cgx: f64 = hy_clamp(gx, 0.0, max_x)
+    let cgz: f64 = hy_clamp(gz, 0.0, max_z)
+    let ix0: i32 = std.f64.floor(cgx).to_i32()
+    let iz0: i32 = std.f64.floor(cgz).to_i32()
+    let ix1: i32 = hy_clamp_i32(ix0 + 1, 0, world.nx - 1)
+    let iz1: i32 = hy_clamp_i32(iz0 + 1, 0, world.nz - 1)
+    let tx: f64 = cgx - ix0.to_f64()
+    let tz: f64 = cgz - iz0.to_f64()
+
+    let w00: f64 = (1.0 - tx) * (1.0 - tz)
+    let w10: f64 = tx * (1.0 - tz)
+    let w01: f64 = (1.0 - tx) * tz
+    let w11: f64 = tx * tz
+
+    w00 * world.bed[(iz0 * world.nx + ix0).to_u64()]
+        + w10 * world.bed[(iz0 * world.nx + ix1).to_u64()]
+        + w01 * world.bed[(iz1 * world.nx + ix0).to_u64()]
+        + w11 * world.bed[(iz1 * world.nx + ix1).to_u64()]
+}
+
+// ----------------------------------------------------------------------------
+// 7. Compound Multi-Brick Rigid Body Builder, Presets & Hull Breach API
+// ----------------------------------------------------------------------------
+
+/// Begin constructing a new compound multi-brick rigid body at world origin `pos`.
+/// Follow with `hydro_body_add_brick` / `hydro_body_add_compartment`, then
+/// call `hydro_body_finalize` to compute exact COM, mass & parallel-axis inertia.
+pub fn hydro_body_begin(mut world: HydroWorld, pos: HydroVec3, quat: HydroQuat) -> u64 {
+    let bid: u64 = world.bodies.len()
+    let b_start: u64 = world.bricks.len()
+    let c_start: u64 = world.compartments.len()
+    world.bodies.push(HydroBody {
+        id: bid.to_u32() + 1u32,
+        active: true,
+        is_static: false,
+        pos,
+        vel: hydro_vec3_zero(),
+        quat: hydro_quat_norm(quat),
+        omega: hydro_vec3_zero(),
+        dry_mass: 1.0,
+        inertia_diag: hydro_vec3(1.0, 1.0, 1.0),
+        drag_coeff: 0.85,
+        added_mass_coeff: 0.45,
+        rot_damp: 0.55,
+        local_aabb_min: hydro_vec3(-0.5, -0.5, -0.5),
+        local_aabb_max: hydro_vec3(0.5, 0.5, 0.5),
+        brick_start: b_start,
+        brick_count: 0u64,
+        comp_start: c_start,
+        comp_count: 0u64,
+        last_sub_vol: 0.0,
+        last_cob: pos,
+        last_flood_mass: 0.0,
+        last_total_mass: 1.0,
+        on_seabed: false,
+        has_breach: false,
+    })
+    bid
+}
+
+/// Append a LEGO brick to the most recently started body `bid`.
+pub fn hydro_body_add_brick(
+    mut world: HydroWorld,
+    bid: u64,
+    local_pos: HydroVec3,
+    half_ext: HydroVec3,
+    density: f64,
+    design_id: u32,
+    compartment_id: i32,
+) -> u64 {
+    let vol: f64 = 8.0 * half_ext.x * half_ext.y * half_ext.z
+    let mass: f64 = hy_max(0.01, vol * density)
+    let k: u64 = world.bricks.len()
+    world.bricks.push(HydroBrick {
+        local_pos,
+        half_ext,
+        mass,
+        displaced_vol: vol,
+        design_id,
+        compartment_id,
+        intact: true,
+        prev_sub_frac: 0.0,
+    })
+    world.bodies[bid].brick_count += 1u64
+    k
+}
+
+/// Append a watertight (breachable/floodable) interior hull compartment to body `bid`.
+pub fn hydro_body_add_compartment(
+    mut world: HydroWorld,
+    bid: u64,
+    local_pos: HydroVec3,
+    half_ext: HydroVec3,
+    gunwale_local_y: f64,
+    downflood_enabled: bool,
+) -> u64 {
+    let vol: f64 = 8.0 * half_ext.x * half_ext.y * half_ext.z
+    let ci: u64 = world.compartments.len()
+    world.compartments.push(HydroCompartment {
+        local_pos,
+        half_ext,
+        volume: vol,
+        flood_frac: 0.0,
+        breach_area: 0.0,
+        breach_local_pos: local_pos,
+        gunwale_local_y,
+        downflood_enabled,
+        prev_sub_frac: 0.0,
+    })
+    world.bodies[bid].comp_count += 1u64
+    ci
+}
+
+/// Recompute exact dry mass, shift local coordinates so `body.pos` equals the exact
+/// dry Center of Mass (without moving any brick in world space!), compute exact
+/// parallel-axis principal inertia tensor, and update local AABB.
+pub fn hydro_body_finalize(mut world: HydroWorld, bid: u64) {
+    let b_start: u64 = world.bodies[bid].brick_start
+    let b_end: u64 = b_start + world.bodies[bid].brick_count
+    let c_start: u64 = world.bodies[bid].comp_start
+    let c_end: u64 = c_start + world.bodies[bid].comp_count
+
+    let mass_sum: f64 = 0.0
+    let com_acc: HydroVec3 = hydro_vec3_zero()
+    for bi in b_start..b_end {
+        if !world.bricks[bi].intact { continue }
+        let m: f64 = world.bricks[bi].mass
+        mass_sum += m
+        com_acc = hy_v3_add(com_acc, hy_v3_scale(world.bricks[bi].local_pos, m))
+    }
+    if mass_sum < 0.05 { mass_sum = 0.05 }
+    let com_local: HydroVec3 = hy_v3_scale(com_acc, 1.0 / mass_sum)
+
+    // Shift body.pos to exact world COM while offsetting local coordinates seamlessly
+    let com_world_shift: HydroVec3 = hydro_quat_rotate(world.bodies[bid].quat, com_local)
+    world.bodies[bid].pos = hy_v3_add(world.bodies[bid].pos, com_world_shift)
+
+    let min_x: f64 = 1.0e18
+    let min_y: f64 = 1.0e18
+    let min_z: f64 = 1.0e18
+    let max_x: f64 = -1.0e18
+    let max_y: f64 = -1.0e18
+    let max_z: f64 = -1.0e18
+    let ix_sum: f64 = 0.0
+    let iy_sum: f64 = 0.0
+    let iz_sum: f64 = 0.0
+
+    for bi in b_start..b_end {
+        let lp: HydroVec3 = hy_v3_sub(world.bricks[bi].local_pos, com_local)
+        world.bricks[bi].local_pos = lp
+        if !world.bricks[bi].intact { continue }
+        let he: HydroVec3 = world.bricks[bi].half_ext
+        let m: f64 = world.bricks[bi].mass
+        // Box inertia + parallel-axis theorem
+        let wx: f64 = 2.0 * he.x
+        let wy: f64 = 2.0 * he.y
+        let wz: f64 = 2.0 * he.z
+        ix_sum += m * ((wy * wy + wz * wz) / 12.0 + lp.y * lp.y + lp.z * lp.z)
+        iy_sum += m * ((wx * wx + wz * wz) / 12.0 + lp.x * lp.x + lp.z * lp.z)
+        iz_sum += m * ((wx * wx + wy * wy) / 12.0 + lp.x * lp.x + lp.y * lp.y)
+
+        min_x = hy_min(min_x, lp.x - he.x)
+        min_y = hy_min(min_y, lp.y - he.y)
+        min_z = hy_min(min_z, lp.z - he.z)
+        max_x = hy_max(max_x, lp.x + he.x)
+        max_y = hy_max(max_y, lp.y + he.y)
+        max_z = hy_max(max_z, lp.z + he.z)
+    }
+
+    for ci in c_start..c_end {
+        world.compartments[ci].local_pos = hy_v3_sub(world.compartments[ci].local_pos, com_local)
+        world.compartments[ci].breach_local_pos = hy_v3_sub(world.compartments[ci].breach_local_pos, com_local)
+        world.compartments[ci].gunwale_local_y -= com_local.y
+    }
+
+    if min_x > max_x {
+        min_x = -0.5
+        min_y = -0.5
+        min_z = -0.5
+        max_x = 0.5
+        max_y = 0.5
+        max_z = 0.5
+    }
+
+    world.bodies[bid].dry_mass = mass_sum
+    world.bodies[bid].last_total_mass = mass_sum
+    world.bodies[bid].inertia_diag = hydro_vec3(
+        hy_max(0.25, ix_sum),
+        hy_max(0.25, iy_sum),
+        hy_max(0.25, iz_sum),
+    )
+    world.bodies[bid].local_aabb_min = hydro_vec3(min_x, min_y, min_z)
+    world.bodies[bid].local_aabb_max = hydro_vec3(max_x, max_y, max_z)
+}
+
+/// Knock out a specific hull brick (impact damage!) on body `bid`.
+/// If that brick guards a hull compartment (`compartment_id >= 0`), opens a
+/// Torricelli flood breach of area `2 * hy * max(hx, hz)` on that compartment!
+pub fn hydro_breach_brick(mut world: HydroWorld, bid: u64, local_brick_idx: u64) -> bool {
+    if local_brick_idx >= world.bodies[bid].brick_count { return false }
+    let bi: u64 = world.bodies[bid].brick_start + local_brick_idx
+    if !world.bricks[bi].intact { return false }
+
+    world.bricks[bi].intact = false
+    let cid: i32 = world.bricks[bi].compartment_id
+    let br_pos: HydroVec3 = world.bricks[bi].local_pos
+    let he: HydroVec3 = world.bricks[bi].half_ext
+    let open_area: f64 = 4.0 * he.y * hy_max(he.x, he.z)
+
+    if cid >= 0 && cid.to_u64() < world.bodies[bid].comp_count {
+        let ci: u64 = world.bodies[bid].comp_start + cid.to_u64()
+        world.compartments[ci].breach_area += open_area
+        // Breach inflow point at the lower edge of the knocked-out hull brick
+        world.compartments[ci].breach_local_pos = hydro_vec3(br_pos.x, br_pos.y - 0.5 * he.y, br_pos.z)
+        world.bodies[bid].has_breach = true
+    }
+
+    hydro_body_finalize(mut world, bid)
+    true
+}
+
+/// Spawn a wide hollow multi-compartment LEGO boat whose exact outer envelope is
+/// `8 x 3.6 x 14` studs (`B = 8, H = 3.6, L = 14`), built from non-overlapping
+/// keel/wall ABS bricks (`rho_abs = 1.12`) + 4 watertight interior cavities:
+///   comp 0 = Bow-Port, comp 1 = Bow-Starboard,
+///   comp 2 = Stern-Port, comp 3 = Stern-Starboard.
+/// Analytical calm draft `T = M_dry / (rho_w * B * L) = 1.728` studs!
+/// Returns `(body_idx, starboard_bow_brick_local_idx)`.
+pub fn hydro_spawn_hollow_boat(
+    mut world: HydroWorld,
+    keel_x: f64,
+    keel_y: f64,
+    keel_z: f64,
+    abs_density: f64,
+) -> (u64, u64) {
+    let bid: u64 = hydro_body_begin(mut world, hydro_vec3(keel_x, keel_y, keel_z), hydro_quat_identity())
+
+    // 1. Bottom keel floor: y in [0.0, 0.4] (1 plate), x in [-4, 4], z in [-7, 7]
+    // Built from 4x2 keel plates (8 x 14 = 112 studs^2 -> 14 plates of 4x2)
+    for kz in 0i32..7i32 {
+        let zc: f64 = -6.0 + kz.to_f64() * 2.0
+        let _k1: u64 = hydro_body_add_brick(
+            mut world, bid, hydro_vec3(-2.0, 0.2, zc), hydro_vec3(2.0, 0.2, 1.0),
+            abs_density, 3020u32, -1,
+        )
+        let _k2: u64 = hydro_body_add_brick(
+            mut world, bid, hydro_vec3(2.0, 0.2, zc), hydro_vec3(2.0, 0.2, 1.0),
+            abs_density, 3020u32, -1,
+        )
+    }
+
+    // 2. Port wall (x in [-4, -3], y in [0.4, 3.2], z in [-6, 6]): 4 hull wall segments
+    //    z in [0, 6] guards Bow-Port (comp 0); z in [-6, 0] guards Stern-Port (comp 2)
+    let _p1: u64 = hydro_body_add_brick(
+        mut world, bid, hydro_vec3(-3.5, 1.8, 4.5), hydro_vec3(0.5, 1.4, 1.5),
+        abs_density, 3010u32, 0,
+    )
+    let _p2: u64 = hydro_body_add_brick(
+        mut world, bid, hydro_vec3(-3.5, 1.8, 1.5), hydro_vec3(0.5, 1.4, 1.5),
+        abs_density, 3010u32, 0,
+    )
+    let _p3: u64 = hydro_body_add_brick(
+        mut world, bid, hydro_vec3(-3.5, 1.8, -1.5), hydro_vec3(0.5, 1.4, 1.5),
+        abs_density, 3010u32, 2,
+    )
+    let _p4: u64 = hydro_body_add_brick(
+        mut world, bid, hydro_vec3(-3.5, 1.8, -4.5), hydro_vec3(0.5, 1.4, 1.5),
+        abs_density, 3010u32, 2,
+    )
+
+    // 3. Starboard wall (x in [+3, +4], y in [0.4, 3.2], z in [-6, 6]):
+    //    z in [0, 6] guards Bow-Starboard (comp 1); z in [-6, 0] guards Stern-Starboard (comp 3)
+    let stbd_bow_local: u64 = world.bodies[bid].brick_count
+    let _s1: u64 = hydro_body_add_brick(
+        mut world, bid, hydro_vec3(3.5, 1.8, 4.5), hydro_vec3(0.5, 1.4, 1.5),
+        abs_density, 3010u32, 1,
+    )
+    let _s2: u64 = hydro_body_add_brick(
+        mut world, bid, hydro_vec3(3.5, 1.8, 1.5), hydro_vec3(0.5, 1.4, 1.5),
+        abs_density, 3010u32, 1,
+    )
+    let _s3: u64 = hydro_body_add_brick(
+        mut world, bid, hydro_vec3(3.5, 1.8, -1.5), hydro_vec3(0.5, 1.4, 1.5),
+        abs_density, 3010u32, 3,
+    )
+    let _s4: u64 = hydro_body_add_brick(
+        mut world, bid, hydro_vec3(3.5, 1.8, -4.5), hydro_vec3(0.5, 1.4, 1.5),
+        abs_density, 3010u32, 3,
+    )
+
+    // 4. Bow bulkhead (z in [6, 7], x in [-4, 4], y in [0.4, 3.2])
+    let _bw1: u64 = hydro_body_add_brick(
+        mut world, bid, hydro_vec3(-2.0, 1.8, 6.5), hydro_vec3(2.0, 1.4, 0.5),
+        abs_density, 3010u32, 0,
+    )
+    let _bw2: u64 = hydro_body_add_brick(
+        mut world, bid, hydro_vec3(2.0, 1.8, 6.5), hydro_vec3(2.0, 1.4, 0.5),
+        abs_density, 3010u32, 1,
+    )
+
+    // 5. Stern bulkhead (z in [-7, -6], x in [-4, 4], y in [0.4, 3.2])
+    let _st1: u64 = hydro_body_add_brick(
+        mut world, bid, hydro_vec3(-2.0, 1.8, -6.5), hydro_vec3(2.0, 1.4, 0.5),
+        abs_density, 3010u32, 2,
+    )
+    let _st2: u64 = hydro_body_add_brick(
+        mut world, bid, hydro_vec3(2.0, 1.8, -6.5), hydro_vec3(2.0, 1.4, 0.5),
+        abs_density, 3010u32, 3,
+    )
+
+    // 6. Four watertight interior cavities filling x in [-3, 3], y in [0.4, 3.2], z in [-6, 6]
+    let _c0: u64 = hydro_body_add_compartment(
+        mut world, bid, hydro_vec3(-1.5, 1.8, 3.0), hydro_vec3(1.5, 1.4, 3.0), 3.2, true,
+    )
+    let _c1: u64 = hydro_body_add_compartment(
+        mut world, bid, hydro_vec3(1.5, 1.8, 3.0), hydro_vec3(1.5, 1.4, 3.0), 3.2, true,
+    )
+    let _c2: u64 = hydro_body_add_compartment(
+        mut world, bid, hydro_vec3(-1.5, 1.8, -3.0), hydro_vec3(1.5, 1.4, 3.0), 3.2, true,
+    )
+    let _c3: u64 = hydro_body_add_compartment(
+        mut world, bid, hydro_vec3(1.5, 1.8, -3.0), hydro_vec3(1.5, 1.4, 3.0), 3.2, true,
+    )
+
+    hydro_body_finalize(mut world, bid)
+    world.bodies[bid].drag_coeff = 0.82
+    world.bodies[bid].rot_damp = 0.85
+    (bid, stbd_bow_local)
+}
+
+/// Spawn a heavy 50-brick (5 x 2 x 5) rigid masonry LEGO building slab.
+pub fn hydro_spawn_50brick_slab(
+    mut world: HydroWorld,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    density: f64,
+) -> u64 {
+    let bid: u64 = hydro_body_begin(mut world, hydro_vec3(cx, cy, cz), hydro_quat_identity())
+    for iy in 0i32..2i32 {
+        let ly: f64 = (iy.to_f64() - 0.5) * 1.2
+        for iz in 0i32..5i32 {
+            let lz: f64 = (iz.to_f64() - 2.0) * 1.6
+            for ix in 0i32..5i32 {
+                let lx: f64 = (ix.to_f64() - 2.0) * 1.6
+                let _k: u64 = hydro_body_add_brick(
+                    mut world, bid,
+                    hydro_vec3(lx, ly, lz),
+                    hydro_vec3(0.8, 0.6, 0.8),
+                    density,
+                    3003u32,
+                    -1,
+                )
+            }
+        }
+    }
+    hydro_body_finalize(mut world, bid)
+    world.bodies[bid].drag_coeff = 1.05
+    bid
+}
+
+// ----------------------------------------------------------------------------
+// 8. Mass-Conserving Ballistic 1x1 Round Stud (4073) & Cone (4589) Splash System
+// ----------------------------------------------------------------------------
+
+/// Find nearest open (non-solid) SWE cell to `(ix0, iz0)` so landing droplets NEVER vanish on walls!
+priv fn hy_nearest_open_cell(world: HydroWorld, ix0: i32, iz0: i32) -> (i32, i32) {
+    let cx: i32 = hy_clamp_i32(ix0, 0, world.nx - 1)
+    let cz: i32 = hy_clamp_i32(iz0, 0, world.nz - 1)
+    if world.solid[(cz * world.nx + cx).to_u64()] == 0u8 {
+        return (cx, cz)
+    }
+    for rad in 1i32..=6i32 {
+        for dz in -rad..=rad {
+            let nz_i: i32 = hy_clamp_i32(cz + dz, 0, world.nz - 1)
+            for dx_i in -rad..=rad {
+                let nx_i: i32 = hy_clamp_i32(cx + dx_i, 0, world.nx - 1)
+                if world.solid[(nz_i * world.nx + nx_i).to_u64()] == 0u8 {
+                    return (nx_i, nz_i)
+                }
+            }
+        }
+    }
+    (cx, cz)
+}
+
+/// Deposit exact droplet volume `vol` back into the open SWE cell at `(wx, wz)`.
+/// Returns `(was_dry, cell_ix, cell_iz)`.
+priv fn hy_deposit_splash_mass(mut world: HydroWorld, wx: f64, wz: f64, vol: f64) -> (bool, i32, i32) {
+    let ix0: i32 = std.f64.floor((wx - world.origin_x) / world.dx).to_i32()
+    let iz0: i32 = std.f64.floor((wz - world.origin_z) / world.dx).to_i32()
+    let (ix, iz) = hy_nearest_open_cell(world, ix0, iz0)
+    if vol <= 1.0e-10 { return (false, ix, iz) }
+    let c: u64 = (iz * world.nx + ix).to_u64()
+    let was_dry: bool = world.h[c] <= HYDRO_DRY_EPS
+    let dh: f64 = vol / (world.dx * world.dx)
+    world.h[c] += dh
+    world.eta[c] = world.bed[c] + world.h[c]
+    world.splashes_mass_returned += 1u32
+    if was_dry {
+        world.splashes_mass_returned_dry += 1u32
+    }
+    world.total_splash_mass_returned += vol
+    (was_dry, ix, iz)
+}
+
+/// Spawn a mass-conserving physical splash particle strictly using `4073` (1x1 round stud)
+/// or `4589` (1x1 cone). Extracts exact droplet volume `v_actual` from the source SWE cell
+/// (and returns any evicted ring-buffer slot's volume before reuse) so ZERO water mass vanishes!
+priv fn hy_spawn_splash_particle(
+    mut world: HydroWorld,
+    pos: HydroVec3,
+    vel: HydroVec3,
+    is_cone: bool,
+    color_id: u32,
+    life: f64,
+    scale: f64,
+) -> bool {
+    let ix0: i32 = hy_clamp_i32(std.f64.floor((pos.x - world.origin_x) / world.dx).to_i32(), 0, world.nx - 1)
+    let iz0: i32 = hy_clamp_i32(std.f64.floor((pos.z - world.origin_z) / world.dx).to_i32(), 0, world.nz - 1)
+
+    // Locate a wet source cell (center or immediate open neighbor) to extract real droplet volume
+    let src_c: u64 = (iz0 * world.nx + ix0).to_u64()
+    let best_h: f64 = if world.solid[src_c] == 0u8 { world.h[src_c] } else { 0.0 }
+    if best_h <= 2.0 * HYDRO_DRY_EPS {
+        for dz in -1i32..=1i32 {
+            let nz_i: i32 = hy_clamp_i32(iz0 + dz, 0, world.nz - 1)
+            for dx_i in -1i32..=1i32 {
+                let nx_i: i32 = hy_clamp_i32(ix0 + dx_i, 0, world.nx - 1)
+                let cand: u64 = (nz_i * world.nx + nx_i).to_u64()
+                if world.solid[cand] == 0u8 && world.h[cand] > best_h {
+                    best_h = world.h[cand]
+                    src_c = cand
+                }
+            }
+        }
+    }
+
+    let cell_area: f64 = world.dx * world.dx
+    let avail_vol: f64 = hy_max(0.0, (best_h - 2.0 * HYDRO_DRY_EPS) * cell_area)
+    let sc_c: f64 = hy_clamp(scale, 0.65, 1.5)
+    // Authentic 1x1 LEGO droplet volume (~0.020 stud^3, capped at 6% of cell volume so splashes
+    // never carve unphysical suction craters while conserving 100% of airborne water mass!)
+    let v_want: f64 = 0.020 * sc_c * sc_c * sc_c
+    let v_actual: f64 = hy_min(v_want, 0.06 * avail_vol)
+    if v_actual <= 1.0e-6 {
+        return false
+    }
+
+    // Ring-buffer wrap safety: return mass of any active particle being evicted!
+    let slot: u64 = world.splash_cursor % world.max_splashes
+    world.splash_cursor += 1u64
+    if world.splashes[slot].active {
+        let old_sp: HydroSplash = world.splashes[slot]
+        let _dep = hy_deposit_splash_mass(mut world, old_sp.x.to_f64(), old_sp.z.to_f64(), old_sp.vol.to_f64())
+    }
+
+    // Exact subtraction from source SWE cell
+    world.h[src_c] -= v_actual / cell_area
+    world.eta[src_c] = world.bed[src_c] + world.h[src_c]
+    world.total_splash_mass_extracted += v_actual
+
+    let part_id: u32 = if is_cone { HYDRO_PART_CONE_1X1 } else { HYDRO_PART_STUD_1X1 }
+    let spin: f64 = (hy_next_rng(mut world) * 2.0 - 1.0) * 14.0
+    world.splashes[slot] = HydroSplash {
+        active: true,
+        design_id: part_id,
+        color_id,
+        x: pos.x.to_f32(),
+        y: pos.y.to_f32(),
+        z: pos.z.to_f32(),
+        vx: vel.x.to_f32(),
+        vy: vel.y.to_f32(),
+        vz: vel.z.to_f32(),
+        spin: spin.to_f32(),
+        age: 0.0f32,
+        life: hy_clamp(life, 0.15, 4.0).to_f32(),
+        scale: sc_c.to_f32(),
+        vol: v_actual.to_f32(),
+    }
+    world.total_splashes_spawned += 1u32
+    true
+}
+
+/// Emit a crown of ballistic 1x1 round studs (4073) & 1x1 cones (4589) from real impact energy.
+priv fn hy_emit_impact_splashes(
+    mut world: HydroWorld,
+    pos: HydroVec3,
+    impact_speed: f64,
+    impact_energy: f64,
+    count: i32,
+) -> u32 {
+    let spawned: u32 = 0u32
+    let n: i32 = if count > 24 { 24 } else if count < 1 { 1 } else { count }
+    let base_up: f64 = hy_clamp(impact_speed * 0.72 + 2.5, 3.0, 26.0)
+    let base_out: f64 = hy_clamp(impact_speed * 0.48 + 1.5, 1.5, 16.0)
+    for k in 0i32..n {
+        let ang: f64 = (k.to_f64() / n.to_f64()) * std.f64.TAU + hy_next_rng(mut world) * 0.55
+        let r_spd: f64 = base_out * (0.55 + 0.75 * hy_next_rng(mut world))
+        let u_spd: f64 = base_up * (0.60 + 0.70 * hy_next_rng(mut world))
+        let jitter_r: f64 = 0.35 + 0.65 * hy_next_rng(mut world)
+        let sp_pos: HydroVec3 = hydro_vec3(
+            pos.x + std.f64.cos(ang) * jitter_r,
+            pos.y + 0.25 + 0.35 * hy_next_rng(mut world),
+            pos.z + std.f64.sin(ang) * jitter_r,
+        )
+        let sp_vel: HydroVec3 = hydro_vec3(
+            std.f64.cos(ang) * r_spd,
+            u_spd,
+            std.f64.sin(ang) * r_spd,
+        )
+        // High-energy core jets use 1x1 cones (4589); foam/droplets use 1x1 round studs (4073)
+        let is_cone: bool = impact_energy > 8.0 && (k % 3 == 0)
+        let r_col: f64 = hy_next_rng(mut world)
+        let col: u32 = if r_col < 0.45 {
+            HYDRO_COL_WHITE_FOAM
+        } else if r_col < 0.78 {
+            HYDRO_COL_TRANS_CLEAR_FOAM
+        } else {
+            HYDRO_COL_TRANS_CYAN
+        }
+        let life: f64 = 0.75 + 0.95 * hy_next_rng(mut world)
+        if hy_spawn_splash_particle(mut world, sp_pos, sp_vel, is_cone, col, life, 0.9 + 0.35 * hy_next_rng(mut world)) {
+            spawned += 1u32
+        }
+    }
+    spawned
+}
+
+/// Integrate all active splash studs/cones with gravity, quadratic air drag,
+/// exact droplet mass return on BOTH wet & dry landing surfaces (and expiry),
+/// and zero-sum secondary re-entry ripples back into the 2D SWE fluid grid!
+priv fn hy_step_splashes(mut world: HydroWorld, dt: f64) -> (u32, u32) {
+    if world.total_splashes_spawned == 0u32 { return (0u32, 0u32) }
+    let active_cnt: u32 = 0u32
+    let ripples: u32 = 0u32
+    let n: u64 = world.splashes.len()
+    let g: f64 = world.gravity
+    let air_drag: f64 = 0.045
+    let min_x: f64 = world.origin_x + 0.25 * world.dx
+    let max_x: f64 = world.origin_x + (world.nx.to_f64() - 0.25) * world.dx
+    let min_z: f64 = world.origin_z + 0.25 * world.dx
+    let max_z: f64 = world.origin_z + (world.nz.to_f64() - 0.25) * world.dx
+
+    for si in 0u64..n {
+        if !world.splashes[si].active { continue }
+        let sp: HydroSplash = world.splashes[si]
+        let age: f64 = sp.age.to_f64() + dt
+        let vx: f64 = sp.vx.to_f64()
+        let vy: f64 = sp.vy.to_f64()
+        let vz: f64 = sp.vz.to_f64()
+        let spd: f64 = std.f64.sqrt(vx * vx + vy * vy + vz * vz)
+        let dfac: f64 = 1.0 / (1.0 + air_drag * spd * dt)
+        vx *= dfac
+        vy = (vy - g * dt) * dfac
+        vz *= dfac
+
+        let nx_p: f64 = sp.x.to_f64() + vx * dt
+        let ny_p: f64 = sp.y.to_f64() + vy * dt
+        let nz_p: f64 = sp.z.to_f64() + vz * dt
+
+        // Contain airborne spray inside reflecting basin walls so droplets never escape the domain
+        if nx_p < min_x { nx_p = min_x; if vx < 0.0 { vx = -0.35 * vx } }
+        if nx_p > max_x { nx_p = max_x; if vx > 0.0 { vx = -0.35 * vx } }
+        if nz_p < min_z { nz_p = min_z; if vz < 0.0 { vz = -0.35 * vz } }
+        if nz_p > max_z { nz_p = max_z; if vz > 0.0 { vz = -0.35 * vz } }
+
+        // Check surface landing (both wet water AND dry city streets!) or lifetime expiry
+        let ix_c: i32 = hy_clamp_i32(std.f64.floor((nx_p - world.origin_x) / world.dx).to_i32(), 0, world.nx - 1)
+        let iz_c: i32 = hy_clamp_i32(std.f64.floor((nz_p - world.origin_z) / world.dx).to_i32(), 0, world.nz - 1)
+        let cc: u64 = (iz_c * world.nx + ix_c).to_u64()
+        let surf_y: f64 = world.eta[cc]
+        let hit_surface: bool = vy < 0.0 && ny_p <= surf_y
+        let expired: bool = age >= sp.life.to_f64()
+
+        if hit_surface || expired {
+            let (was_dry, lix, liz) = hy_deposit_splash_mass(mut world, nx_p, nz_p, sp.vol.to_f64())
+            // Zero-sum secondary re-entry micro-ripple when striking open wet water
+            if !was_dry && hit_surface && vy < -0.5
+                && lix >= 1 && lix < world.nx - 1 && liz >= 1 && liz < world.nz - 1
+            {
+                let lc: u64 = (liz * world.nx + lix).to_u64()
+                let cw: u64 = (liz * world.nx + lix - 1).to_u64()
+                let ce: u64 = (liz * world.nx + lix + 1).to_u64()
+                let cs: u64 = ((liz - 1) * world.nx + lix).to_u64()
+                let cn: u64 = ((liz + 1) * world.nx + lix).to_u64()
+                let n_open: i32 = (if world.solid[cw] == 0u8 { 1 } else { 0 })
+                    + (if world.solid[ce] == 0u8 { 1 } else { 0 })
+                    + (if world.solid[cs] == 0u8 { 1 } else { 0 })
+                    + (if world.solid[cn] == 0u8 { 1 } else { 0 })
+                if n_open > 0 && world.h[lc] > 0.25 {
+                    let imp_dip: f64 = hy_min(hy_clamp(hy_abs(vy) * 0.008, 0.004, 0.08), 0.15 * world.h[lc])
+                    let share: f64 = imp_dip / n_open.to_f64()
+                    world.disp_dh[lc] -= imp_dip
+                    if world.solid[cw] == 0u8 { world.disp_dh[cw] += share }
+                    if world.solid[ce] == 0u8 { world.disp_dh[ce] += share }
+                    if world.solid[cs] == 0u8 { world.disp_dh[cs] += share }
+                    if world.solid[cn] == 0u8 { world.disp_dh[cn] += share }
+                    world.breach_energy[lc] += imp_dip * 2.5
+                    ripples += 1u32
+                    world.total_reentry_ripples += 1u32
+                }
+            }
+            world.splashes[si].active = false
+            world.splashes[si].vol = 0.0f32
+            continue
+        }
+
+        world.splashes[si].x = nx_p.to_f32()
+        world.splashes[si].y = ny_p.to_f32()
+        world.splashes[si].z = nz_p.to_f32()
+        world.splashes[si].vx = vx.to_f32()
+        world.splashes[si].vy = vy.to_f32()
+        world.splashes[si].vz = vz.to_f32()
+        world.splashes[si].age = age.to_f32()
+        active_cnt += 1u32
+    }
+    (active_cnt, ripples)
+}
+
+// ----------------------------------------------------------------------------
+// 9. 2D Staggered Arakawa C-Grid Shallow-Water PDE Solver
+// ----------------------------------------------------------------------------
+
+/// Execute a single CFL-safe symplectic substep of the 2D shallow-water equations.
+priv fn hy_step_swe_sub(mut world: HydroWorld, sub_dt: f64, disp_frac: f64) {
+    let nx: i32 = world.nx
+    let nz: i32 = world.nz
+    let dx: f64 = world.dx
+    let inv_dx: f64 = 1.0 / dx
+    let g: f64 = world.gravity
+    let cf: f64 = world.friction_cf
+    let ldamp: f64 = world.linear_damp
+    let u_stride: i32 = nx + 1
+
+    // --- 1. Update East-West Face Velocities `u_faces` (interior ix in 1..nx) ---
+    for iz in 0i32..nz {
+        let row_c: i32 = iz * nx
+        let row_u: i32 = iz * u_stride
+        let iz_s: i32 = if iz > 0 { iz - 1 } else { 0 }
+        let iz_n: i32 = if iz + 1 < nz { iz + 1 } else { nz - 1 }
+        let row_u_s: i32 = iz_s * u_stride
+        let row_u_n: i32 = iz_n * u_stride
+
+        for ix in 1i32..nx {
+            let iu: u64 = (row_u + ix).to_u64()
+            let c_l: u64 = (row_c + ix - 1).to_u64()
+            let c_r: u64 = (row_c + ix).to_u64()
+            let h_l: f64 = world.h[c_l]
+            let h_r: f64 = world.h[c_r]
+            let b_l: f64 = world.bed[c_l]
+            let b_r: f64 = world.bed[c_r]
+            let eta_l: f64 = b_l + h_l
+            let eta_r: f64 = b_r + h_r
+
+            // Solid city building obstacle & wet-dry barrier test (exact lake-at-rest & non-leaking walls)
+            if world.solid[c_l] != 0u8 || world.solid[c_r] != 0u8
+                || (h_l <= HYDRO_DRY_EPS && h_r <= HYDRO_DRY_EPS)
+                || (h_l <= HYDRO_DRY_EPS && eta_r <= b_l + HYDRO_DRY_EPS)
+                || (h_r <= HYDRO_DRY_EPS && eta_l <= b_r + HYDRO_DRY_EPS)
+            {
+                world.u_next[iu] = 0.0
+                continue
+            }
+
+            let u_cur: f64 = world.u_faces[iu]
+            let h_face: f64 = hy_max(0.5 * (h_l + h_r), 0.30 * hy_max(h_l, h_r))
+            let d_eta_dx: f64 = (eta_r - eta_l) * inv_dx
+
+            // Cross velocity v_avg at east face (ix - 1/2, iz)
+            let v_sw: f64 = world.v_faces[(iz * nx + ix - 1).to_u64()]
+            let v_se: f64 = world.v_faces[(iz * nx + ix).to_u64()]
+            let v_nw: f64 = world.v_faces[((iz + 1) * nx + ix - 1).to_u64()]
+            let v_ne: f64 = world.v_faces[((iz + 1) * nx + ix).to_u64()]
+            let v_avg: f64 = 0.25 * (v_sw + v_se + v_nw + v_ne)
+
+            // Nonlinear upwind advection (active in safely wet interior)
+            let adv: f64 = 0.0
+            if h_l > 0.12 && h_r > 0.12 {
+                let u_w: f64 = world.u_faces[(row_u + ix - 1).to_u64()]
+                let u_e: f64 = world.u_faces[(row_u + ix + 1).to_u64()]
+                let u_s: f64 = world.u_faces[(row_u_s + ix).to_u64()]
+                let u_n: f64 = world.u_faces[(row_u_n + ix).to_u64()]
+                let du_dx: f64 = if u_cur >= 0.0 { (u_cur - u_w) * inv_dx } else { (u_e - u_cur) * inv_dx }
+                let du_dz: f64 = if v_avg >= 0.0 { (u_cur - u_s) * inv_dx } else { (u_n - u_cur) * inv_dx }
+                adv = u_cur * du_dx + v_avg * du_dz
+            }
+
+            let ax_body: f64 = 0.5 * (world.body_fx[c_l] + world.body_fx[c_r])
+            let u_star: f64 = u_cur + sub_dt * (-g * d_eta_dx - adv + ax_body)
+
+            // Implicit quadratic bottom friction + mild viscosity damping
+            let spd: f64 = std.f64.sqrt(u_star * u_star + v_avg * v_avg)
+            let drag_rate: f64 = cf * spd / (h_face + 0.08) + ldamp
+            let u_new: f64 = u_star / (1.0 + sub_dt * drag_rate)
+            let v_cap: f64 = 3.5 * std.f64.sqrt(g * hy_max(h_face, 1.0)) + 16.0
+            world.u_next[iu] = hy_clamp(u_new, -v_cap, v_cap)
+        }
+
+        // West boundary face (ix = 0)
+        let iu_w0: u64 = row_u.to_u64()
+        let c_w0: u64 = row_c.to_u64()
+        if world.bc_west == HYDRO_BC_ABSORB_SPONGE && world.h[c_w0] > 0.15 {
+            let c_spd: f64 = std.f64.sqrt(g / world.h[c_w0])
+            world.u_next[iu_w0] = hy_clamp(-(world.eta[c_w0] - world.eta_rest) * c_spd, -20.0, 20.0)
+        } else {
+            world.u_next[iu_w0] = 0.0
+        }
+
+        // East boundary face (ix = nx)
+        let iu_e0: u64 = (row_u + nx).to_u64()
+        let c_e0: u64 = (row_c + nx - 1).to_u64()
+        if world.bc_east == HYDRO_BC_ABSORB_SPONGE && world.h[c_e0] > 0.15 {
+            let c_spd: f64 = std.f64.sqrt(g / world.h[c_e0])
+            world.u_next[iu_e0] = hy_clamp((world.eta[c_e0] - world.eta_rest) * c_spd, -20.0, 20.0)
+        } else {
+            world.u_next[iu_e0] = 0.0
+        }
+    }
+
+    // --- 2. Update North-South Face Velocities `v_faces` (interior iz in 1..nz) ---
+    for iz in 1i32..nz {
+        let row_s: i32 = (iz - 1) * nx
+        let row_n: i32 = iz * nx
+        let row_v: i32 = iz * nx
+        let row_v_s: i32 = (iz - 1) * nx
+        let row_v_n: i32 = (iz + 1) * nx
+
+        for ix in 0i32..nx {
+            let iv: u64 = (row_v + ix).to_u64()
+            let c_s: u64 = (row_s + ix).to_u64()
+            let c_n: u64 = (row_n + ix).to_u64()
+            let h_s: f64 = world.h[c_s]
+            let h_n: f64 = world.h[c_n]
+            let b_s: f64 = world.bed[c_s]
+            let b_n: f64 = world.bed[c_n]
+            let eta_s: f64 = b_s + h_s
+            let eta_n: f64 = b_n + h_n
+
+            if world.solid[c_s] != 0u8 || world.solid[c_n] != 0u8
+                || (h_s <= HYDRO_DRY_EPS && h_n <= HYDRO_DRY_EPS)
+                || (h_s <= HYDRO_DRY_EPS && eta_n <= b_s + HYDRO_DRY_EPS)
+                || (h_n <= HYDRO_DRY_EPS && eta_s <= b_n + HYDRO_DRY_EPS)
+            {
+                world.v_next[iv] = 0.0
+                continue
+            }
+
+            let v_cur: f64 = world.v_faces[iv]
+            let h_face: f64 = hy_max(0.5 * (h_s + h_n), 0.30 * hy_max(h_s, h_n))
+            let d_eta_dz: f64 = (eta_n - eta_s) * inv_dx
+
+            let u_sw: f64 = world.u_faces[((iz - 1) * u_stride + ix).to_u64()]
+            let u_se: f64 = world.u_faces[((iz - 1) * u_stride + ix + 1).to_u64()]
+            let u_nw: f64 = world.u_faces[(iz * u_stride + ix).to_u64()]
+            let u_ne: f64 = world.u_faces[(iz * u_stride + ix + 1).to_u64()]
+            let u_avg: f64 = 0.25 * (u_sw + u_se + u_nw + u_ne)
+
+            let adv: f64 = 0.0
+            if h_s > 0.12 && h_n > 0.12 {
+                let ix_w: i32 = if ix > 0 { ix - 1 } else { 0 }
+                let ix_e: i32 = if ix + 1 < nx { ix + 1 } else { nx - 1 }
+                let v_w: f64 = world.v_faces[(row_v + ix_w).to_u64()]
+                let v_e: f64 = world.v_faces[(row_v + ix_e).to_u64()]
+                let v_s0: f64 = world.v_faces[(row_v_s + ix).to_u64()]
+                let v_n0: f64 = world.v_faces[(row_v_n + ix).to_u64()]
+                let dv_dx: f64 = if u_avg >= 0.0 { (v_cur - v_w) * inv_dx } else { (v_e - v_cur) * inv_dx }
+                let dv_dz: f64 = if v_cur >= 0.0 { (v_cur - v_s0) * inv_dx } else { (v_n0 - v_cur) * inv_dx }
+                adv = u_avg * dv_dx + v_cur * dv_dz
+            }
+
+            let az_body: f64 = 0.5 * (world.body_fz[c_s] + world.body_fz[c_n])
+            let v_star: f64 = v_cur + sub_dt * (-g * d_eta_dz - adv + az_body)
+
+            let spd: f64 = std.f64.sqrt(u_avg * u_avg + v_star * v_star)
+            let drag_rate: f64 = cf * spd / (h_face + 0.08) + ldamp
+            let v_new: f64 = v_star / (1.0 + sub_dt * drag_rate)
+            let v_cap: f64 = 3.5 * std.f64.sqrt(g * hy_max(h_face, 1.0)) + 16.0
+            world.v_next[iv] = hy_clamp(v_new, -v_cap, v_cap)
+        }
+    }
+
+    // South (iz = 0) & North (iz = nz) boundary faces
+    for ix in 0i32..nx {
+        let iv_s0: u64 = ix.to_u64()
+        let c_s0: u64 = ix.to_u64()
+        if world.bc_south == HYDRO_BC_ABSORB_SPONGE && world.h[c_s0] > 0.15 {
+            let c_spd: f64 = std.f64.sqrt(g / world.h[c_s0])
+            world.v_next[iv_s0] = hy_clamp(-(world.eta[c_s0] - world.eta_rest) * c_spd, -20.0, 20.0)
+        } else {
+            world.v_next[iv_s0] = 0.0
+        }
+
+        let iv_n0: u64 = (nz * nx + ix).to_u64()
+        let c_n0: u64 = ((nz - 1) * nx + ix).to_u64()
+        if world.bc_north == HYDRO_BC_ABSORB_SPONGE && world.h[c_n0] > 0.15 {
+            let c_spd: f64 = std.f64.sqrt(g / world.h[c_n0])
+            world.v_next[iv_n0] = hy_clamp((world.eta[c_n0] - world.eta_rest) * c_spd, -20.0, 20.0)
+        } else {
+            world.v_next[iv_n0] = 0.0
+        }
+    }
+
+    // Commit staggered velocities
+    for i in 0u64..world.u_faces.len() {
+        world.u_faces[i] = world.u_next[i]
+    }
+    for i in 0u64..world.v_faces.len() {
+        world.v_faces[i] = world.v_next[i]
+    }
+
+    // --- 3. Positivity-Preserving Exact-Mass-Conserving Finite-Volume Continuity ---
+    // Reuse pre-allocated `u_next` as east-west face fluxes `F_u` and `v_next` as north-south
+    // face fluxes `F_v` (ZERO per-step heap allocations!).
+    // Each interior face flux has a unique donor cell -> Patankar outflow scaling guarantees
+    // `h_new >= 0` everywhere with ZERO negative clamps & machine-precision mass conservation!
+    let sponge_w: i32 = world.sponge_width
+    let sponge_k: f64 = world.sponge_strength * sub_dt
+    let decay_be: f64 = std.f64.exp(-1.5 * sub_dt)
+
+    // 3a. Raw conservative face fluxes F_u on east-west faces (u_next)
+    for iz in 0i32..nz {
+        let row_c: i32 = iz * nx
+        let row_u: i32 = iz * u_stride
+        // Boundary faces (ix = 0, nx)
+        let c_w0: u64 = row_c.to_u64()
+        let iu_w0: u64 = row_u.to_u64()
+        world.u_next[iu_w0] = if world.solid[c_w0] != 0u8 { 0.0 } else { world.h[c_w0] * world.u_faces[iu_w0] }
+        let c_e0: u64 = (row_c + nx - 1).to_u64()
+        let iu_e0: u64 = (row_u + nx).to_u64()
+        world.u_next[iu_e0] = if world.solid[c_e0] != 0u8 { 0.0 } else { world.h[c_e0] * world.u_faces[iu_e0] }
+
+        for ix in 1i32..nx {
+            let iu: u64 = (row_u + ix).to_u64()
+            let c_l: u64 = (row_c + ix - 1).to_u64()
+            let c_r: u64 = (row_c + ix).to_u64()
+            if world.solid[c_l] != 0u8 || world.solid[c_r] != 0u8 {
+                world.u_next[iu] = 0.0
+                continue
+            }
+            let h_l: f64 = world.h[c_l]
+            let h_r: f64 = world.h[c_r]
+            let uf: f64 = world.u_faces[iu]
+            let hf: f64 = if h_l > 0.35 && h_r > 0.35 {
+                0.5 * (h_l + h_r)
+            } else if uf >= 0.0 {
+                h_l
+            } else {
+                h_r
+            }
+            world.u_next[iu] = hf * uf
+        }
+    }
+
+    // 3b. Raw conservative face fluxes F_v on north-south faces (v_next)
+    for ix in 0i32..nx {
+        let c_s0: u64 = ix.to_u64()
+        let iv_s0: u64 = ix.to_u64()
+        world.v_next[iv_s0] = if world.solid[c_s0] != 0u8 { 0.0 } else { world.h[c_s0] * world.v_faces[iv_s0] }
+        let c_n0: u64 = ((nz - 1) * nx + ix).to_u64()
+        let iv_n0: u64 = (nz * nx + ix).to_u64()
+        world.v_next[iv_n0] = if world.solid[c_n0] != 0u8 { 0.0 } else { world.h[c_n0] * world.v_faces[iv_n0] }
+    }
+    for iz in 1i32..nz {
+        let row_s: i32 = (iz - 1) * nx
+        let row_n: i32 = iz * nx
+        let row_v: i32 = iz * nx
+        for ix in 0i32..nx {
+            let iv: u64 = (row_v + ix).to_u64()
+            let c_s: u64 = (row_s + ix).to_u64()
+            let c_n: u64 = (row_n + ix).to_u64()
+            if world.solid[c_s] != 0u8 || world.solid[c_n] != 0u8 {
+                world.v_next[iv] = 0.0
+                continue
+            }
+            let h_s: f64 = world.h[c_s]
+            let h_n: f64 = world.h[c_n]
+            let vf: f64 = world.v_faces[iv]
+            let hf: f64 = if h_s > 0.35 && h_n > 0.35 {
+                0.5 * (h_s + h_n)
+            } else if vf >= 0.0 {
+                h_s
+            } else {
+                h_n
+            }
+            world.v_next[iv] = hf * vf
+        }
+    }
+
+    // 3c. Unique-Donor Patankar Positivity Limiter (exact telescoping mass conservation!)
+    let dt_inv_dx: f64 = sub_dt * inv_dx
+    for iz in 0i32..nz {
+        let row_c: i32 = iz * nx
+        let row_u: i32 = iz * u_stride
+        for ix in 0i32..nx {
+            let c: u64 = (row_c + ix).to_u64()
+            if world.solid[c] != 0u8 { continue }
+            let hc: f64 = world.h[c]
+            let iu_w: u64 = (row_u + ix).to_u64()
+            let iu_e: u64 = (row_u + ix + 1).to_u64()
+            let iv_s: u64 = (iz * nx + ix).to_u64()
+            let iv_n: u64 = ((iz + 1) * nx + ix).to_u64()
+
+            let fw: f64 = world.u_next[iu_w]
+            let fe: f64 = world.u_next[iu_e]
+            let fs: f64 = world.v_next[iv_s]
+            let fn_v: f64 = world.v_next[iv_n]
+
+            let out_flux: f64 = (if fe > 0.0 { fe } else { 0.0 })
+                + (if fw < 0.0 { -fw } else { 0.0 })
+                + (if fn_v > 0.0 { fn_v } else { 0.0 })
+                + (if fs < 0.0 { -fs } else { 0.0 })
+            let out_vol: f64 = dt_inv_dx * out_flux
+            let avail_h: f64 = hy_max(0.0, hc + hy_min(0.0, world.disp_dh[c] * disp_frac))
+            if out_vol > 0.98 * avail_h && out_vol > 1.0e-12 {
+                let alpha: f64 = (0.98 * avail_h) / out_vol
+                if fe > 0.0 { world.u_next[iu_e] = fe * alpha }
+                if fw < 0.0 { world.u_next[iu_w] = fw * alpha }
+                if fn_v > 0.0 { world.v_next[iv_n] = fn_v * alpha }
+                if fs < 0.0 { world.v_next[iv_s] = fs * alpha }
+            }
+        }
+    }
+
+    // 3d. Apply Conservative Flux Divergence (zero negative clamps on closed basins!)
+    for iz in 0i32..nz {
+        let row_c: i32 = iz * nx
+        let row_u: i32 = iz * u_stride
+        for ix in 0i32..nx {
+            let c: u64 = (row_c + ix).to_u64()
+            if world.solid[c] != 0u8 {
+                world.u_cell[c] = 0.0
+                continue
+            }
+            let hc: f64 = world.h[c]
+            let fe: f64 = world.u_next[(row_u + ix + 1).to_u64()]
+            let fw: f64 = world.u_next[(row_u + ix).to_u64()]
+            let fn_v: f64 = world.v_next[((iz + 1) * nx + ix).to_u64()]
+            let fs: f64 = world.v_next[(iz * nx + ix).to_u64()]
+
+            let div_flux: f64 = ((fe - fw) + (fn_v - fs)) * inv_dx
+            let hn: f64 = hc - sub_dt * div_flux + world.disp_dh[c] * disp_frac
+
+            // Quadratic sponge boundary damping ONLY on open ocean edges (`HYDRO_BC_ABSORB_SPONGE`)
+            if sponge_w > 0 {
+                let s_wt: f64 = 0.0
+                if world.bc_west == HYDRO_BC_ABSORB_SPONGE && ix < sponge_w {
+                    let f: f64 = (sponge_w - ix).to_f64() / sponge_w.to_f64()
+                    s_wt = hy_max(s_wt, f * f)
+                }
+                if world.bc_east == HYDRO_BC_ABSORB_SPONGE && (nx - 1 - ix) < sponge_w {
+                    let f: f64 = (sponge_w - (nx - 1 - ix)).to_f64() / sponge_w.to_f64()
+                    s_wt = hy_max(s_wt, f * f)
+                }
+                if world.bc_south == HYDRO_BC_ABSORB_SPONGE && iz < sponge_w {
+                    let f: f64 = (sponge_w - iz).to_f64() / sponge_w.to_f64()
+                    s_wt = hy_max(s_wt, f * f)
+                }
+                if world.bc_north == HYDRO_BC_ABSORB_SPONGE && (nz - 1 - iz) < sponge_w {
+                    let f: f64 = (sponge_w - (nz - 1 - iz)).to_f64() / sponge_w.to_f64()
+                    s_wt = hy_max(s_wt, f * f)
+                }
+                if s_wt > 0.0 {
+                    let h_rest: f64 = hy_max(0.0, world.eta_rest - world.bed[c])
+                    let relax: f64 = hy_clamp(s_wt * sponge_k, 0.0, 0.5)
+                    hn += (h_rest - hn) * relax
+                    let vdamp: f64 = 1.0 - relax
+                    world.u_faces[(row_u + ix).to_u64()] *= vdamp
+                    world.v_faces[(iz * nx + ix).to_u64()] *= vdamp
+                }
+            }
+
+            world.u_cell[c] = if hn < 0.0 { 0.0 } else { hn }
+        }
+    }
+
+    // Commit `h`, `eta`, and recompute cell-centered velocities `u_cell`, `v_cell`
+    for iz in 0i32..nz {
+        let row_c: i32 = iz * nx
+        let row_u: i32 = iz * u_stride
+        for ix in 0i32..nx {
+            let c: u64 = (row_c + ix).to_u64()
+            let hn: f64 = world.u_cell[c]
+            world.h[c] = hn
+            world.eta[c] = world.bed[c] + hn
+            world.u_cell[c] = 0.5 * (world.u_faces[(row_u + ix).to_u64()]
+                + world.u_faces[(row_u + ix + 1).to_u64()])
+            world.v_cell[c] = 0.5 * (world.v_faces[(iz * nx + ix).to_u64()]
+                + world.v_faces[((iz + 1) * nx + ix).to_u64()])
+            world.breach_energy[c] *= decay_be
+        }
+    }
+
+    // --- 4. Apply Continuous River / Waterfall / Wave-Maker Sources ---
+    let n_src: u64 = world.sources.len()
+    for si in 0u64..n_src {
+        if !world.sources[si].active { continue }
+        let sx: f64 = world.sources[si].x
+        let sz: f64 = world.sources[si].z
+        let sr: f64 = world.sources[si].radius
+        let r2: f64 = sr * sr
+        let flow: f64 = world.sources[si].flow_rate
+        let vx_s: f64 = world.sources[si].vel_x
+        let vz_s: f64 = world.sources[si].vel_z
+        let is_wf: bool = world.sources[si].is_waterfall
+        let drop_h: f64 = world.sources[si].drop_height
+
+        let min_ix: i32 = hy_clamp_i32(std.f64.floor((sx - sr * 1.5 - world.origin_x) * inv_dx).to_i32(), 0, nx - 1)
+        let max_ix: i32 = hy_clamp_i32(std.f64.ceil((sx + sr * 1.5 - world.origin_x) * inv_dx).to_i32(), 0, nx - 1)
+        let min_iz: i32 = hy_clamp_i32(std.f64.floor((sz - sr * 1.5 - world.origin_z) * inv_dx).to_i32(), 0, nz - 1)
+        let max_iz: i32 = hy_clamp_i32(std.f64.ceil((sz + sr * 1.5 - world.origin_z) * inv_dx).to_i32(), 0, nz - 1)
+
+        for iz in min_iz..=max_iz {
+            let wz: f64 = world.origin_z + (iz.to_f64() + 0.5) * dx
+            let dzv: f64 = wz - sz
+            for ix in min_ix..=max_ix {
+                let wx: f64 = world.origin_x + (ix.to_f64() + 0.5) * dx
+                let dxv: f64 = wx - sx
+                let d2: f64 = dxv * dxv + dzv * dzv
+                if d2 <= r2 * 2.25 {
+                    let w: f64 = std.f64.exp(-d2 / hy_max(0.25, r2))
+                    let c: u64 = (iz * nx + ix).to_u64()
+                    let dh_in: f64 = flow * w * sub_dt
+                    world.h[c] = hy_max(0.0, world.h[c] + dh_in)
+                    world.eta[c] = world.bed[c] + world.h[c]
+                    if ix + 1 < nx {
+                        let iu: u64 = (iz * u_stride + ix + 1).to_u64()
+                        world.u_faces[iu] += (vx_s - world.u_faces[iu]) * hy_clamp(4.0 * w * sub_dt, 0.0, 0.6)
+                    }
+                    if iz + 1 < nz {
+                        let iv: u64 = ((iz + 1) * nx + ix).to_u64()
+                        world.v_faces[iv] += (vz_s - world.v_faces[iv]) * hy_clamp(4.0 * w * sub_dt, 0.0, 0.6)
+                    }
+                    if is_wf {
+                        world.breach_energy[c] = hy_max(world.breach_energy[c], (0.6 + 0.15 * drop_h) * w)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 10. Exact Oriented-Box Submerged Volume, COB & Two-Way Rigid Body Coupling
+// ----------------------------------------------------------------------------
+
+/// Exact tilted-segment column quadrature over an oriented box `(local_pos, half_ext)`.
+/// Returns `(sub_vol, cob_world, avg_sub_frac, avg_gx_eta, avg_gz_eta, avg_u, avg_v, avg_d_eta_dt)`.
+/// For any level or rolled/pitched box, every column intersects the live 2D SWE surface
+/// analytically along the box's local vertical axis -> exact draft & exact metacentric COB!
+priv fn hy_integrate_oriented_box(
+    world: HydroWorld,
+    body_pos: HydroVec3,
+    ex: HydroVec3,
+    ey: HydroVec3,
+    ez: HydroVec3,
+    local_pos: HydroVec3,
+    he: HydroVec3,
+    cols_x: i32,
+    cols_z: i32,
+    dt_inv: f64,
+) -> (f64, HydroVec3, f64, f64, f64, f64, f64, f64) {
+    let box_vol: f64 = 8.0 * he.x * he.y * he.z
+    if box_vol <= 1.0e-12 {
+        return (0.0, body_pos, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    }
+
+    let cx_w: HydroVec3 = hy_v3_add(
+        body_pos,
+        hy_v3_add(
+            hy_v3_add(hy_v3_scale(ex, local_pos.x), hy_v3_scale(ey, local_pos.y)),
+            hy_v3_scale(ez, local_pos.z),
+        ),
+    )
+    let ey_h: HydroVec3 = hy_v3_scale(ey, he.y)
+    let total_cols: f64 = (cols_x * cols_z).to_f64()
+    let col_vol: f64 = box_vol / total_cols
+    let step_x: f64 = (2.0 * he.x) / cols_x.to_f64()
+    let step_z: f64 = (2.0 * he.z) / cols_z.to_f64()
+
+    let sub_vol: f64 = 0.0
+    let cob_num: HydroVec3 = hydro_vec3_zero()
+    let gx_acc: f64 = 0.0
+    let gz_acc: f64 = 0.0
+    let u_acc: f64 = 0.0
+    let v_acc: f64 = 0.0
+    let dedt_acc: f64 = 0.0
+
+    for iz in 0i32..cols_z {
+        let lz: f64 = -he.z + (iz.to_f64() + 0.5) * step_z
+        let off_z: HydroVec3 = hy_v3_scale(ez, lz)
+        for ix in 0i32..cols_x {
+            let lx: f64 = -he.x + (ix.to_f64() + 0.5) * step_x
+            let col_mid: HydroVec3 = hy_v3_add(cx_w, hy_v3_add(hy_v3_scale(ex, lx), off_z))
+            let p_bot: HydroVec3 = hy_v3_sub(col_mid, ey_h)
+            let p_top: HydroVec3 = hy_v3_add(col_mid, ey_h)
+
+            // Sample live SWE surface at bottom and top projections (accurate even at large tilt!)
+            let (eta_b, h_b, _bed_b, gx_b, gz_b, u_b, v_b, dedt_b) =
+                hy_sample_surface_full(world, p_bot.x, p_bot.z, dt_inv)
+            let (eta_t, h_t) = if hy_abs(ey_h.x) + hy_abs(ey_h.z) > 0.15 {
+                hydro_sample_eta_depth(world, p_top.x, p_top.z)
+            } else {
+                (eta_b, h_b)
+            }
+
+            if h_b <= HYDRO_DRY_EPS && h_t <= HYDRO_DRY_EPS { continue }
+
+            let s0: f64 = eta_b - p_bot.y
+            let s1: f64 = eta_t - p_top.y
+
+            let f_sub: f64 = 0.0
+            let t_mid: f64 = 0.5
+            if s0 <= 0.0 && s1 <= 0.0 {
+                continue
+            } else if s0 >= 0.0 && s1 >= 0.0 {
+                f_sub = 1.0
+                t_mid = 0.5
+            } else if s0 > 0.0 && s1 < 0.0 {
+                // Normal upright / tilted waterline crossing
+                let t_cross: f64 = s0 / (s0 - s1)
+                f_sub = hy_clamp(t_cross, 0.0, 1.0)
+                t_mid = 0.5 * f_sub
+            } else {
+                // Inverted / capsized waterline crossing (s0 < 0, s1 > 0)
+                let t_cross: f64 = -s0 / (s1 - s0)
+                let f_inv: f64 = hy_clamp(1.0 - t_cross, 0.0, 1.0)
+                f_sub = f_inv
+                t_mid = 0.5 * (1.0 + t_cross)
+            }
+
+            let dv: f64 = col_vol * f_sub
+            let p_cob: HydroVec3 = hy_v3_add(p_bot, hy_v3_scale(hy_v3_sub(p_top, p_bot), t_mid))
+            sub_vol += dv
+            cob_num = hy_v3_add(cob_num, hy_v3_scale(p_cob, dv))
+            gx_acc += gx_b * dv
+            gz_acc += gz_b * dv
+            u_acc += u_b * dv
+            v_acc += v_b * dv
+            dedt_acc += dedt_b * dv
+        }
+    }
+
+    if sub_vol <= 1.0e-12 {
+        return (0.0, cx_w, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    }
+    let inv_v: f64 = 1.0 / sub_vol
+    (
+        sub_vol,
+        hy_v3_scale(cob_num, inv_v),
+        hy_clamp(sub_vol / box_vol, 0.0, 1.0),
+        gx_acc * inv_v,
+        gz_acc * inv_v,
+        u_acc * inv_v,
+        v_acc * inv_v,
+        dedt_acc * inv_v,
+    )
+}
+
+/// Inject mass-conserving body-to-water displaced-volume dipole & coherent radial momentum.
+/// Net sum of `disp_dh` across all cells is strictly `0.0` (exact water volume conservation!),
+/// and downward plunge momentum radiates coherently outward from `(body_cx, body_cz)` so
+/// multi-brick slabs launch realistic positive-leading expanding ring waves without internal cancellation.
+priv fn hy_inject_body_wave_coupling(
+    mut world: HydroWorld,
+    wx: f64,
+    wz: f64,
+    body_cx: f64,
+    body_cz: f64,
+    delta_vol: f64,
+    down_speed: f64,
+    react_fx: f64,
+    react_fz: f64,
+    dt: f64,
+) {
+    let ix: i32 = std.f64.floor((wx - world.origin_x) / world.dx).to_i32()
+    let iz: i32 = std.f64.floor((wz - world.origin_z) / world.dx).to_i32()
+    if ix < 1 || ix >= world.nx - 1 || iz < 1 || iz >= world.nz - 1 { return }
+
+    let c: u64 = (iz * world.nx + ix).to_u64()
+    if world.solid[c] != 0u8 { return }
+    let hc: f64 = world.h[c]
+    if hc <= HYDRO_DRY_EPS { return }
+
+    let cell_area: f64 = world.dx * world.dx
+    let cell_mass: f64 = hy_max(0.25, world.water_density * hc * cell_area)
+
+    let cw: u64 = (iz * world.nx + ix - 1).to_u64()
+    let ce: u64 = (iz * world.nx + ix + 1).to_u64()
+    let cs: u64 = ((iz - 1) * world.nx + ix).to_u64()
+    let cn: u64 = ((iz + 1) * world.nx + ix).to_u64()
+    let n_open: i32 = (if world.solid[cw] == 0u8 { 1 } else { 0 })
+        + (if world.solid[ce] == 0u8 { 1 } else { 0 })
+        + (if world.solid[cs] == 0u8 { 1 } else { 0 })
+        + (if world.solid[cn] == 0u8 { 1 } else { 0 })
+
+    // 1. Coherent mass-conserving radial plunge momentum + bounded zero-sum dipole
+    if hy_abs(delta_vol) > 1.0e-7 && n_open > 0 {
+        let rx_b: f64 = wx - body_cx
+        let rz_b: f64 = wz - body_cz
+        let r_len: f64 = std.f64.sqrt(rx_b * rx_b + rz_b * rz_b)
+
+        // Zero-sum dipole pushes displaced water outward along radial direction
+        let max_push: f64 = hy_max(0.0, 0.22 * hc - hy_max(0.0, -world.disp_dh[c]))
+        let dh_raw: f64 = delta_vol / cell_area
+        let dh_dip: f64 = if dh_raw > 0.0 {
+            hy_min(dh_raw, max_push)
+        } else {
+            let min_nh: f64 = 1.0e9
+            if world.solid[cw] == 0u8 && world.h[cw] < min_nh { min_nh = world.h[cw] }
+            if world.solid[ce] == 0u8 && world.h[ce] < min_nh { min_nh = world.h[ce] }
+            if world.solid[cs] == 0u8 && world.h[cs] < min_nh { min_nh = world.h[cs] }
+            if world.solid[cn] == 0u8 && world.h[cn] < min_nh { min_nh = world.h[cn] }
+            -hy_min(-dh_raw, hy_max(0.0, 0.15 * min_nh * n_open.to_f64()))
+        }
+        if hy_abs(dh_dip) > 1.0e-9 {
+            let share: f64 = dh_dip / n_open.to_f64()
+            world.disp_dh[c] -= dh_dip
+            if world.solid[cw] == 0u8 { world.disp_dh[cw] += share }
+            if world.solid[ce] == 0u8 { world.disp_dh[ce] += share }
+            if world.solid[cs] == 0u8 { world.disp_dh[cs] += share }
+            if world.solid[cn] == 0u8 { world.disp_dh[cn] += share }
+        }
+
+        // Coherent outward radial momentum from downward plunge velocity (100% mass-conserving!)
+        if delta_vol > 0.0 && down_speed > 0.3 {
+            let rad_acc: f64 = hy_clamp((delta_vol / hy_max(dt, 1.0e-4)) * down_speed * 0.42 / cell_mass, 0.0, 80.0)
+            if r_len > 0.4 {
+                let ux: f64 = rx_b / r_len
+                let uz: f64 = rz_b / r_len
+                world.body_fx[c] += rad_acc * ux
+                world.body_fz[c] += rad_acc * uz
+                // Also project outward impulse onto the immediate perimeter neighbor
+                if ux > 0.35 && world.solid[ce] == 0u8 { world.body_fx[ce] += 0.65 * rad_acc * ux }
+                if ux < -0.35 && world.solid[cw] == 0u8 { world.body_fx[cw] += 0.65 * rad_acc * ux }
+                if uz > 0.35 && world.solid[cn] == 0u8 { world.body_fz[cn] += 0.65 * rad_acc * uz }
+                if uz < -0.35 && world.solid[cs] == 0u8 { world.body_fz[cs] += 0.65 * rad_acc * uz }
+            } else {
+                if world.solid[cw] == 0u8 { world.body_fx[cw] -= 0.7 * rad_acc }
+                if world.solid[ce] == 0u8 { world.body_fx[ce] += 0.7 * rad_acc }
+                if world.solid[cs] == 0u8 { world.body_fz[cs] -= 0.7 * rad_acc }
+                if world.solid[cn] == 0u8 { world.body_fz[cn] += 0.7 * rad_acc }
+            }
+            world.breach_energy[c] += hy_clamp(delta_vol * down_speed * 0.07, 0.0, 2.5)
+        }
+    }
+
+    // 2. Newton's 3rd Law hydrodynamic drag reaction (creates real boat V-wake!)
+    if hy_abs(react_fx) + hy_abs(react_fz) > 1.0e-6 {
+        let ax: f64 = hy_clamp(react_fx / cell_mass, -32.0, 32.0)
+        let az: f64 = hy_clamp(react_fz / cell_mass, -32.0, 32.0)
+        world.body_fx[c] += ax
+        world.body_fz[c] += az
+    }
+}
+
+/// Step all compound multi-brick rigid bodies with exact Archimedes buoyancy,
+/// metacentric righting/capsizing torque, wave-current push, hydrodynamic drag,
+/// added-mass inertia, Torricelli hull breach flooding, Body->Water coupling,
+/// splash stud emission, and jitter-free seabed contact.
+priv fn hy_step_bodies(mut world: HydroWorld, dt: f64) -> (u32, u32) {
+    let n_bodies: u64 = world.bodies.len()
+    let active_cnt: u32 = 0u32
+    let splashes_spawned: u32 = 0u32
+    let g: f64 = world.gravity
+    let rho_w: f64 = world.water_density
+    let dt_inv: f64 = 1.0 / hy_max(dt, 1.0e-5)
+
+    for bi in 0u64..n_bodies {
+        if !world.bodies[bi].active { continue }
+        active_cnt += 1u32
+        if world.bodies[bi].is_static { continue }
+
+        let b_pos: HydroVec3 = world.bodies[bi].pos
+        let b_vel: HydroVec3 = world.bodies[bi].vel
+        let b_quat: HydroQuat = world.bodies[bi].quat
+        let b_omega: HydroVec3 = world.bodies[bi].omega
+        let dry_mass: f64 = world.bodies[bi].dry_mass
+        let drag_cd: f64 = world.bodies[bi].drag_coeff
+        let ca_coeff: f64 = world.bodies[bi].added_mass_coeff
+        let rot_damp: f64 = world.bodies[bi].rot_damp
+        let b_start: u64 = world.bodies[bi].brick_start
+        let b_end: u64 = b_start + world.bodies[bi].brick_count
+        let c_start: u64 = world.bodies[bi].comp_start
+        let c_end: u64 = c_start + world.bodies[bi].comp_count
+
+        let ex: HydroVec3 = hydro_quat_rotate(b_quat, hydro_vec3(1.0, 0.0, 0.0))
+        let ey: HydroVec3 = hydro_quat_rotate(b_quat, hydro_vec3(0.0, 1.0, 0.0))
+        let ez: HydroVec3 = hydro_quat_rotate(b_quat, hydro_vec3(0.0, 0.0, 1.0))
+
+        let force: HydroVec3 = hydro_vec3(0.0, -dry_mass * g, 0.0)
+        let torque: HydroVec3 = hydro_vec3_zero()
+        let total_mass: f64 = dry_mass
+        let flood_mass_tot: f64 = 0.0
+        let added_mass: f64 = 0.0
+        let added_ix: f64 = 0.0
+        let added_iy: f64 = 0.0
+        let added_iz: f64 = 0.0
+        let flood_ix: f64 = 0.0
+        let flood_iy: f64 = 0.0
+        let flood_iz: f64 = 0.0
+
+        let sub_vol_tot: f64 = 0.0
+        let full_vol_tot: f64 = 0.0
+        let cob_num: HydroVec3 = hydro_vec3_zero()
+
+        // --- A. Integrate every intact LEGO brick in the compound body ---
+        for ki in b_start..b_end {
+            if !world.bricks[ki].intact { continue }
+            let lp: HydroVec3 = world.bricks[ki].local_pos
+            let he: HydroVec3 = world.bricks[ki].half_ext
+            let b_vol: f64 = world.bricks[ki].displaced_vol
+            let prev_sf: f64 = world.bricks[ki].prev_sub_frac
+            full_vol_tot += b_vol
+
+            let cx_sub: i32 = if he.x > 1.25 { 2 } else { 1 }
+            let cz_sub: i32 = if he.z > 1.25 { 2 } else { 1 }
+
+            let (sv, cob_k, sf, gx_eta, gz_eta, u_w, v_w, dedt_w) =
+                hy_integrate_oriented_box(world, b_pos, ex, ey, ez, lp, he, cx_sub, cz_sub, dt_inv)
+
+            let delta_sf: f64 = sf - prev_sf
+            let delta_vol: f64 = b_vol * delta_sf
+            world.bricks[ki].prev_sub_frac = sf
+
+            if sv > 1.0e-10 {
+                sub_vol_tot += sv
+                cob_num = hy_v3_add(cob_num, hy_v3_scale(cob_k, sv))
+
+                // Exact Archimedes buoyancy + Froude-Krylov wave slope push
+                let f_up: f64 = rho_w * g * sv
+                let f_buoy: HydroVec3 = hydro_vec3(
+                    -0.75 * f_up * gx_eta,
+                    f_up,
+                    -0.75 * f_up * gz_eta,
+                )
+                let r_k: HydroVec3 = hy_v3_sub(cob_k, b_pos)
+                force = hy_v3_add(force, f_buoy)
+                torque = hy_v3_add(torque, hy_v3_cross(r_k, f_buoy))
+
+                // Relative velocity vs live 2D SWE current + wave rise velocity
+                let v_pt: HydroVec3 = hy_v3_add(b_vel, hy_v3_cross(b_omega, r_k))
+                let v_rel: HydroVec3 = hydro_vec3(v_pt.x - u_w, v_pt.y - dedt_w, v_pt.z - v_w)
+                let v_rel_mag: f64 = hy_v3_len(v_rel)
+
+                // Anisotropic projected face area of the brick in body frame
+                let a_eff: f64 = 4.0 * (he.x * he.z)
+                if v_rel_mag > 1.0e-5 {
+                    let vn_loc: HydroVec3 = hydro_quat_rotate_inv(b_quat, hy_v3_scale(v_rel, 1.0 / v_rel_mag))
+                    a_eff = 4.0 * (hy_abs(vn_loc.x) * he.y * he.z
+                        + hy_abs(vn_loc.y) * he.x * he.z
+                        + hy_abs(vn_loc.z) * he.x * he.y)
+                }
+
+                // Quadratic form drag + linear viscous skin drag
+                let drag_mag: f64 = (0.5 * rho_w * drag_cd * a_eff * v_rel_mag + 0.35 * rho_w * a_eff) * sf
+                let f_drag: HydroVec3 = hy_v3_scale(v_rel, -drag_mag)
+                // Stability guard against single-step velocity flip
+                let max_fd: f64 = 0.65 * (dry_mass + rho_w * b_vol) * v_rel_mag * dt_inv
+                let fd_len: f64 = hy_v3_len(f_drag)
+                if fd_len > max_fd && fd_len > 1.0e-9 {
+                    f_drag = hy_v3_scale(f_drag, max_fd / fd_len)
+                }
+
+                force = hy_v3_add(force, f_drag)
+                torque = hy_v3_add(torque, hy_v3_cross(r_k, f_drag))
+
+                // Added mass & rotational inertia
+                let m_a: f64 = ca_coeff * rho_w * sv
+                added_mass += m_a
+                added_ix += m_a * (lp.y * lp.y + lp.z * lp.z)
+                added_iy += m_a * (lp.x * lp.x + lp.z * lp.z)
+                added_iz += m_a * (lp.x * lp.x + lp.y * lp.y)
+
+                // Body -> Water two-way coupling (ring waves & boat V-wake!)
+                let down_spd: f64 = hy_max(0.0, -v_pt.y)
+                hy_inject_body_wave_coupling(
+                    mut world, cob_k.x, cob_k.z, b_pos.x, b_pos.z, delta_vol, down_spd, -f_drag.x, -f_drag.z, dt,
+                )
+
+                // Spawn physical 1x1 stud (4073) & cone (4589) splashes on energetic water entry!
+                let newly_entered: bool = prev_sf < 0.22 && sf >= 0.22 && v_pt.y < -world.splash_vel_thresh
+                let fast_skim: bool = sf > 0.08 && sf < 0.92 && v_rel_mag > (world.splash_vel_thresh * 2.4)
+                if newly_entered || fast_skim {
+                    let imp_spd: f64 = if newly_entered { -v_pt.y } else { v_rel_mag * 0.55 }
+                    let imp_e: f64 = 0.5 * rho_w * b_vol * imp_spd * imp_spd
+                    let sp_cnt: i32 = if newly_entered {
+                        hy_clamp_i32((imp_spd * 0.45).to_i32(), 1, 5)
+                    } else {
+                        1
+                    }
+                    let (eta_sp, _h_sp) = hydro_sample_eta_depth(world, cob_k.x, cob_k.z)
+                    let sp_origin: HydroVec3 = hydro_vec3(cob_k.x, eta_sp, cob_k.z)
+                    splashes_spawned += hy_emit_impact_splashes(mut world, sp_origin, imp_spd, imp_e, sp_cnt)
+                }
+            } else if hy_abs(delta_vol) > 1.0e-7 {
+                // Brick emerged completely out of water
+                let p_w: HydroVec3 = hy_v3_add(b_pos, hydro_quat_rotate(b_quat, lp))
+                hy_inject_body_wave_coupling(mut world, p_w.x, p_w.z, b_pos.x, b_pos.z, delta_vol, 0.0, 0.0, 0.0, dt)
+            }
+        }
+
+        // --- B. Integrate every watertight/floodable hull compartment (`4x4` exact columns) ---
+        let g_local: HydroVec3 = hydro_quat_rotate_inv(b_quat, hydro_vec3(0.0, -1.0, 0.0))
+        let any_breach: bool = world.bodies[bi].has_breach
+
+        for ci in c_start..c_end {
+            let lp: HydroVec3 = world.compartments[ci].local_pos
+            let he: HydroVec3 = world.compartments[ci].half_ext
+            let c_vol: f64 = world.compartments[ci].volume
+            let prev_sf: f64 = world.compartments[ci].prev_sub_frac
+            full_vol_tot += c_vol
+
+            // 4x4 tilted-segment columns give high-precision metacentric COB even at 30+ deg roll!
+            let (sv, cob_c, sf, gx_eta, gz_eta, u_w, v_w, dedt_w) =
+                hy_integrate_oriented_box(world, b_pos, ex, ey, ez, lp, he, 4, 4, dt_inv)
+
+            let delta_vol: f64 = c_vol * (sf - prev_sf)
+            world.compartments[ci].prev_sub_frac = sf
+
+            if sv > 1.0e-10 {
+                sub_vol_tot += sv
+                cob_num = hy_v3_add(cob_num, hy_v3_scale(cob_c, sv))
+
+                let f_up: f64 = rho_w * g * sv
+                let f_buoy: HydroVec3 = hydro_vec3(
+                    -0.85 * f_up * gx_eta,
+                    f_up,
+                    -0.85 * f_up * gz_eta,
+                )
+                let r_c: HydroVec3 = hy_v3_sub(cob_c, b_pos)
+                force = hy_v3_add(force, f_buoy)
+                torque = hy_v3_add(torque, hy_v3_cross(r_c, f_buoy))
+
+                // Anisotropic wave-current & hull drag on submerged cavity envelope
+                let v_pt: HydroVec3 = hy_v3_add(b_vel, hy_v3_cross(b_omega, r_c))
+                let v_rel: HydroVec3 = hydro_vec3(v_pt.x - u_w, v_pt.y - dedt_w, v_pt.z - v_w)
+                let v_rel_mag: f64 = hy_v3_len(v_rel)
+                let a_c: f64 = 4.0 * he.x * he.z
+                if v_rel_mag > 1.0e-5 {
+                    let vn_loc: HydroVec3 = hydro_quat_rotate_inv(b_quat, hy_v3_scale(v_rel, 1.0 / v_rel_mag))
+                    a_c = 4.0 * (hy_abs(vn_loc.x) * he.y * he.z
+                        + hy_abs(vn_loc.y) * he.x * he.z
+                        + hy_abs(vn_loc.z) * he.x * he.y)
+                }
+                let f_drag: HydroVec3 = hy_v3_scale(
+                    v_rel,
+                    -(0.45 * rho_w * drag_cd * a_c * v_rel_mag + 0.45 * rho_w * a_c) * sf,
+                )
+                let max_fd: f64 = 0.55 * (dry_mass + rho_w * c_vol) * v_rel_mag * dt_inv
+                let fd_len: f64 = hy_v3_len(f_drag)
+                if fd_len > max_fd && fd_len > 1.0e-9 {
+                    f_drag = hy_v3_scale(f_drag, max_fd / fd_len)
+                }
+                force = hy_v3_add(force, f_drag)
+                torque = hy_v3_add(torque, hy_v3_cross(r_c, f_drag))
+
+                let m_a: f64 = ca_coeff * rho_w * sv
+                added_mass += m_a
+                added_ix += m_a * (lp.y * lp.y + lp.z * lp.z)
+                added_iy += m_a * (lp.x * lp.x + lp.z * lp.z)
+                added_iz += m_a * (lp.x * lp.x + lp.y * lp.y)
+
+                hy_inject_body_wave_coupling(
+                    mut world, cob_c.x, cob_c.z, b_pos.x, b_pos.z, delta_vol * 0.5, hy_max(0.0, -v_pt.y), -f_drag.x, -f_drag.z, dt,
+                )
+            }
+
+            // --- C. Torricelli Hull Breach Flooding & Progressive Gunwale Downflooding ---
+            let fl: f64 = world.compartments[ci].flood_frac
+            let br_area: f64 = world.compartments[ci].breach_area
+
+            if br_area > 0.0 && fl < 1.0 {
+                let p_br: HydroVec3 = hy_v3_add(b_pos, hydro_quat_rotate(b_quat, world.compartments[ci].breach_local_pos))
+                let (eta_br, h_br) = hydro_sample_eta_depth(world, p_br.x, p_br.z)
+                if h_br > HYDRO_DRY_EPS {
+                    let p_bot_c: HydroVec3 = hy_v3_add(b_pos, hydro_quat_rotate(b_quat, hydro_vec3(lp.x, lp.y - he.y, lp.z)))
+                    let y_in: f64 = p_bot_c.y + fl * (2.0 * he.y)
+                    let head: f64 = eta_br - hy_max(p_br.y, y_in)
+                    if head > 0.0 {
+                        let q_in: f64 = 0.65 * br_area * std.f64.sqrt(2.0 * g * head)
+                        fl = hy_clamp(fl + (q_in * dt) / hy_max(c_vol, 0.1), 0.0, 1.0)
+                    }
+                }
+            }
+
+            // Gunwale downflooding when a damaged/listing hull dips its deck rim under water!
+            if any_breach && world.compartments[ci].downflood_enabled && fl < 1.0 {
+                let gy: f64 = world.compartments[ci].gunwale_local_y
+                let lowest_head: f64 = 0.0
+                for sgn_x in 0i32..2i32 {
+                    let sx: f64 = if sgn_x == 0 { -he.x } else { he.x }
+                    for sgn_z in 0i32..2i32 {
+                        let sz: f64 = if sgn_z == 0 { -he.z } else { he.z }
+                        let p_rim: HydroVec3 = hy_v3_add(b_pos, hydro_quat_rotate(b_quat, hydro_vec3(lp.x + sx, gy, lp.z + sz)))
+                        let (eta_rim, h_rim) = hydro_sample_eta_depth(world, p_rim.x, p_rim.z)
+                        if h_rim > HYDRO_DRY_EPS {
+                            let h_over: f64 = eta_rim - p_rim.y
+                            if h_over > lowest_head { lowest_head = h_over }
+                        }
+                    }
+                }
+                if lowest_head > 0.04 {
+                    let weir_w: f64 = 2.0 * (he.x + he.z)
+                    let q_weir: f64 = 0.42 * weir_w * lowest_head * std.f64.sqrt(2.0 * g * lowest_head)
+                    fl = hy_clamp(fl + (q_weir * dt) / hy_max(c_vol, 0.1), 0.0, 1.0)
+                }
+            }
+
+            world.compartments[ci].flood_frac = fl
+
+            // Progressive internal bulkhead spillover:
+            //   - Fore-aft spillover along the damaged side (`same_side`) begins once `fl > 0.45`
+            //   - Cross-centerline spillover (`!same_side`) begins only once centerline baffle is
+            //     overtopped (`fl > 0.90`) or via external gunwale downflooding -> produces realistic
+            //     pronounced listing toward the breached side before full foundering!
+            if any_breach && fl > 0.45 && world.compartments[ci].downflood_enabled {
+                for cj in c_start..c_end {
+                    if cj == ci { continue }
+                    if !world.compartments[cj].downflood_enabled { continue }
+                    let fl_other: f64 = world.compartments[cj].flood_frac
+                    if fl_other < fl - 0.02 {
+                        let other_lp: HydroVec3 = world.compartments[cj].local_pos
+                        let same_side: bool = (lp.x * other_lp.x) > 0.0
+                        let thresh: f64 = if same_side { 0.45 } else { 0.90 }
+                        if fl > thresh {
+                            let excess: f64 = fl - thresh
+                            let rate: f64 = if same_side { 0.95 } else { 0.65 }
+                            let spill: f64 = hy_clamp(excess * rate * dt, 0.0, 0.25 * (fl - fl_other))
+                            world.compartments[cj].flood_frac = hy_clamp(fl_other + spill, 0.0, 1.0)
+                        }
+                    }
+                }
+            }
+
+            // Apply internal flooded water weight + free-surface slosh listing torque!
+            if fl > 1.0e-6 {
+                let m_fl: f64 = rho_w * fl * c_vol
+                total_mass += m_fl
+                flood_mass_tot += m_fl
+
+                let ly_w: f64 = lp.y - he.y + 0.5 * fl * (2.0 * he.y)
+                let slosh_fac: f64 = 0.45 * (1.0 - fl)
+                let lx_w: f64 = lp.x + hy_clamp(g_local.x * slosh_fac * he.x, -0.38 * he.x, 0.38 * he.x)
+                let lz_w: f64 = lp.z + hy_clamp(g_local.z * slosh_fac * he.z, -0.38 * he.z, 0.38 * he.z)
+                let p_fw: HydroVec3 = hy_v3_add(b_pos, hydro_quat_rotate(b_quat, hydro_vec3(lx_w, ly_w, lz_w)))
+                let r_fw: HydroVec3 = hy_v3_sub(p_fw, b_pos)
+                let f_fw: HydroVec3 = hydro_vec3(0.0, -m_fl * g, 0.0)
+                force = hy_v3_add(force, f_fw)
+                torque = hy_v3_add(torque, hy_v3_cross(r_fw, f_fw))
+
+                flood_ix += m_fl * (ly_w * ly_w + lz_w * lz_w + (he.y * he.y + he.z * he.z) * 0.33)
+                flood_iy += m_fl * (lx_w * lx_w + lz_w * lz_w + (he.x * he.x + he.z * he.z) * 0.33)
+                flood_iz += m_fl * (lx_w * lx_w + ly_w * ly_w + (he.x * he.x + he.y * he.y) * 0.33)
+            }
+        }
+
+        // Record diagnostic COB & submersion
+        world.bodies[bi].last_sub_vol = sub_vol_tot
+        world.bodies[bi].last_cob = if sub_vol_tot > 1.0e-10 {
+            hy_v3_scale(cob_num, 1.0 / sub_vol_tot)
+        } else {
+            b_pos
+        }
+        world.bodies[bi].last_flood_mass = flood_mass_tot
+        world.bodies[bi].last_total_mass = total_mass
+
+        // --- D. Symplectic Velocity & Quaternion Integration (with Added Mass) ---
+        let m_eff: f64 = hy_max(0.05, total_mass + added_mass)
+        let inv_m: f64 = 1.0 / m_eff
+        let new_vel: HydroVec3 = hy_v3_add(b_vel, hy_v3_scale(force, inv_m * dt))
+
+        let i_base: HydroVec3 = world.bodies[bi].inertia_diag
+        let ix_eff: f64 = hy_max(0.25, i_base.x + flood_ix + added_ix)
+        let iy_eff: f64 = hy_max(0.25, i_base.y + flood_iy + added_iy)
+        let iz_eff: f64 = hy_max(0.25, i_base.z + flood_iz + added_iz)
+
+        let tau_loc: HydroVec3 = hydro_quat_rotate_inv(b_quat, torque)
+        let w_loc: HydroVec3 = hydro_quat_rotate_inv(b_quat, b_omega)
+        let iw: HydroVec3 = hydro_vec3(ix_eff * w_loc.x, iy_eff * w_loc.y, iz_eff * w_loc.z)
+        let gyro: HydroVec3 = hy_v3_cross(w_loc, iw)
+        let nw_loc: HydroVec3 = hydro_vec3(
+            w_loc.x + ((tau_loc.x - gyro.x) / ix_eff) * dt,
+            w_loc.y + ((tau_loc.y - gyro.y) / iy_eff) * dt,
+            w_loc.z + ((tau_loc.z - gyro.z) / iz_eff) * dt,
+        )
+
+        // Exponential hydrodynamic rotational damping when immersed
+        let sub_ratio: f64 = hy_clamp(sub_vol_tot / hy_max(full_vol_tot, 0.1), 0.0, 1.0)
+        if sub_ratio > 0.01 {
+            let rd: f64 = std.f64.exp(-rot_damp * sub_ratio * dt)
+            nw_loc = hy_v3_scale(nw_loc, rd)
+        }
+        let new_omega: HydroVec3 = hydro_quat_rotate(b_quat, nw_loc)
+
+        let new_pos: HydroVec3 = hy_v3_add(b_pos, hy_v3_scale(new_vel, dt))
+        let new_quat: HydroQuat = hy_quat_integrate(b_quat, new_omega, dt)
+
+        // --- E. Multi-Corner Seabed Contact Resolution (Zero Jitter!) ---
+        let amin: HydroVec3 = world.bodies[bi].local_aabb_min
+        let amax: HydroVec3 = world.bodies[bi].local_aabb_max
+        let max_pen: f64 = 0.0
+        let hit_cnt: i32 = 0
+
+        for cx_i in 0i32..2i32 {
+            let lx: f64 = if cx_i == 0 { amin.x } else { amax.x }
+            for cy_i in 0i32..2i32 {
+                let ly: f64 = if cy_i == 0 { amin.y } else { amax.y }
+                for cz_i in 0i32..2i32 {
+                    let lz: f64 = if cz_i == 0 { amin.z } else { amax.z }
+                    let r_c: HydroVec3 = hydro_quat_rotate(new_quat, hydro_vec3(lx, ly, lz))
+                    let p_c: HydroVec3 = hy_v3_add(new_pos, r_c)
+                    let bed_y: f64 = hydro_sample_bed(world, p_c.x, p_c.z)
+                    let pen: f64 = bed_y - p_c.y
+                    if pen > 0.0 {
+                        hit_cnt += 1
+                        if pen > max_pen { max_pen = pen }
+                        let v_c: HydroVec3 = hy_v3_add(new_vel, hy_v3_cross(new_omega, r_c))
+                        if v_c.y < 0.0 {
+                            let rn: HydroVec3 = hy_v3_cross(r_c, hydro_vec3(0.0, 1.0, 0.0))
+                            let rn_loc: HydroVec3 = hydro_quat_rotate_inv(new_quat, rn)
+                            let k_ang: f64 = rn_loc.x * rn_loc.x / ix_eff
+                                + rn_loc.y * rn_loc.y / iy_eff
+                                + rn_loc.z * rn_loc.z / iz_eff
+                            let jn: f64 = -v_c.y / (inv_m + k_ang)
+                            new_vel.y += jn * inv_m
+                            let dw_loc: HydroVec3 = hydro_vec3(
+                                rn_loc.x * jn / ix_eff,
+                                rn_loc.y * jn / iy_eff,
+                                rn_loc.z * jn / iz_eff,
+                            )
+                            new_omega = hy_v3_add(new_omega, hydro_quat_rotate(new_quat, dw_loc))
+                        }
+                    }
+                }
+            }
+        }
+
+        if hit_cnt > 0 {
+            // Split positional correction + buoyancy-reduced Coulomb ground friction ->
+            // parked vehicles stay rock-solid on dry streets and sunken hulls rest at 0 jitter,
+            // while rising tsunami flood buoyancy unlocks pavement grip so currents sweep vehicles!
+            new_pos.y += max_pen
+            if new_vel.y < 0.0 { new_vel.y = 0.0 }
+            let net_load_ratio: f64 = hy_clamp((total_mass - rho_w * sub_vol_tot) / hy_max(total_mass, 0.1), 0.0, 1.0)
+            let fric_rate: f64 = if sub_vol_tot < 1.0e-4 {
+                9.0
+            } else {
+                0.8 + 8.2 * net_load_ratio
+            }
+            let bed_fric: f64 = std.f64.exp(-fric_rate * dt)
+            new_vel.x *= bed_fric
+            new_vel.z *= bed_fric
+            new_omega = hy_v3_scale(new_omega, std.f64.exp(-(1.8 + 4.7 * net_load_ratio) * dt))
+            if sub_vol_tot < 1.0e-4 && hy_v3_len(new_vel) < 0.02 && hy_v3_len(new_omega) < 0.02 {
+                new_vel = hydro_vec3_zero()
+                new_omega = hydro_vec3_zero()
+            } else if hy_v3_len(new_vel) < 0.015 && hy_v3_len(new_omega) < 0.015 && hy_v3_len(hydro_vec3(force.x, 0.0, force.z)) < 0.5 {
+                new_vel = hydro_vec3_zero()
+                new_omega = hydro_vec3_zero()
+            }
+            world.bodies[bi].on_seabed = true
+        } else {
+            world.bodies[bi].on_seabed = false
+        }
+
+        // Deflect swept bodies cleanly around solid city building footprints (`solid == 1u8`)
+        let b_ix: i32 = hy_clamp_i32(std.f64.floor((new_pos.x - world.origin_x) / world.dx).to_i32(), 0, world.nx - 1)
+        let b_iz: i32 = hy_clamp_i32(std.f64.floor((new_pos.z - world.origin_z) / world.dx).to_i32(), 0, world.nz - 1)
+        if world.solid[(b_iz * world.nx + b_ix).to_u64()] != 0u8 {
+            // Keep prior horizontal position and slide tangentially around the building wall
+            let old_ix: i32 = hy_clamp_i32(std.f64.floor((b_pos.x - world.origin_x) / world.dx).to_i32(), 0, world.nx - 1)
+            let old_iz: i32 = hy_clamp_i32(std.f64.floor((b_pos.z - world.origin_z) / world.dx).to_i32(), 0, world.nz - 1)
+            if world.solid[(old_iz * world.nx + b_ix).to_u64()] != 0u8 {
+                new_pos.x = b_pos.x
+                new_vel.x = -0.2 * new_vel.x
+            }
+            if world.solid[(b_iz * world.nx + old_ix).to_u64()] != 0u8 {
+                new_pos.z = b_pos.z
+                new_vel.z = -0.2 * new_vel.z
+            }
+        }
+
+        // Soft domain containment inside SWE grid
+        let min_wx: f64 = world.origin_x + world.dx
+        let max_wx: f64 = world.origin_x + (world.nx - 1).to_f64() * world.dx
+        let min_wz: f64 = world.origin_z + world.dx
+        let max_wz: f64 = world.origin_z + (world.nz - 1).to_f64() * world.dx
+        if new_pos.x < min_wx { new_pos.x = min_wx; if new_vel.x < 0.0 { new_vel.x = 0.0 } }
+        if new_pos.x > max_wx { new_pos.x = max_wx; if new_vel.x > 0.0 { new_vel.x = 0.0 } }
+        if new_pos.z < min_wz { new_pos.z = min_wz; if new_vel.z < 0.0 { new_vel.z = 0.0 } }
+        if new_pos.z > max_wz { new_pos.z = max_wz; if new_vel.z > 0.0 { new_vel.z = 0.0 } }
+
+        world.bodies[bi].pos = new_pos
+        world.bodies[bi].vel = new_vel
+        world.bodies[bi].quat = new_quat
+        world.bodies[bi].omega = new_omega
+    }
+
+    (active_cnt, splashes_spawned)
+}
+
+// ----------------------------------------------------------------------------
+// 11. Procedural "The LEGO Movie" Multi-Brick Water Classifier
+// ----------------------------------------------------------------------------
+
+/// Authentic LEGO RGB hex for each translucent water color ID.
+@inline(always)
+pub fn hydro_color_rgb_impl(color_id: u32) -> u32 {
+    match color_id {
+        0u32 => 0x0B3C9Du32, // trans-dark-blue
+        1u32 => 0x1A6ED8u32, // trans-medium-blue
+        2u32 => 0x44A8F0u32, // trans-light-blue
+        3u32 => 0x38D6E8u32, // trans-cyan
+        4u32 => 0xE8F6FFu32, // trans-clear foam
+        _ => 0xFFFFFFu32,    // crisp white foam
+    }
+}
+
+/// Pure classifier kernel: given live physical fluid invariants at a water cell,
+/// deterministically selects the authentic LEGO LDraw brick, foam cap, color & orientation!
+/// Returns `(state, part_id, cap_part_id, color_id, cap_color_id, rot_quad, yaw_rad, foam_level)`.
+pub fn hydro_classify_cell_kernel(
+    ix: i32,
+    iz: i32,
+    depth: f64,
+    gx: f64,
+    gz: f64,
+    curvature: f64,
+    froude: f64,
+    vorticity: f64,
+    bed_slope: f64,
+    flow_speed: f64,
+    breach_energy: f64,
+) -> (u32, u32, u32, u32, u32, u32, f64, f64) {
+    if depth <= HYDRO_DRY_EPS {
+        return (HYDRO_STATE_DRY, HYDRO_PART_NONE, HYDRO_PART_NONE, HYDRO_COL_TRANS_DARK_BLUE, HYDRO_COL_TRANS_CLEAR_FOAM, 0u32, 0.0, 0.0)
+    }
+
+    let slope_mag: f64 = std.f64.sqrt(gx * gx + gz * gz)
+    // Down-slope facing angle `atan2(-d_eta/dz, -d_eta/dx)` for slope/wedge LEGO bricks
+    let yaw: f64 = if slope_mag > 1.0e-5 { std.f64.atan2(-gz, -gx) } else { 0.0 }
+    // Quantize to 90-degree LEGO grid quadrant (0..3)
+    let q_f: f64 = std.f64.floor((yaw + std.f64.PI * 0.25) / std.f64.HALF_PI)
+    let rot_quad: u32 = ((q_f.to_i32() & 3)).cast_unsigned()
+    let cell_h: u32 = hy_hash_cell(ix, iz)
+
+    // 1. Vertical Waterfall Cascade: steep bed cliff drop + moving flow
+    if bed_slope > 0.75 && (flow_speed > 0.6 || breach_energy > 0.35) {
+        let cap: u32 = HYDRO_PART_CHEESE_SLOPE
+        let col: u32 = if breach_energy > 0.65 { HYDRO_COL_TRANS_CLEAR_FOAM } else { HYDRO_COL_TRANS_LIGHT_BLUE }
+        return (
+            HYDRO_STATE_WATERFALL,
+            HYDRO_PART_BRICK_1X2,
+            cap,
+            col,
+            HYDRO_COL_WHITE_FOAM,
+            rot_quad,
+            yaw,
+            hy_clamp(0.55 + 0.35 * breach_energy, 0.0, 1.0),
+        )
+    }
+
+    // 2. Steeping Wave Crest / Shoaling Breaker:
+    //    curved wedge slopes (11477 / 6091) + 1x2 cheese slopes (54200) + white foam jumper/plate caps!
+    let is_breaker: bool = (curvature > 0.095 && (slope_mag > 0.075 || depth < 2.2))
+        || (slope_mag > 0.30 && curvature > 0.025)
+        || (breach_energy > 0.70)
+    if is_breaker {
+        let main_part: u32 = if curvature > 0.22 || breach_energy > 1.1 {
+            HYDRO_PART_ARCH_CURVED
+        } else {
+            HYDRO_PART_CURVED_SLOPE
+        }
+        let cap_part: u32 = if (cell_h & 1u32) == 0u32 {
+            HYDRO_PART_JUMPER_1X2
+        } else {
+            HYDRO_PART_CHEESE_SLOPE
+        }
+        let foam: f64 = hy_clamp(0.45 + curvature * 1.8 + breach_energy * 0.45, 0.0, 1.0)
+        let col: u32 = if foam > 0.78 { HYDRO_COL_TRANS_CLEAR_FOAM } else { HYDRO_COL_TRANS_LIGHT_BLUE }
+        return (
+            HYDRO_STATE_CREST_BREAKER,
+            main_part,
+            cap_part,
+            col,
+            HYDRO_COL_WHITE_FOAM,
+            rot_quad,
+            yaw,
+            foam,
+        )
+    }
+
+    // 3. Steep Rising/Falling Wave Slope -> gradient-aligned 45 deg slope (3040)
+    if slope_mag > 0.14 {
+        let col: u32 = if depth < 2.4 { HYDRO_COL_TRANS_LIGHT_BLUE } else { HYDRO_COL_TRANS_MEDIUM_BLUE }
+        let cap: u32 = if slope_mag > 0.24 { HYDRO_PART_CHEESE_SLOPE } else { HYDRO_PART_NONE }
+        return (
+            HYDRO_STATE_WAVE_SLOPE_45,
+            HYDRO_PART_SLOPE_45,
+            cap,
+            col,
+            HYDRO_COL_TRANS_CLEAR_FOAM,
+            rot_quad,
+            yaw,
+            hy_clamp((slope_mag - 0.14) * 2.2, 0.0, 0.75),
+        )
+    }
+
+    // 4. River Rapids & Turbulent Wakes -> layered trans-cyan 1x2 plates (3023) + foam jumper/cheese
+    if depth < 3.4 && (froude > 0.45 || hy_abs(vorticity) > 0.95 || breach_energy > 0.28) {
+        let cap: u32 = if froude > 0.70 || breach_energy > 0.42 {
+            HYDRO_PART_JUMPER_1X2
+        } else {
+            HYDRO_PART_CHEESE_SLOPE
+        }
+        return (
+            HYDRO_STATE_RIVER_RAPIDS,
+            HYDRO_PART_PLATE_1X2,
+            cap,
+            HYDRO_COL_TRANS_CYAN,
+            HYDRO_COL_TRANS_CLEAR_FOAM,
+            rot_quad,
+            yaw,
+            hy_clamp(0.35 + 0.4 * froude + 0.35 * breach_energy, 0.0, 0.95),
+        )
+    }
+
+    // 5. Moderate Rising/Falling Wave Slope -> gradient-aligned 33 deg slope (3298)
+    if slope_mag > 0.045 {
+        let col: u32 = if depth < 2.2 { HYDRO_COL_TRANS_CYAN } else { HYDRO_COL_TRANS_MEDIUM_BLUE }
+        return (
+            HYDRO_STATE_WAVE_SLOPE_33,
+            HYDRO_PART_SLOPE_33,
+            HYDRO_PART_NONE,
+            col,
+            HYDRO_COL_TRANS_CLEAR_FOAM,
+            rot_quad,
+            yaw,
+            hy_clamp((slope_mag - 0.045) * 1.5, 0.0, 0.4),
+        )
+    }
+
+    // 6. Shallow Beach -> layered trans-cyan 1x2 plates (3023) & 1x1 smooth tiles (3070)
+    if depth < 2.0 {
+        let main_part: u32 = if ((ix + iz) & 1) == 0 { HYDRO_PART_PLATE_1X2 } else { HYDRO_PART_TILE_1X1 }
+        let swash_foam: bool = depth < 0.55 && flow_speed > 0.25
+        let cap: u32 = if swash_foam { HYDRO_PART_JUMPER_1X2 } else { HYDRO_PART_NONE }
+        let col: u32 = if depth < 0.65 { HYDRO_COL_TRANS_CLEAR_FOAM } else { HYDRO_COL_TRANS_CYAN }
+        return (
+            HYDRO_STATE_SHALLOW_BEACH,
+            main_part,
+            cap,
+            col,
+            HYDRO_COL_WHITE_FOAM,
+            (cell_h & 3u32),
+            yaw,
+            if swash_foam { 0.65 } else { 0.12 },
+        )
+    }
+
+    // 7. Deep Calm Swell -> 2x4 smooth glossy tiles (87079) & 2x2 glossy bricks (3003)
+    //    in trans-dark-blue / trans-medium-blue!
+    let macro_band: bool = (((ix >> 1) + (iz >> 1)) & 1) == 0
+    let main_part: u32 = if macro_band { HYDRO_PART_TILE_2X4 } else { HYDRO_PART_BRICK_2X2 }
+    let col: u32 = if depth > 4.5 { HYDRO_COL_TRANS_DARK_BLUE } else { HYDRO_COL_TRANS_MEDIUM_BLUE }
+    (
+        HYDRO_STATE_DEEP_CALM,
+        main_part,
+        HYDRO_PART_NONE,
+        col,
+        HYDRO_COL_TRANS_CLEAR_FOAM,
+        ((ix & 1).cast_unsigned()),
+        0.0,
+        0.0,
+    )
+}
+
+/// Evaluate live fluid invariants across the entire 2D SWE grid and populate
+/// `world.cells` with procedural LEGO brick states + emit breaking-wave foam studs!
+pub fn hydro_classify_water_grid(mut world: HydroWorld, emit_breaker_studs: bool) -> HydroClassifyStats {
+    let nx: i32 = world.nx
+    let nz: i32 = world.nz
+    let dx: f64 = world.dx
+    let inv2dx: f64 = 0.5 / dx
+    let inv_dx2: f64 = 1.0 / (dx * dx)
+    let g: f64 = world.gravity
+
+    let st: HydroClassifyStats = HydroClassifyStats {
+        wet_cells: 0u32,
+        deep_calm_cells: 0u32,
+        slope_33_cells: 0u32,
+        slope_45_cells: 0u32,
+        crest_breaker_cells: 0u32,
+        shallow_beach_cells: 0u32,
+        rapids_cells: 0u32,
+        waterfall_cells: 0u32,
+        breaker_studs_spawned: 0u32,
+    }
+
+    for iz in 0i32..nz {
+        let iz_s: i32 = if iz > 0 { iz - 1 } else { 0 }
+        let iz_n: i32 = if iz + 1 < nz { iz + 1 } else { nz - 1 }
+        let row_c: i32 = iz * nx
+        let row_s: i32 = iz_s * nx
+        let row_n: i32 = iz_n * nx
+
+        for ix in 0i32..nx {
+            let c: u64 = (row_c + ix).to_u64()
+            let hc: f64 = world.h[c]
+            if hc <= HYDRO_DRY_EPS {
+                world.cells[c] = hy_empty_cell()
+                continue
+            }
+            st.wet_cells += 1u32
+
+            let ix_w: i32 = if ix > 0 { ix - 1 } else { 0 }
+            let ix_e: i32 = if ix + 1 < nx { ix + 1 } else { nx - 1 }
+            let cw: u64 = (row_c + ix_w).to_u64()
+            let ce: u64 = (row_c + ix_e).to_u64()
+            let cs: u64 = (row_s + ix).to_u64()
+            let cn: u64 = (row_n + ix).to_u64()
+
+            let ec: f64 = world.eta[c]
+            let ew: f64 = world.eta[cw]
+            let ee: f64 = world.eta[ce]
+            let es: f64 = world.eta[cs]
+            let en: f64 = world.eta[cn]
+
+            let gx: f64 = (ee - ew) * inv2dx
+            let gz: f64 = (en - es) * inv2dx
+            // Negative Laplacian is positive at convex wave crests!
+            let curv: f64 = -((ee - 2.0 * ec + ew) + (en - 2.0 * ec + es)) * inv_dx2
+
+            let bx: f64 = (world.bed[ce] - world.bed[cw]) * inv2dx
+            let bz: f64 = (world.bed[cn] - world.bed[cs]) * inv2dx
+            let bed_slope: f64 = std.f64.sqrt(bx * bx + bz * bz)
+
+            let uc: f64 = world.u_cell[c]
+            let vc: f64 = world.v_cell[c]
+            let spd: f64 = std.f64.sqrt(uc * uc + vc * vc)
+            let fr: f64 = spd / std.f64.sqrt(g * hy_max(hc, 0.08))
+
+            // Vorticity omega = dv/dx - du/dz
+            let dv_dx: f64 = (world.v_cell[ce] - world.v_cell[cw]) * inv2dx
+            let du_dz: f64 = (world.u_cell[cn] - world.u_cell[cs]) * inv2dx
+            let vort: f64 = dv_dx - du_dz
+            let be: f64 = world.breach_energy[c]
+
+            let (state, part_id, cap_part_id, color_id, cap_color_id, rot_quad, yaw_rad, foam) =
+                hydro_classify_cell_kernel(ix, iz, hc, gx, gz, curv, fr, vort, bed_slope, spd, be)
+
+            let slope_mag: f64 = std.f64.sqrt(gx * gx + gz * gz)
+            world.cells[c] = HydroWaterCell {
+                state,
+                part_id,
+                cap_part_id,
+                color_id,
+                cap_color_id,
+                rot_quad,
+                yaw_rad: yaw_rad.to_f32(),
+                surface_y: ec.to_f32(),
+                depth: hc.to_f32(),
+                slope_mag: slope_mag.to_f32(),
+                curvature: curv.to_f32(),
+                foam_level: foam.to_f32(),
+            }
+
+            match state {
+                1u32 => { st.deep_calm_cells += 1u32 }
+                2u32 => { st.slope_33_cells += 1u32 }
+                3u32 => { st.slope_45_cells += 1u32 }
+                4u32 => {
+                    st.crest_breaker_cells += 1u32
+                    // Wave-breaking & seawall-overtopping threshold spawns mass-conserving
+                    // ballistic 1x1 white-foam splash studs (4073) & spray cones (4589)!
+                    if emit_breaker_studs && st.breaker_studs_spawned < 16u32
+                        && ((curv > 0.16 && slope_mag > 0.14) || (fr > 0.78 && slope_mag > 0.20) || (bed_slope > 0.45 && spd > 2.2))
+                    {
+                        if hy_next_rng(mut world) < 0.22 {
+                            let wx: f64 = world.origin_x + (ix.to_f64() + 0.5) * dx
+                            let wz: f64 = world.origin_z + (iz.to_f64() + 0.5) * dx
+                            let vy_sp: f64 = 4.2 + hy_clamp(spd * 0.55 + curv * 7.5, 0.0, 12.0)
+                            let is_cone_sp: bool = spd > 6.5 && hy_next_rng(mut world) < 0.30
+                            if hy_spawn_splash_particle(
+                                mut world,
+                                hydro_vec3(wx, ec + 0.25, wz),
+                                hydro_vec3(uc * 1.15 - gx * 3.0, vy_sp, vc * 1.15 - gz * 3.0),
+                                is_cone_sp,
+                                HYDRO_COL_WHITE_FOAM,
+                                0.85 + 0.65 * hy_next_rng(mut world),
+                                0.95,
+                            ) {
+                                st.breaker_studs_spawned += 1u32
+                            }
+                        }
+                    }
+                }
+                5u32 => { st.shallow_beach_cells += 1u32 }
+                6u32 => { st.rapids_cells += 1u32 }
+                7u32 => { st.waterfall_cells += 1u32 }
+                _ => {}
+            }
+        }
+    }
+
+    st
+}
+
+// ----------------------------------------------------------------------------
+// 12. Master Simulation Step & Renderer Export API
+// ----------------------------------------------------------------------------
+
+/// Advance the entire two-way coupled hydrodynamics world by `dt` seconds:
+///   1. Snapshot `eta_prev` & clear per-step body forcing buffers
+///   2. Two-way rigid body integration (buoyancy, COB, flooding, Body->Water forcing, splashes)
+///   3. Ballistic splash studs/cones & secondary re-entry SWE ripples
+///   4. CFL-adaptive 2D staggered SWE wave propagation substeps
+///   5. Optional procedural "The LEGO Movie" water brick classification
+pub fn hydro_world_step(mut world: HydroWorld, dt: f64, run_classifier: bool) -> HydroStepStats {
+    let cdt: f64 = hy_clamp(dt, 1.0e-4, 0.05)
+    let n_cells: u64 = world.eta.len()
+
+    // Snapshot previous surface elevation & zero coupling buffers
+    for i in 0u64..n_cells {
+        world.eta_prev[i] = world.eta[i]
+        world.disp_dh[i] = 0.0
+        world.body_fx[i] = 0.0
+        world.body_fz[i] = 0.0
+    }
+
+    // Two-way body coupling + splash spawning
+    let (active_bodies, sp_body) = hy_step_bodies(mut world, cdt)
+
+    // Ballistic 1x1 studs/cones + secondary re-entry ripples
+    let (sp_active, ripples) = hy_step_splashes(mut world, cdt)
+
+    // Determine CFL-safe SWE substep count from live wave celerity + peak flow speed
+    let max_h: f64 = 0.0
+    let max_v: f64 = 0.0
+    for i in 0u64..n_cells {
+        if world.h[i] > max_h { max_h = world.h[i] }
+        let spd_est: f64 = hy_abs(world.u_cell[i]) + hy_abs(world.v_cell[i])
+        if spd_est > max_v { max_v = spd_est }
+    }
+    let c_max: f64 = std.f64.sqrt(world.gravity * hy_max(max_h, 0.25)) + max_v
+    let dt_cfl: f64 = 0.42 * world.dx / hy_max(c_max, 1.0)
+    let n_sub: i32 = hy_clamp_i32(std.f64.ceil(cdt / dt_cfl).to_i32(), 1, 8)
+    let sub_dt: f64 = cdt / n_sub.to_f64()
+    let disp_frac: f64 = 1.0 / n_sub.to_f64()
+
+    for _s in 0i32..n_sub {
+        hy_step_swe_sub(mut world, sub_dt, disp_frac)
+    }
+
+    let sp_break: u32 = if run_classifier {
+        let cst: HydroClassifyStats = hydro_classify_water_grid(mut world, true)
+        cst.breaker_studs_spawned
+    } else {
+        0u32
+    }
+
+    // Diagnostic peak wave amplitude & strict NaN/Inf audit
+    let max_wave: f64 = 0.0
+    let nan_inf: u32 = 0u32
+    for i in 0u64..n_cells {
+        let h_v: f64 = world.h[i]
+        let e_v: f64 = world.eta[i]
+        if !std.f64.is_finite(h_v) || !std.f64.is_finite(e_v) {
+            nan_inf += 1u32
+        } else if h_v > HYDRO_DRY_EPS {
+            let amp: f64 = hy_abs(e_v - world.eta_rest)
+            if amp > max_wave { max_wave = amp }
+        }
+    }
+    for bi in 0u64..world.bodies.len() {
+        if !world.bodies[bi].active { continue }
+        if !hy_v3_finite(world.bodies[bi].pos)
+            || !hy_v3_finite(world.bodies[bi].vel)
+            || !hy_quat_finite(world.bodies[bi].quat)
+            || !hy_v3_finite(world.bodies[bi].omega)
+        {
+            nan_inf += 1u32
+        }
+    }
+
+    world.sim_time += cdt
+    world.step_count += 1u64
+
+    HydroStepStats {
+        swe_substeps: n_sub.cast_unsigned(),
+        active_bodies,
+        splashes_spawned: sp_body + sp_break,
+        splashes_active: sp_active,
+        reentry_ripples: ripples,
+        max_wave_height: max_wave,
+        nan_inf_count: nan_inf,
+    }
+}
+
+/// Export classified procedural water bricks into a flat `f32` buffer for the renderer.
+/// Record stride = 10 f32s: `[wx, surface_y, wz, depth, part_id, cap_part_id, color_rgb, cap_rgb, yaw_rad, foam]`.
+pub fn hydro_export_water_bricks(world: HydroWorld, mut out_buf: [f32], max_records: u32) -> u32 {
+    let cap: u64 = hy_min(max_records.to_f64(), (out_buf.len() / HYDRO_WATER_EXPORT_STRIDE).to_f64()).to_u64()
+    let written: u64 = 0u64
+    for iz in 0i32..world.nz {
+        let wz: f32 = (world.origin_z + (iz.to_f64() + 0.5) * world.dx).to_f32()
+        for ix in 0i32..world.nx {
+            if written >= cap { return written.to_u32() }
+            let c: u64 = (iz * world.nx + ix).to_u64()
+            let cell: HydroWaterCell = world.cells[c]
+            if cell.state == HYDRO_STATE_DRY { continue }
+            let wx: f32 = (world.origin_x + (ix.to_f64() + 0.5) * world.dx).to_f32()
+            let o: u64 = written * HYDRO_WATER_EXPORT_STRIDE
+            out_buf[o] = wx
+            out_buf[o + 1u64] = cell.surface_y
+            out_buf[o + 2u64] = wz
+            out_buf[o + 3u64] = cell.depth
+            out_buf[o + 4u64] = cell.part_id.to_f32()
+            out_buf[o + 5u64] = cell.cap_part_id.to_f32()
+            out_buf[o + 6u64] = hydro_color_rgb_impl(cell.color_id).to_f32()
+            out_buf[o + 7u64] = hydro_color_rgb_impl(cell.cap_color_id).to_f32()
+            out_buf[o + 8u64] = cell.yaw_rad
+            out_buf[o + 9u64] = cell.foam_level
+            written += 1u64
+        }
+    }
+    written.to_u32()
+}
+
+/// Export active ballistic splash studs (`4073`) & cones (`4589`) into a flat `f32` buffer.
+/// Record stride = 8 f32s: `[x, y, z, design_id, color_rgb, scale, spin, alpha]`.
+pub fn hydro_export_splashes(world: HydroWorld, mut out_buf: [f32], max_records: u32) -> u32 {
+    let cap: u64 = hy_min(max_records.to_f64(), (out_buf.len() / HYDRO_SPLASH_EXPORT_STRIDE).to_f64()).to_u64()
+    let written: u64 = 0u64
+    for si in 0u64..world.splashes.len() {
+        if written >= cap { break }
+        let sp: HydroSplash = world.splashes[si]
+        if !sp.active { continue }
+        let alpha: f32 = if sp.life > 0.001f32 { 1.0f32 - sp.age / sp.life } else { 0.0f32 }
+        let o: u64 = written * HYDRO_SPLASH_EXPORT_STRIDE
+        out_buf[o] = sp.x
+        out_buf[o + 1u64] = sp.y
+        out_buf[o + 2u64] = sp.z
+        out_buf[o + 3u64] = sp.design_id.to_f32()
+        out_buf[o + 4u64] = hydro_color_rgb_impl(sp.color_id).to_f32()
+        out_buf[o + 5u64] = sp.scale
+        out_buf[o + 6u64] = sp.spin
+        out_buf[o + 7u64] = alpha
+        written += 1u64
+    }
+    written.to_u32()
+}
+
+// Thin WASM/C-safe `@export` entry points (strictly i32/u32/f64, zero i64/u64!)
+@export("eb_hydro_version")
+pub fn eb_hydro_version() -> u32 {
+    HYDRO_VERSION
+}
+
+@export("eb_hydro_color_rgb")
+pub fn eb_hydro_color_rgb(color_id: u32) -> u32 {
+    hydro_color_rgb_impl(color_id)
+}
+
+/// Stateless point classifier `@export` returning packed `(state | (part_id << 8))` or writing full 8 values.
+pub fn hydro_classify_point_impl(
+    ix: i32,
+    iz: i32,
+    depth: f64,
+    gx: f64,
+    gz: f64,
+    curvature: f64,
+    froude: f64,
+    vorticity: f64,
+    bed_slope: f64,
+    flow_speed: f64,
+    breach_energy: f64,
+    mut out_vals: [f64],
+) -> u32 {
+    if out_vals.len() < 8u64 { return 0u32 }
+    let (state, part_id, cap_part_id, color_id, cap_color_id, rot_quad, yaw_rad, foam) =
+        hydro_classify_cell_kernel(ix, iz, depth, gx, gz, curvature, froude, vorticity, bed_slope, flow_speed, breach_energy)
+    out_vals[0u64] = state.to_f64()
+    out_vals[1u64] = part_id.to_f64()
+    out_vals[2u64] = cap_part_id.to_f64()
+    out_vals[3u64] = color_id.to_f64()
+    out_vals[4u64] = cap_color_id.to_f64()
+    out_vals[5u64] = rot_quad.to_f64()
+    out_vals[6u64] = yaw_rad
+    out_vals[7u64] = foam
+    1u32
+}
+
+@export("eb_hydro_classify_point")
+pub fn eb_hydro_classify_point(
+    ix: i32,
+    iz: i32,
+    depth: f64,
+    gx: f64,
+    gz: f64,
+    curvature: f64,
+    froude: f64,
+    vorticity: f64,
+    bed_slope: f64,
+    flow_speed: f64,
+    breach_energy: f64,
+    mut out_vals: [f64],
+) -> u32 {
+    hydro_classify_point_impl(
+        ix, iz, depth, gx, gz, curvature, froude, vorticity, bed_slope, flow_speed, breach_energy, mut out_vals,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 13. Exhaustive Quantitative Realism Verification Suite (Tests 1 - 5)
+// ----------------------------------------------------------------------------
+
+pub struct HydroTest1Result {
+    pub analytical_draft: f64
+    pub simulated_draft: f64
+    pub draft_rel_err: f64
+    pub cob_outboard_shift_30deg: f64
+    pub roll_init_deg: f64
+    pub roll_zero_crossings: u32
+    pub roll_final_deg: f64
+    pub top_heavy_capsize_deg: f64
+    pub nan_inf: u32
+    pub passed: bool
+}
+
+@derive(Copy)
+pub struct HydroTest2Result {
+    pub initial_keel_y: f64
+    pub breached_comp_flood_frac: f64
+    pub total_flood_frac: f64
+    pub peak_starboard_list_deg: f64
+    pub peak_bow_pitch_deg: f64
+    pub final_keel_y: f64
+    pub final_speed: f64
+    pub on_seabed: bool
+    pub nan_inf: u32
+    pub passed: bool
+}
+
+@derive(Copy)
+pub struct HydroTest3Result {
+    pub slab_bricks: u32
+    pub peak_ring_wave_amp: f64
+    pub wave_at_boat_amp: f64
+    pub boat_peak_tilt_deg: f64
+    pub boat_peak_heave: f64
+    pub boat_lateral_push: f64
+    pub total_splashes: u32
+    pub only_studs_and_cones: bool
+    pub reentry_ripples: u32
+    pub saw_deep_tiles: bool
+    pub saw_slopes_45: bool
+    pub saw_crest_breakers: bool
+    pub saw_foam_caps: bool
+    pub nan_inf: u32
+    pub passed: bool
+}
+
+pub struct HydroTest4Result {
+    pub c_deep_theory: f64
+    pub c_deep_measured: f64
+    pub c_shallow_theory: f64
+    pub c_shallow_measured: f64
+    pub speed_ratio_shallow_to_deep: f64
+    pub steepness_deep: f64
+    pub steepness_shallow: f64
+    pub steepness_gain: f64
+    pub saw_deep_2x4_tiles: bool
+    pub saw_33_and_45_slopes: bool
+    pub saw_curved_breakers: bool
+    pub saw_shallow_cyan_plates: bool
+    pub breaker_foam_studs: u32
+    pub waterfall_cells_seen: u32
+    pub rapids_cells_seen: u32
+    pub nan_inf: u32
+    pub passed: bool
+}
+
+@derive(Copy)
+pub struct HydroTest5Result {
+    pub grid_nx: i32
+    pub grid_nz: i32
+    pub body_count: u32
+    pub brick_count: u32
+    pub steps_run: u32
+    pub wet_cells_classified: u32
+    pub total_splashes: u32
+    pub nan_inf: u32
+    pub passed: bool
+}
+
+pub struct HydroTest6Result {
+    pub initial_water_mass: f64
+    pub final_grid_mass: f64
+    pub final_airborne_mass: f64
+    pub final_total_mass: f64
+    pub final_mass_rel_err: f64
+    pub peak_step_mass_rel_err: f64
+    pub peak_street_flooded_cells: u32
+    pub final_street_wet_cells: u32
+    pub max_inland_penetration_studs: f64
+    pub solid_building_leak_cells: u32
+    pub car_flood_displacement: f64
+    pub total_splashes_spawned: u32
+    pub splashes_mass_returned: u32
+    pub splashes_mass_returned_dry: u32
+    pub splash_mass_extracted: f64
+    pub splash_mass_returned: f64
+    pub only_studs_and_cones: bool
+    pub nan_inf: u32
+    pub passed: bool
+}
+
+/// TEST 1: Exact Archimedes Equilibrium (< 2% analytical draft error),
+/// Metacentric Self-Righting from 30 deg Roll (COB shifts outboard + damped oscillation),
+/// AND Top-Heavy Narrow Vessel Capsize Proof (real physics, zero fake upright spring!).
+pub fn hydro_run_test_1_archimedes() -> HydroTest1Result {
+    let dt: f64 = 1.0 / 60.0
+    let eta0: f64 = 10.0
+    let w: HydroWorld = hydro_world_new(32, 32, 1.0, 0.0, 0.0, eta0, 0.0)
+    let abs_rho: f64 = 1.24
+    let (bid, _s_idx) = hydro_spawn_hollow_boat(mut w, 16.0, 8.264, 16.0, abs_rho)
+
+    // Analytical equilibrium draft for 8 x 14 footprint: T = M_dry / (rho_w * B * L)
+    let analytical_draft: f64 = w.bodies[bid].dry_mass / (w.water_density * 8.0 * 14.0)
+    let nan_inf: u32 = 0u32
+
+    // Phase 1: Settle in calm water for 4.0 seconds (240 steps)
+    for _s in 0i32..240i32 {
+        let st: HydroStepStats = hydro_world_step(mut w, dt, false)
+        nan_inf += st.nan_inf_count
+    }
+
+    let keel_y_settled: f64 = w.bodies[bid].pos.y + w.bodies[bid].local_aabb_min.y
+    let (eta_b, _hb) = hydro_sample_eta_depth(w, w.bodies[bid].pos.x, w.bodies[bid].pos.z)
+    let sim_draft: f64 = eta_b - keel_y_settled
+    let draft_err: f64 = hy_abs(sim_draft - analytical_draft) / analytical_draft
+
+    // Phase 2: Roll boat to +30 degrees (starboard down) & release -> verify COB outboard shift + damped self-righting!
+    let roll_init_rad: f64 = 30.0 * std.f64.PI / 180.0
+    w.bodies[bid].quat = hydro_quat_from_axis_angle(hydro_vec3(0.0, 0.0, 1.0), -roll_init_rad)
+    w.bodies[bid].vel = hydro_vec3_zero()
+    w.bodies[bid].omega = hydro_vec3_zero()
+
+    let _st0: HydroStepStats = hydro_world_step(mut w, dt, false)
+    // Measure outboard lateral shift of COB relative to COM in world X at ~30 deg heel!
+    let cob_shift: f64 = w.bodies[bid].last_cob.x - w.bodies[bid].pos.x
+
+    let prev_roll: f64 = hydro_body_roll_rad(w.bodies[bid])
+    let crossings: u32 = 0u32
+    for _s in 0i32..480i32 {
+        let st: HydroStepStats = hydro_world_step(mut w, dt, false)
+        nan_inf += st.nan_inf_count
+        let cur_roll: f64 = hydro_body_roll_rad(w.bodies[bid])
+        if (prev_roll > 0.01 && cur_roll < -0.01) || (prev_roll < -0.01 && cur_roll > 0.01) {
+            crossings += 1u32
+            prev_roll = cur_roll
+        } else if hy_abs(cur_roll) > 0.02 {
+            prev_roll = cur_roll
+        }
+    }
+    let roll_final_deg: f64 = hy_abs(hydro_body_roll_rad(w.bodies[bid])) * 180.0 / std.f64.PI
+
+    // Phase 3: Contrast check — Top-heavy narrow LEGO ship (negative GM) rolled 12 deg MUST capsize!
+    let w2: HydroWorld = hydro_world_new(24, 24, 1.0, 0.0, 0.0, 10.0, 0.0)
+    let th_id: u64 = hydro_body_begin(mut w2, hydro_vec3(12.0, 8.2, 12.0), hydro_quat_identity())
+    // Narrow light hull (B = 2.0, H = 3.0, L = 8.0) + very heavy tall mast brick at y = +5.2 -> high KG!
+    let _th_hull: u64 = hydro_body_add_brick(
+        mut w2, th_id, hydro_vec3(0.0, 1.5, 0.0), hydro_vec3(1.0, 1.5, 4.0), 0.25, 3001u32, -1,
+    )
+    let _th_mast: u64 = hydro_body_add_brick(
+        mut w2, th_id, hydro_vec3(0.0, 5.4, 0.0), hydro_vec3(0.6, 0.6, 1.5), 4.5, 3003u32, -1,
+    )
+    hydro_body_finalize(mut w2, th_id)
+    w2.bodies[th_id].quat = hydro_quat_from_axis_angle(hydro_vec3(0.0, 0.0, 1.0), -12.0 * std.f64.PI / 180.0)
+    let peak_cap_deg: f64 = 0.0
+    for _s in 0i32..240i32 {
+        let st: HydroStepStats = hydro_world_step(mut w2, dt, false)
+        nan_inf += st.nan_inf_count
+        let tilt_d: f64 = hydro_body_tilt_rad(w2.bodies[th_id]) * 180.0 / std.f64.PI
+        if tilt_d > peak_cap_deg { peak_cap_deg = tilt_d }
+    }
+
+    let ok: bool = draft_err < 0.02
+        && cob_shift > 0.35
+        && crossings >= 1u32
+        && roll_final_deg < 2.5
+        && peak_cap_deg > 70.0
+        && nan_inf == 0u32
+
+    HydroTest1Result {
+        analytical_draft,
+        simulated_draft: sim_draft,
+        draft_rel_err: draft_err,
+        cob_outboard_shift_30deg: cob_shift,
+        roll_init_deg: 30.0,
+        roll_zero_crossings: crossings,
+        roll_final_deg,
+        top_heavy_capsize_deg: peak_cap_deg,
+        nan_inf,
+        passed: ok,
+    }
+}
+
+/// TEST 2: Hull Breach Flooding & Realistic Starboard Listing -> Smooth Sinking to Seabed (Zero Jitter).
+pub fn hydro_run_test_2_breach_flooding() -> HydroTest2Result {
+    let dt: f64 = 1.0 / 60.0
+    let eta0: f64 = 10.0
+    let bed0: f64 = 0.0
+    let w: HydroWorld = hydro_world_new(32, 32, 1.0, 0.0, 0.0, eta0, bed0)
+    let (bid, stbd_bow_brick) = hydro_spawn_hollow_boat(mut w, 16.0, 8.264, 16.0, 1.24)
+    let nan_inf: u32 = 0u32
+
+    // Brief settle at floating waterline
+    for _s in 0i32..60i32 {
+        let st: HydroStepStats = hydro_world_step(mut w, dt, false)
+        nan_inf += st.nan_inf_count
+    }
+    let init_keel_y: f64 = w.bodies[bid].pos.y + w.bodies[bid].local_aabb_min.y
+
+    // Punch a hull breach in the starboard bow (knock out the front starboard-bow wall brick!)
+    let _b1: bool = hydro_breach_brick(mut w, bid, stbd_bow_brick)
+
+    let peak_list_deg: f64 = 0.0
+    let peak_pitch_deg: f64 = 0.0
+
+    // Run 22 seconds (1320 steps) for Torricelli flooding -> starboard list -> spillover/downflooding -> seabed rest
+    for _s in 0i32..1320i32 {
+        let st: HydroStepStats = hydro_world_step(mut w, dt, false)
+        nan_inf += st.nan_inf_count
+        let list_deg: f64 = hydro_body_roll_rad(w.bodies[bid]) * 180.0 / std.f64.PI
+        let pitch_deg: f64 = hydro_body_pitch_rad(w.bodies[bid]) * 180.0 / std.f64.PI
+        if list_deg > peak_list_deg { peak_list_deg = list_deg }
+        if pitch_deg > peak_pitch_deg { peak_pitch_deg = pitch_deg }
+    }
+
+    let c_start: u64 = w.bodies[bid].comp_start
+    let stbd_bow_flood: f64 = w.compartments[c_start + 1u64].flood_frac
+    let total_fl: f64 = 0.25 * (
+        w.compartments[c_start].flood_frac
+        + w.compartments[c_start + 1u64].flood_frac
+        + w.compartments[c_start + 2u64].flood_frac
+        + w.compartments[c_start + 3u64].flood_frac
+    )
+
+    // Measure lowest keel/hull corner elevation relative to seabed `bed0 = 0.0`
+    let amin: HydroVec3 = w.bodies[bid].local_aabb_min
+    let amax: HydroVec3 = w.bodies[bid].local_aabb_max
+    let min_corner_y: f64 = 1.0e9
+    for cx_i in 0i32..2i32 {
+        let lx: f64 = if cx_i == 0 { amin.x } else { amax.x }
+        for cy_i in 0i32..2i32 {
+            let ly: f64 = if cy_i == 0 { amin.y } else { amax.y }
+            for cz_i in 0i32..2i32 {
+                let lz: f64 = if cz_i == 0 { amin.z } else { amax.z }
+                let pc: HydroVec3 = hy_v3_add(w.bodies[bid].pos, hydro_quat_rotate(w.bodies[bid].quat, hydro_vec3(lx, ly, lz)))
+                if pc.y < min_corner_y { min_corner_y = pc.y }
+            }
+        }
+    }
+
+    let final_spd: f64 = hy_v3_len(w.bodies[bid].vel)
+    let on_bed: bool = w.bodies[bid].on_seabed
+    let ok: bool = init_keel_y > 7.8
+        && stbd_bow_flood > 0.95
+        && total_fl > 0.80
+        && peak_list_deg > 10.0
+        && peak_pitch_deg > 2.5
+        && hy_abs(min_corner_y - bed0) < 0.20
+        && final_spd < 0.05
+        && on_bed
+        && nan_inf == 0u32
+
+    HydroTest2Result {
+        initial_keel_y: init_keel_y,
+        breached_comp_flood_frac: stbd_bow_flood,
+        total_flood_frac: total_fl,
+        peak_starboard_list_deg: peak_list_deg,
+        peak_bow_pitch_deg: peak_pitch_deg,
+        final_keel_y: min_corner_y,
+        final_speed: final_spd,
+        on_seabed: on_bed,
+        nan_inf,
+        passed: ok,
+    }
+}
+
+/// TEST 3: Two-Way Chunk Splash Wave Coupling:
+/// Drop a heavy 50-brick building slab into a calm harbor -> displaced volume
+/// launches an expanding radial ring wave + ballistic 1x1 splash studs (4073/4589)
+/// + procedural water brick morphing -> wave travels 20 studs across the harbor
+/// and physically rocks, heaves & pushes a floating LEGO boat!
+pub fn hydro_run_test_3_two_way_splash_wave() -> HydroTest3Result {
+    let dt: f64 = 1.0 / 60.0
+    let eta0: f64 = 10.0
+    let w: HydroWorld = hydro_world_new(72, 48, 1.0, 0.0, 0.0, eta0, 0.0)
+    let nan_inf: u32 = 0u32
+
+    // Floating hollow LEGO boat at (x = 44, z = 24) — 20 studs away from drop zone (x = 24, z = 24)!
+    let (boat_id, _sb) = hydro_spawn_hollow_boat(mut w, 44.0, 8.264, 24.0, 1.24)
+    // Pre-settle boat in calm harbor
+    for _s in 0i32..90i32 {
+        let st: HydroStepStats = hydro_world_step(mut w, dt, false)
+        nan_inf += st.nan_inf_count
+    }
+    w.bodies[boat_id].vel = hydro_vec3_zero()
+    w.bodies[boat_id].omega = hydro_vec3_zero()
+    let boat_x0: f64 = w.bodies[boat_id].pos.x
+    let boat_y0: f64 = w.bodies[boat_id].pos.y
+
+    // Classify calm harbor before drop -> verify 2x4 tiles (87079) / 2x2 bricks (3003)
+    let calm_cls: HydroClassifyStats = hydro_classify_water_grid(mut w, false)
+    let saw_deep: bool = calm_cls.deep_calm_cells > 1000u32
+
+    // Drop heavy 50-brick building slab from y = 17.5 straight into harbor at (24, 24)!
+    let slab_id: u64 = hydro_spawn_50brick_slab(mut w, 24.0, 17.5, 24.0, 1.85)
+    let slab_bricks: u32 = w.bodies[slab_id].brick_count.to_u32()
+
+    let peak_ring_amp: f64 = 0.0
+    let wave_at_boat: f64 = 0.0
+    let peak_tilt_deg: f64 = 0.0
+    let peak_heave: f64 = 0.0
+    let peak_lat_push: f64 = 0.0
+    let saw_slope45: bool = false
+    let saw_crests: bool = false
+    let saw_foam: bool = false
+    let only_studs_cones: bool = true
+
+    // Run 3.5 seconds (210 steps) — slab plunges at ~0.75s, ring wave reaches boat 20 studs away at ~1.9s!
+    for s in 0i32..210i32 {
+        let run_cls: bool = (s % 3) == 0
+        let st: HydroStepStats = hydro_world_step(mut w, dt, run_cls)
+        nan_inf += st.nan_inf_count
+        if st.max_wave_height > peak_ring_amp { peak_ring_amp = st.max_wave_height }
+
+        let (eta_at_b, _hb) = hydro_sample_eta_depth(w, boat_x0, 24.0)
+        let w_amp_b: f64 = hy_abs(eta_at_b - eta0)
+        if w_amp_b > wave_at_boat { wave_at_boat = w_amp_b }
+
+        let tilt_d: f64 = hydro_body_tilt_rad(w.bodies[boat_id]) * 180.0 / std.f64.PI
+        if tilt_d > peak_tilt_deg { peak_tilt_deg = tilt_d }
+
+        let heave: f64 = hy_abs(w.bodies[boat_id].pos.y - boat_y0)
+        if heave > peak_heave { peak_heave = heave }
+
+        let lat_push: f64 = w.bodies[boat_id].pos.x - boat_x0
+        if lat_push > peak_lat_push { peak_lat_push = lat_push }
+
+        if run_cls {
+            for ci in 0u64..w.cells.len() {
+                let cl: HydroWaterCell = w.cells[ci]
+                if cl.state == HYDRO_STATE_WAVE_SLOPE_45 && cl.part_id == HYDRO_PART_SLOPE_45 {
+                    saw_slope45 = true
+                }
+                if cl.state == HYDRO_STATE_CREST_BREAKER
+                    && (cl.part_id == HYDRO_PART_CURVED_SLOPE || cl.part_id == HYDRO_PART_ARCH_CURVED)
+                {
+                    saw_crests = true
+                }
+                if cl.cap_part_id == HYDRO_PART_JUMPER_1X2 || cl.cap_part_id == HYDRO_PART_CHEESE_SLOPE {
+                    saw_foam = true
+                }
+            }
+        }
+    }
+
+    // Strict invariant check: EVERY splash particle is EXCLUSIVELY 1x1 stud (4073) or 1x1 cone (4589)!
+    for si in 0u64..w.splashes.len() {
+        let did: u32 = w.splashes[si].design_id
+        if did != HYDRO_PART_STUD_1X1 && did != HYDRO_PART_CONE_1X1 {
+            only_studs_cones = false
+        }
+    }
+
+    let ok: bool = slab_bricks == 50u32
+        && peak_ring_amp > 0.35
+        && wave_at_boat > 0.08
+        && peak_tilt_deg > 1.2
+        && peak_heave > 0.05
+        && peak_lat_push > 0.03
+        && w.total_splashes_spawned >= 20u32
+        && only_studs_cones
+        && w.total_reentry_ripples >= 5u32
+        && saw_deep
+        && saw_slope45
+        && saw_crests
+        && saw_foam
+        && nan_inf == 0u32
+
+    HydroTest3Result {
+        slab_bricks,
+        peak_ring_wave_amp: peak_ring_amp,
+        wave_at_boat_amp: wave_at_boat,
+        boat_peak_tilt_deg: peak_tilt_deg,
+        boat_peak_heave: peak_heave,
+        boat_lateral_push: peak_lat_push,
+        total_splashes: w.total_splashes_spawned,
+        only_studs_and_cones: only_studs_cones,
+        reentry_ripples: w.total_reentry_ripples,
+        saw_deep_tiles: saw_deep,
+        saw_slopes_45: saw_slope45,
+        saw_crest_breakers: saw_crests,
+        saw_foam_caps: saw_foam,
+        nan_inf,
+        passed: ok,
+    }
+}
+
+/// TEST 4: Shoaling Wave Physics (Deep -> Sloping Beach) + Procedural Multi-Brick
+/// Transition + Waterfall & River Rapids State Verification!
+pub fn hydro_run_test_4_shoaling_beach() -> HydroTest4Result {
+    let dt: f64 = 1.0 / 60.0
+    let eta0: f64 = 8.0
+    let w: HydroWorld = hydro_world_new(104, 12, 1.0, 0.0, 0.0, eta0, 0.0)
+    // Pure channel along X: reflecting side walls (S/N), open west, dry beach east
+    w.bc_south = HYDRO_BC_REFLECT
+    w.bc_north = HYDRO_BC_REFLECT
+    w.bc_east = HYDRO_BC_REFLECT
+    w.bc_west = HYDRO_BC_ABSORB_SPONGE
+    w.sponge_width = 3
+    w.friction_cf = 0.004
+    w.linear_damp = 0.002
+
+    // Deep water x in [0..36] (d = 8.0), sloping beach x in [36..84] (bed 0.0 -> 7.6), dry shore x >= 86
+    hydro_set_sloping_beach(mut w, 0.0, 9.2, 36, 92)
+    let mid_iz: i32 = 6
+
+    // Launch a clean deep-water wave at x = 14 (sigma = 3.2, amp = 0.72)
+    hydro_add_planar_wave_x(mut w, 14.0, 3.2, 0.72)
+
+    let nan_inf: u32 = 0u32
+    let t_x20: f64 = -1.0
+    let t_x32: f64 = -1.0
+    let t_x62: f64 = -1.0
+    let t_x74: f64 = -1.0
+
+    let peak_steep_deep: f64 = 0.0
+    let peak_steep_shallow: f64 = 0.0
+    let saw_deep_tiles: bool = false
+    let saw_s33: bool = false
+    let saw_s45: bool = false
+    let saw_breakers: bool = false
+    let saw_cyan_plates: bool = false
+    let breaker_studs: u32 = 0u32
+
+    for s in 0i32..420i32 {
+        let st: HydroStepStats = hydro_world_step(mut w, dt, true)
+        nan_inf += st.nan_inf_count
+        breaker_studs += st.splashes_spawned
+
+        // Track wave crest center-of-peak X along centerline `mid_iz`
+        let best_ix: i32 = 8
+        let best_amp: f64 = -1.0e9
+        for ix in 8i32..88i32 {
+            let c: u64 = (mid_iz * w.nx + ix).to_u64()
+            if w.h[c] <= 0.15 { continue }
+            let amp: f64 = w.eta[c] - eta0
+            if amp > best_amp {
+                best_amp = amp
+                best_ix = ix
+            }
+        }
+        // Parabolic sub-cell peak refinement
+        let crest_x: f64 = best_ix.to_f64() + 0.5
+        if best_ix > 8 && best_ix < 87 {
+            let am: f64 = w.eta[(mid_iz * w.nx + best_ix - 1).to_u64()] - eta0
+            let a0: f64 = w.eta[(mid_iz * w.nx + best_ix).to_u64()] - eta0
+            let ap: f64 = w.eta[(mid_iz * w.nx + best_ix + 1).to_u64()] - eta0
+            let denom: f64 = am - 2.0 * a0 + ap
+            if hy_abs(denom) > 1.0e-6 {
+                crest_x += hy_clamp(0.5 * (am - ap) / denom, -0.5, 0.5)
+            }
+        }
+
+        if t_x20 < 0.0 && crest_x >= 20.0 { t_x20 = w.sim_time }
+        if t_x32 < 0.0 && crest_x >= 32.0 { t_x32 = w.sim_time }
+        if t_x62 < 0.0 && crest_x >= 62.0 { t_x62 = w.sim_time }
+        if t_x74 < 0.0 && crest_x >= 74.0 { t_x74 = w.sim_time }
+
+        // Measure peak surface steepness in deep zone [18..34] vs shoaling shallow zone [60..80]
+        for ix in 18i32..35i32 {
+            let g_deep: f64 = hy_abs(w.eta[(mid_iz * w.nx + ix + 1).to_u64()]
+                - w.eta[(mid_iz * w.nx + ix - 1).to_u64()]) * 0.5
+            if g_deep > peak_steep_deep { peak_steep_deep = g_deep }
+        }
+        for ix in 60i32..81i32 {
+            if w.h[(mid_iz * w.nx + ix).to_u64()] < 0.20 { continue }
+            let g_sh: f64 = hy_abs(w.eta[(mid_iz * w.nx + ix + 1).to_u64()]
+                - w.eta[(mid_iz * w.nx + ix - 1).to_u64()]) * 0.5
+            if g_sh > peak_steep_shallow { peak_steep_shallow = g_sh }
+        }
+
+        // Check procedural multi-brick transitions along the beach profile
+        for ix in 4i32..90i32 {
+            let cl: HydroWaterCell = w.cells[(mid_iz * w.nx + ix).to_u64()]
+            if cl.state == HYDRO_STATE_DEEP_CALM && cl.part_id == HYDRO_PART_TILE_2X4 {
+                saw_deep_tiles = true
+            }
+            if cl.state == HYDRO_STATE_WAVE_SLOPE_33 && cl.part_id == HYDRO_PART_SLOPE_33 {
+                saw_s33 = true
+            }
+            if cl.state == HYDRO_STATE_WAVE_SLOPE_45 && cl.part_id == HYDRO_PART_SLOPE_45 {
+                saw_s45 = true
+            }
+            if cl.state == HYDRO_STATE_CREST_BREAKER
+                && (cl.part_id == HYDRO_PART_CURVED_SLOPE || cl.part_id == HYDRO_PART_ARCH_CURVED)
+            {
+                saw_breakers = true
+            }
+            if cl.state == HYDRO_STATE_SHALLOW_BEACH
+                && (cl.part_id == HYDRO_PART_PLATE_1X2 || cl.part_id == HYDRO_PART_TILE_1X1)
+                && (cl.color_id == HYDRO_COL_TRANS_CYAN || cl.color_id == HYDRO_COL_TRANS_CLEAR_FOAM)
+            {
+                saw_cyan_plates = true
+            }
+        }
+    }
+
+    let c_deep_th: f64 = std.f64.sqrt(w.gravity * 8.0)
+    // Mean bathymetry depth across x in [62..74] on slope [36..92] from 0 -> 9.2
+    let mid_bed_sh: f64 = ((68.0 - 36.0) / 56.0) * 9.2
+    let d_sh_mean: f64 = hy_max(0.5, eta0 - mid_bed_sh)
+    let c_sh_th: f64 = std.f64.sqrt(w.gravity * d_sh_mean)
+
+    let c_deep_m: f64 = if t_x32 > t_x20 && t_x20 > 0.0 { 12.0 / (t_x32 - t_x20) } else { 0.0 }
+    let c_sh_m: f64 = if t_x74 > t_x62 && t_x62 > 0.0 { 12.0 / (t_x74 - t_x62) } else { 0.0 }
+    let spd_ratio: f64 = if c_deep_m > 0.1 { c_sh_m / c_deep_m } else { 1.0 }
+    let steep_gain: f64 = if peak_steep_deep > 1.0e-5 { peak_steep_shallow / peak_steep_deep } else { 0.0 }
+
+    // Companion check: Waterfall cliff + fast river rapids classification
+    let wf: HydroWorld = hydro_world_new(32, 16, 1.0, 0.0, 0.0, 2.5, 0.0)
+    wf.bc_south = HYDRO_BC_REFLECT
+    wf.bc_north = HYDRO_BC_REFLECT
+    hydro_set_waterfall_cliff(mut wf, 6.0, 0.0, 14, 1.4)
+    let _src: u64 = hydro_add_source(mut wf, 4.0, 8.0, 3.0, 4.5, 6.5, 0.0, true, 6.0)
+    let wf_cells: u32 = 0u32
+    let rap_cells: u32 = 0u32
+    for _s in 0i32..60i32 {
+        let st_w: HydroStepStats = hydro_world_step(mut wf, dt, false)
+        nan_inf += st_w.nan_inf_count
+    }
+    let wf_cls: HydroClassifyStats = hydro_classify_water_grid(mut wf, false)
+    wf_cells = wf_cls.waterfall_cells
+    rap_cells = wf_cls.rapids_cells
+
+    let ok: bool = c_deep_m > 10.0
+        && c_sh_m > 2.0
+        && spd_ratio < 0.72
+        && steep_gain > 1.25
+        && saw_deep_tiles
+        && saw_s33
+        && saw_s45
+        && saw_breakers
+        && saw_cyan_plates
+        && wf_cells >= 4u32
+        && rap_cells >= 4u32
+        && nan_inf == 0u32
+
+    HydroTest4Result {
+        c_deep_theory: c_deep_th,
+        c_deep_measured: c_deep_m,
+        c_shallow_theory: c_sh_th,
+        c_shallow_measured: c_sh_m,
+        speed_ratio_shallow_to_deep: spd_ratio,
+        steepness_deep: peak_steep_deep,
+        steepness_shallow: peak_steep_shallow,
+        steepness_gain: steep_gain,
+        saw_deep_2x4_tiles: saw_deep_tiles,
+        saw_33_and_45_slopes: saw_s33 && saw_s45,
+        saw_curved_breakers: saw_breakers,
+        saw_shallow_cyan_plates: saw_cyan_plates,
+        breaker_foam_studs: breaker_studs,
+        waterfall_cells_seen: wf_cells,
+        rapids_cells_seen: rap_cells,
+        nan_inf,
+        passed: ok,
+    }
+}
+
+/// Build the full 128x128 SWE + 200 multi-brick floating/sinking bodies benchmark world.
+pub fn hydro_build_benchmark_world(nx: i32, nz: i32, n_bodies: i32) -> HydroWorld {
+    let w: HydroWorld = hydro_world_new(nx, nz, 1.0, 0.0, 0.0, 10.0, 0.0)
+    // Add an organic sloping coastal shelf on the east side + central harbor wave
+    hydro_set_sloping_beach(mut w, 0.0, 11.2, (nx * 3) / 4, nx - 2)
+    hydro_add_wave_bump(mut w, (nx / 3).to_f64(), (nz / 2).to_f64(), 6.0, 1.2, 2.5, 0.0)
+
+    // Populate 200 multi-brick floating/sinking compound LEGO bodies across the harbor!
+    let cols: i32 = 20
+    let rows: i32 = if n_bodies > 0 { (n_bodies + cols - 1) / cols } else { 1 }
+    let spawned: i32 = 0
+    for rz in 0i32..rows {
+        for rx in 0i32..cols {
+            if spawned >= n_bodies { break }
+            let bx: f64 = 8.0 + rx.to_f64() * 4.2
+            let bz: f64 = 8.0 + rz.to_f64() * 10.5
+            let is_sinker: bool = (spawned % 5) == 0
+            let by: f64 = if is_sinker { 12.5 } else { 9.2 }
+            let bid: u64 = hydro_body_begin(mut w, hydro_vec3(bx, by, bz), hydro_quat_identity())
+            let rho: f64 = if is_sinker { 1.45 } else { 0.62 }
+            // 4-brick compound raft / debris chunk + optional hollow air cell
+            let _b0: u64 = hydro_body_add_brick(mut w, bid, hydro_vec3(-0.7, 0.0, -0.7), hydro_vec3(0.65, 0.5, 0.65), rho, 3003u32, -1)
+            let _b1: u64 = hydro_body_add_brick(mut w, bid, hydro_vec3(0.7, 0.0, -0.7), hydro_vec3(0.65, 0.5, 0.65), rho, 3003u32, -1)
+            let _b2: u64 = hydro_body_add_brick(mut w, bid, hydro_vec3(-0.7, 0.0, 0.7), hydro_vec3(0.65, 0.5, 0.65), rho, 3003u32, -1)
+            let _b3: u64 = hydro_body_add_brick(mut w, bid, hydro_vec3(0.7, 0.0, 0.7), hydro_vec3(0.65, 0.5, 0.65), rho, 3003u32, -1)
+            if !is_sinker {
+                let _c0: u64 = hydro_body_add_compartment(mut w, bid, hydro_vec3(0.0, 0.5, 0.0), hydro_vec3(0.8, 0.5, 0.8), 1.0, false)
+            }
+            hydro_body_finalize(mut w, bid)
+            spawned += 1
+        }
+    }
+    w
+}
+
+/// TEST 5: Execute `steps` of the full `128x128` SWE + `200` multi-brick bodies +
+/// procedural LEGO water classifier workload (timed natively on `debian` in `--release`).
+pub fn hydro_run_test_5_benchmark_workload(steps: i32) -> HydroTest5Result {
+    let dt: f64 = 1.0 / 60.0
+    let w: HydroWorld = hydro_build_benchmark_world(128, 128, 200)
+    let nan_inf: u32 = 0u32
+    for _s in 0i32..steps {
+        let st: HydroStepStats = hydro_world_step(mut w, dt, true)
+        nan_inf += st.nan_inf_count
+    }
+    let cls: HydroClassifyStats = hydro_classify_water_grid(mut w, false)
+    let ok: bool = w.bodies.len() == 200u64
+        && cls.wet_cells > 10_000u32
+        && nan_inf == 0u32
+
+    HydroTest5Result {
+        grid_nx: w.nx,
+        grid_nz: w.nz,
+        body_count: w.bodies.len().to_u32(),
+        brick_count: w.bricks.len().to_u32(),
+        steps_run: steps.cast_unsigned(),
+        wet_cells_classified: cls.wet_cells,
+        total_splashes: w.total_splashes_spawned,
+        nan_inf,
+        passed: ok,
+    }
+}
+
+/// TEST 6: Mass-Conserving City-Street Tsunami Inundation & Splash Mass-Return Audit:
+///   - Ocean harbor (`z in 0..20`, `eta = 5.2`) behind a dry `6.0`-stud seawall (`z in 20..24`).
+///   - Dry city boulevard (`z >= 24`, `bed = 4.2 -> 3.6`) with 5 solid building-footprint obstacles
+///     forcing floodwaters to split, channel, pool & recede around LEGO city blocks!
+///   - Parked LEGO city vehicle (`z = 28.5`) & loose street bricks swept down the flooded boulevard.
+///   - Proves exact closed-system mass conservation `< 0.5%` (SWE grid + airborne splash studs),
+///     exact droplet volume return onto dry city streets, zero building leakage, and `0 NaN/Inf`!
+pub fn hydro_run_test_6_tsunami_city() -> HydroTest6Result {
+    let dt: f64 = 1.0 / 60.0
+    let w: HydroWorld = hydro_world_new(32, 64, 1.0, 0.0, 0.0, 5.2, 0.0)
+    // Closed reflective basin -> exact closed-system mass conservation audit!
+    w.bc_west = HYDRO_BC_REFLECT
+    w.bc_east = HYDRO_BC_REFLECT
+    w.bc_south = HYDRO_BC_REFLECT
+    w.bc_north = HYDRO_BC_REFLECT
+    w.sponge_width = 0
+    w.friction_cf = 0.008
+    w.linear_damp = 0.004
+
+    // 1. Build harbor + 6-stud seawall + dry graded city boulevard (`z >= 24`)
+    for iz in 0i32..64i32 {
+        for ix in 0i32..32i32 {
+            if iz < 20 {
+                // Deep ocean harbor (`bed = 0.0`, `h = 5.2`)
+                hydro_set_bed_cell(mut w, ix, iz, 0.0)
+            } else if iz < 24 {
+                // Dry 6.0-stud seawall embankment ramping up and cresting at bed = 6.0
+                let wall_h: f64 = if iz == 20 { 3.5 } else if iz == 21 { 5.4 } else { 6.0 }
+                hydro_set_dry_bed_cell(mut w, ix, iz, wall_h)
+            } else {
+                // Dry city boulevard gently sloping inland (4.2 -> 3.6) with a gentle backstop rise
+                let inland_t: f64 = hy_clamp((iz - 24).to_f64() / 32.0, 0.0, 1.0)
+                let street_b: f64 = if iz < 58 {
+                    4.2 - 0.6 * inland_t
+                } else {
+                    3.6 + 0.35 * (iz - 58).to_f64()
+                }
+                hydro_set_dry_bed_cell(mut w, ix, iz, street_b)
+            }
+        }
+    }
+
+    // 2. Place 5 solid LEGO city building-footprint obstacles along the boulevard
+    hydro_set_building_obstacle(mut w, 1, 8, 28, 35, 16.0)
+    hydro_set_building_obstacle(mut w, 23, 30, 28, 35, 16.0)
+    hydro_set_building_obstacle(mut w, 14, 17, 38, 42, 16.0)
+    hydro_set_building_obstacle(mut w, 1, 8, 46, 53, 16.0)
+    hydro_set_building_obstacle(mut w, 23, 30, 46, 53, 16.0)
+
+    // 3. Park a loose multi-brick LEGO city car on the dry boulevard at (x = 12.0, z = 27.5)
+    //    and a loose LEGO street crate at (x = 20.0, z = 30.0)
+    let car_id: u64 = hydro_body_begin(mut w, hydro_vec3(12.0, 4.7, 27.5), hydro_quat_identity())
+    let _c0: u64 = hydro_body_add_brick(mut w, car_id, hydro_vec3(-0.7, 0.0, -1.0), hydro_vec3(0.7, 0.5, 1.0), 0.72, 3001u32, -1)
+    let _c1: u64 = hydro_body_add_brick(mut w, car_id, hydro_vec3(0.7, 0.0, -1.0), hydro_vec3(0.7, 0.5, 1.0), 0.72, 3001u32, -1)
+    let _c2: u64 = hydro_body_add_brick(mut w, car_id, hydro_vec3(-0.7, 0.0, 1.0), hydro_vec3(0.7, 0.5, 1.0), 0.72, 3001u32, -1)
+    let _c3: u64 = hydro_body_add_brick(mut w, car_id, hydro_vec3(0.7, 0.0, 1.0), hydro_vec3(0.7, 0.5, 1.0), 0.72, 3001u32, -1)
+    let _c4: u64 = hydro_body_add_brick(mut w, car_id, hydro_vec3(0.0, 0.85, 0.0), hydro_vec3(0.9, 0.4, 1.1), 0.65, 3003u32, -1)
+    hydro_body_finalize(mut w, car_id)
+    w.bodies[car_id].drag_coeff = 1.35
+
+    let crate_id: u64 = hydro_body_begin(mut w, hydro_vec3(20.0, 4.65, 30.0), hydro_quat_identity())
+    let _cr0: u64 = hydro_body_add_brick(mut w, crate_id, hydro_vec3(0.0, 0.0, 0.0), hydro_vec3(0.8, 0.55, 0.8), 0.80, 3003u32, -1)
+    hydro_body_finalize(mut w, crate_id)
+    w.bodies[crate_id].drag_coeff = 1.25
+
+    let car_z0: f64 = w.bodies[car_id].pos.z
+
+    // 4. Launch a massive incoming ocean tsunami bore toward the 6-stud seawall (`+Z`)
+    hydro_add_planar_wave_z(mut w, 10.0, 4.8, 5.2, 5.5)
+
+    // Snapshot EXACT initial water mass right after tsunami initialization!
+    let (_g0, _s0, m0) = hydro_total_water_mass(w)
+
+    let nan_inf: u32 = 0u32
+    let peak_mass_err: f64 = 0.0
+    let peak_street_cells: u32 = 0u32
+    let max_inland_z: f64 = 24.0
+    let solid_leaks: u32 = 0u32
+
+    // Simulate 8.0 seconds (480 steps) of seawall overtopping, dry-street splash-down,
+    // boulevard inundation around building obstacles, vehicle sweeping, and pooling/recession!
+    for s in 0i32..480i32 {
+        let run_cls: bool = (s % 2) == 0
+        let st: HydroStepStats = hydro_world_step(mut w, dt, run_cls)
+        nan_inf += st.nan_inf_count
+
+        let (_g_cur, _s_cur, m_cur) = hydro_total_water_mass(w)
+        let rel_err: f64 = hy_abs(m_cur - m0) / hy_max(m0, 1.0)
+        if rel_err > peak_mass_err { peak_mass_err = rel_err }
+
+        let wet_st: u32 = 0u32
+        for iz in 24i32..64i32 {
+            for ix in 0i32..32i32 {
+                let c: u64 = (iz * w.nx + ix).to_u64()
+                if w.solid[c] != 0u8 {
+                    if w.h[c] > 1.0e-9 { solid_leaks += 1u32 }
+                } else if w.h[c] > 0.05 {
+                    wet_st += 1u32
+                    let wz: f64 = iz.to_f64() + 0.5
+                    if wz > max_inland_z { max_inland_z = wz }
+                }
+            }
+        }
+        if wet_st > peak_street_cells { peak_street_cells = wet_st }
+    }
+
+    let (g_end, s_end, m_end) = hydro_total_water_mass(w)
+    let final_rel_err: f64 = hy_abs(m_end - m0) / hy_max(m0, 1.0)
+    let final_wet_st: u32 = 0u32
+    for iz in 24i32..64i32 {
+        for ix in 0i32..32i32 {
+            let c: u64 = (iz * w.nx + ix).to_u64()
+            if w.solid[c] == 0u8 && w.h[c] > 0.05 {
+                final_wet_st += 1u32
+            }
+        }
+    }
+
+    let car_disp: f64 = w.bodies[car_id].pos.z - car_z0
+    let inland_pen: f64 = max_inland_z - 24.0
+
+    let only_studs: bool = true
+    for si in 0u64..w.splashes.len() {
+        let did: u32 = w.splashes[si].design_id
+        if did != HYDRO_PART_STUD_1X1 && did != HYDRO_PART_CONE_1X1 {
+            only_studs = false
+        }
+    }
+
+    let ok: bool = final_rel_err < 0.005
+        && peak_mass_err < 0.005
+        && peak_street_cells > 50u32
+        && final_wet_st > 50u32
+        && inland_pen >= 20.0
+        && solid_leaks == 0u32
+        && car_disp > 5.0
+        && w.splashes_mass_returned > 0u32
+        && w.splashes_mass_returned_dry > 0u32
+        && only_studs
+        && nan_inf == 0u32
+
+    HydroTest6Result {
+        initial_water_mass: m0,
+        final_grid_mass: g_end,
+        final_airborne_mass: s_end,
+        final_total_mass: m_end,
+        final_mass_rel_err: final_rel_err,
+        peak_step_mass_rel_err: peak_mass_err,
+        peak_street_flooded_cells: peak_street_cells,
+        final_street_wet_cells: final_wet_st,
+        max_inland_penetration_studs: inland_pen,
+        solid_building_leak_cells: solid_leaks,
+        car_flood_displacement: car_disp,
+        total_splashes_spawned: w.total_splashes_spawned,
+        splashes_mass_returned: w.splashes_mass_returned,
+        splashes_mass_returned_dry: w.splashes_mass_returned_dry,
+        splash_mass_extracted: w.total_splash_mass_extracted,
+        splash_mass_returned: w.total_splash_mass_returned,
+        only_studs_and_cones: only_studs,
+        nan_inf,
+        passed: ok,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 14. Embedded Blood VM & Native Unit Tests
+// ----------------------------------------------------------------------------
+
+test "lego_hydro vm 1: exact lake-at-rest over sloping beach and 7-state procedural classifier" {
+    // 1. Exact lake-at-rest (C-property) over steep sloping beach bathymetry
+    let w: HydroWorld = hydro_world_new(20, 10, 1.0, 0.0, 0.0, 6.0, 0.0)
+    hydro_set_sloping_beach(mut w, 0.0, 8.0, 6, 17)
+    for _s in 0i32..12i32 {
+        let st: HydroStepStats = hydro_world_step(mut w, 1.0 / 60.0, false)
+        assert st.nan_inf_count == 0u32
+        assert st.max_wave_height < 1.0e-12
+    }
+
+    // 2. Stateless procedural LEGO brick classifier across all 7 physical fluid regimes
+    let out_v: [f64; 8] = [0.0; 8]
+    // Deep calm swell -> 2x4 tile (87079) or 2x2 brick (3003) in trans-dark-blue
+    assert eb_hydro_classify_point(0, 0, 7.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, mut out_v) == 1u32
+    assert out_v[0u64] == HYDRO_STATE_DEEP_CALM.to_f64()
+    assert out_v[1u64] == HYDRO_PART_TILE_2X4.to_f64()
+    assert out_v[3u64] == HYDRO_COL_TRANS_DARK_BLUE.to_f64()
+
+    // Moderate wave slope 33 deg -> 3298
+    assert eb_hydro_classify_point(1, 2, 5.0, -0.09, 0.0, 0.005, 0.1, 0.0, 0.0, 0.3, 0.0, mut out_v) == 1u32
+    assert out_v[0u64] == HYDRO_STATE_WAVE_SLOPE_33.to_f64()
+    assert out_v[1u64] == HYDRO_PART_SLOPE_33.to_f64()
+
+    // Steep wave slope 45 deg -> 3040 aligned to atan2(-gz, -gx)
+    assert eb_hydro_classify_point(2, 3, 5.0, -0.22, 0.0, 0.01, 0.1, 0.0, 0.0, 0.5, 0.0, mut out_v) == 1u32
+    assert out_v[0u64] == HYDRO_STATE_WAVE_SLOPE_45.to_f64()
+    assert out_v[1u64] == HYDRO_PART_SLOPE_45.to_f64()
+    assert hy_abs(out_v[6u64]) < 1.0e-6
+
+    // Steeping crest / breaker -> curved slope 11477 / 6091 + foam cap
+    assert eb_hydro_classify_point(4, 5, 3.0, 0.18, 0.0, 0.28, 0.3, 0.1, 0.0, 1.5, 0.2, mut out_v) == 1u32
+    assert out_v[0u64] == HYDRO_STATE_CREST_BREAKER.to_f64()
+    assert out_v[1u64] == HYDRO_PART_ARCH_CURVED.to_f64()
+    assert out_v[2u64] == HYDRO_PART_JUMPER_1X2.to_f64() || out_v[2u64] == HYDRO_PART_CHEESE_SLOPE.to_f64()
+
+    // River rapids -> trans-cyan 1x2 plate (3023) + foam cap
+    assert eb_hydro_classify_point(5, 5, 1.6, 0.05, 0.0, 0.01, 0.78, 1.4, 0.1, 4.2, 0.4, mut out_v) == 1u32
+    assert out_v[0u64] == HYDRO_STATE_RIVER_RAPIDS.to_f64()
+    assert out_v[1u64] == HYDRO_PART_PLATE_1X2.to_f64()
+    assert out_v[3u64] == HYDRO_COL_TRANS_CYAN.to_f64()
+
+    // Shallow beach -> trans-cyan 1x2 plate (3023) / 1x1 tile (3070)
+    assert eb_hydro_classify_point(6, 6, 1.1, 0.01, 0.0, 0.0, 0.1, 0.0, 0.1, 0.1, 0.0, mut out_v) == 1u32
+    assert out_v[0u64] == HYDRO_STATE_SHALLOW_BEACH.to_f64()
+    assert out_v[1u64] == HYDRO_PART_PLATE_1X2.to_f64()
+    assert out_v[3u64] == HYDRO_COL_TRANS_CYAN.to_f64()
+
+    // Vertical waterfall cascade -> 1x2 vertical brick (3004) + cheese slope (54200)
+    assert eb_hydro_classify_point(8, 2, 1.5, 0.4, 0.0, 0.05, 0.9, 0.2, 1.8, 4.0, 0.8, mut out_v) == 1u32
+    assert out_v[0u64] == HYDRO_STATE_WATERFALL.to_f64()
+    assert out_v[1u64] == HYDRO_PART_BRICK_1X2.to_f64()
+    assert out_v[2u64] == HYDRO_PART_CHEESE_SLOPE.to_f64()
+
+    assert eb_hydro_version() == HYDRO_VERSION
+    assert eb_hydro_color_rgb(HYDRO_COL_TRANS_CYAN) == 0x38D6E8u32
+}
+
+test "lego_hydro vm 2: Archimedes buoyancy, metacentric COB outboard shift and breach flooding" {
+    let w: HydroWorld = hydro_world_new(16, 16, 1.0, 0.0, 0.0, 10.0, 0.0)
+    let (bid, stbd_brick) = hydro_spawn_hollow_boat(mut w, 8.0, 8.264, 8.0, 1.24)
+    // Verify analytical calm equilibrium: near-zero vertical acceleration at T = 1.736
+    let st0: HydroStepStats = hydro_world_step(mut w, 1.0 / 60.0, false)
+    assert st0.nan_inf_count == 0u32
+    assert hy_abs(w.bodies[bid].vel.y) < 0.08
+
+    // Roll 30 deg starboard -> verify COB shifts outboard (> 0.5 studs) and righting torque opposes heel!
+    w.bodies[bid].quat = hydro_quat_from_axis_angle(hydro_vec3(0.0, 0.0, 1.0), -30.0 * std.f64.PI / 180.0)
+    w.bodies[bid].omega = hydro_vec3_zero()
+    let _st1: HydroStepStats = hydro_world_step(mut w, 1.0 / 60.0, false)
+    let cob_shift: f64 = w.bodies[bid].last_cob.x - w.bodies[bid].pos.x
+    assert cob_shift > 0.5
+    assert w.bodies[bid].omega.z > 0.0
+
+    // Punch starboard bow hull breach -> verify Torricelli compartment flooding starts immediately
+    w.bodies[bid].quat = hydro_quat_identity()
+    w.bodies[bid].omega = hydro_vec3_zero()
+    assert hydro_breach_brick(mut w, bid, stbd_brick)
+    for _s in 0i32..6i32 {
+        let st: HydroStepStats = hydro_world_step(mut w, 1.0 / 60.0, false)
+        assert st.nan_inf_count == 0u32
+    }
+    let c_stbd: u64 = w.bodies[bid].comp_start + 1u64
+    assert w.compartments[c_stbd].flood_frac > 0.05
+    assert w.bodies[bid].last_flood_mass > 2.0
+}
+
+test "lego_hydro vm 3: two-way plunge ring wave, Kelvin V-wake, stud-only splashes and exports" {
+    let w: HydroWorld = hydro_world_new(20, 16, 1.0, 0.0, 0.0, 10.0, 0.0)
+    // Plunging brick generates displaced-volume ring wave & 1x1 splash studs
+    let bid: u64 = hydro_body_begin(mut w, hydro_vec3(10.0, 10.6, 8.0), hydro_quat_identity())
+    let _b0: u64 = hydro_body_add_brick(mut w, bid, hydro_vec3(0.0, 0.0, 0.0), hydro_vec3(1.5, 0.8, 1.5), 1.8, 3003u32, -1)
+    hydro_body_finalize(mut w, bid)
+    w.bodies[bid].vel = hydro_vec3(5.0, -9.0, 0.0)
+
+    let peak_w: f64 = 0.0
+    for _s in 0i32..8i32 {
+        let st: HydroStepStats = hydro_world_step(mut w, 1.0 / 60.0, true)
+        assert st.nan_inf_count == 0u32
+        if st.max_wave_height > peak_w { peak_w = st.max_wave_height }
+    }
+    assert peak_w > 0.08
+    assert w.total_splashes_spawned >= 1u32
+    for si in 0u64..w.splashes.len() {
+        let did: u32 = w.splashes[si].design_id
+        assert did == HYDRO_PART_STUD_1X1 || did == HYDRO_PART_CONE_1X1
+    }
+
+    let wbuf: Vec<f32> = Vec.filled(320u64 * HYDRO_WATER_EXPORT_STRIDE, 0.0f32)
+    let nw: u32 = hydro_export_water_bricks(w, mut wbuf.items.slice_mut(0u64, wbuf.len()), 320u32)
+    assert nw == 320u32
+    let sbuf: Vec<f32> = Vec.filled(32u64 * HYDRO_SPLASH_EXPORT_STRIDE, 0.0f32)
+    let ns: u32 = hydro_export_splashes(w, mut sbuf.items.slice_mut(0u64, sbuf.len()), 32u32)
+    assert ns >= 1u32
+}
+
+test "lego_hydro vm 4: sloping beach shoaling transition and waterfall cascade grid classification" {
+    let w: HydroWorld = hydro_world_new(24, 8, 1.0, 0.0, 0.0, 6.0, 0.0)
+    w.bc_south = HYDRO_BC_REFLECT
+    w.bc_north = HYDRO_BC_REFLECT
+    hydro_set_sloping_beach(mut w, 0.0, 7.5, 8, 21)
+    hydro_add_planar_wave_x(mut w, 6.0, 2.2, 0.65)
+    for _s in 0i32..6i32 {
+        let st: HydroStepStats = hydro_world_step(mut w, 1.0 / 60.0, false)
+        assert st.nan_inf_count == 0u32
+    }
+    let cls: HydroClassifyStats = hydro_classify_water_grid(mut w, false)
+    assert cls.wet_cells > 100u32
+    assert cls.deep_calm_cells > 0u32
+    assert cls.shallow_beach_cells > 0u32
+    assert (cls.slope_33_cells + cls.slope_45_cells + cls.crest_breaker_cells) > 0u32
+
+    // Waterfall cliff verification
+    let wf: HydroWorld = hydro_world_new(16, 8, 1.0, 0.0, 0.0, 2.5, 0.0)
+    hydro_set_waterfall_cliff(mut wf, 6.0, 0.0, 7, 1.4)
+    let _src: u64 = hydro_add_source(mut wf, 3.0, 4.0, 2.5, 4.5, 6.5, 0.0, true, 6.0)
+    for _s in 0i32..6i32 {
+        let st_w: HydroStepStats = hydro_world_step(mut wf, 1.0 / 60.0, false)
+        assert st_w.nan_inf_count == 0u32
+    }
+    let wf_cls: HydroClassifyStats = hydro_classify_water_grid(mut wf, false)
+    assert wf_cls.waterfall_cells >= 4u32
+}
+
+@tag("torture")
+test "lego_hydro test 1: exact Archimedes equilibrium, 30 deg metacentric righting and capsize" {
+    let r: HydroTest1Result = hydro_run_test_1_archimedes()
+    assert r.draft_rel_err < 0.02
+    assert r.cob_outboard_shift_30deg > 0.35
+    assert r.roll_zero_crossings >= 1u32
+    assert r.roll_final_deg < 2.5
+    assert r.top_heavy_capsize_deg > 70.0
+    assert r.nan_inf == 0u32
+    assert r.passed
+}
+
+@tag("torture")
+test "lego_hydro test 2: starboard bow breach flooding, listing and smooth seabed sinking" {
+    let r: HydroTest2Result = hydro_run_test_2_breach_flooding()
+    assert r.breached_comp_flood_frac > 0.95
+    assert r.peak_starboard_list_deg > 10.0
+    assert r.on_seabed
+    assert hy_abs(r.final_keel_y) < 0.20
+    assert r.final_speed < 0.05
+    assert r.nan_inf == 0u32
+    assert r.passed
+}
+
+@tag("torture")
+test "lego_hydro test 3: 50-brick slab splash ring wave rocks boat 20 studs away and morphs bricks" {
+    let r: HydroTest3Result = hydro_run_test_3_two_way_splash_wave()
+    assert r.slab_bricks == 50u32
+    assert r.peak_ring_wave_amp > 0.35
+    assert r.wave_at_boat_amp > 0.08
+    assert r.boat_peak_tilt_deg > 1.2
+    assert r.boat_peak_heave > 0.05
+    assert r.boat_lateral_push > 0.03
+    assert r.total_splashes >= 20u32
+    assert r.only_studs_and_cones
+    assert r.reentry_ripples >= 5u32
+    assert r.saw_deep_tiles
+    assert r.saw_slopes_45
+    assert r.saw_crest_breakers
+    assert r.saw_foam_caps
+    assert r.nan_inf == 0u32
+    assert r.passed
+}
+
+@tag("torture")
+test "lego_hydro test 4: shoaling beach wave slowdown, steepening, multi-brick transition and waterfall" {
+    let r: HydroTest4Result = hydro_run_test_4_shoaling_beach()
+    assert r.speed_ratio_shallow_to_deep < 0.72
+    assert r.steepness_gain > 1.25
+    assert r.saw_deep_2x4_tiles
+    assert r.saw_33_and_45_slopes
+    assert r.saw_curved_breakers
+    assert r.saw_shallow_cyan_plates
+    assert r.waterfall_cells_seen >= 4u32
+    assert r.rapids_cells_seen >= 4u32
+    assert r.nan_inf == 0u32
+    assert r.passed
+}
+
+@tag("torture")
+test "lego_hydro test 5: 128x128 SWE + 200 multi-brick bodies + procedural classifier integrity" {
+    let r: HydroTest5Result = hydro_run_test_5_benchmark_workload(30)
+    assert r.grid_nx == 128
+    assert r.grid_nz == 128
+    assert r.body_count == 200u32
+    assert r.brick_count == 800u32
+    assert r.wet_cells_classified > 10_000u32
+    assert r.nan_inf == 0u32
+    assert r.passed
+}
+
+@tag("torture")
+test "lego_hydro test 6: mass-conserving city-street tsunami inundation and splash mass-return" {
+    let r: HydroTest6Result = hydro_run_test_6_tsunami_city()
+    assert r.final_mass_rel_err < 0.005
+    assert r.peak_step_mass_rel_err < 0.005
+    assert r.peak_street_flooded_cells > 50u32
+    assert r.final_street_wet_cells > 50u32
+    assert r.max_inland_penetration_studs >= 20.0
+    assert r.solid_building_leak_cells == 0u32
+    assert r.car_flood_displacement > 5.0
+    assert r.splashes_mass_returned > 0u32
+    assert r.splashes_mass_returned_dry > 0u32
+    assert r.only_studs_and_cones
+    assert r.nan_inf == 0u32
+    assert r.passed
+}

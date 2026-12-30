@@ -1,0 +1,1922 @@
+namespace everbrick
+
+// Child's Imagination & Multi-Scale Property Engine in Pure Blood (0.0.23).
+//
+// In the LEGO imaginary world of a child, any brick can represent something
+// extraordinary — a 1x1 glowing round plate on the nose of a 4-brick micro-ship
+// is a high-powered laser cannon; a huge ring of bricks with arches, windows,
+// dishes, and power cores is a Living Metropolis or Capital Starship with a
+// shield dome.
+//
+// Two modes controlled by `world_ctx` bit 4 (16u32):
+//   - Survival Mode ((world_ctx & 16u32) == 0u32):
+//       `override_role` is IGNORED completely. The engine decides 100%
+//       procedurally from build scale, archetype, brick family/shape, color/glow,
+//       spatial placement, facing, and touching/aligned neighbors.
+//   - Creative Mode ((world_ctx & 16u32) != 0u32):
+//       Explicit player `override_role` (0..23) is ALWAYS honored with 100%
+//       confidence and a player-choice resonance bonus, while bricks left at
+//       `-1` still use the full context imagination engine.
+//
+// Packed part input layout (IMAGINE_PART_STRIDE = 16 i32s per part):
+//   [0..3]  x, y, z          (studs, plates, studs)
+//   [3..6]  dx, dy, dz       (turned dimensions in studs, plates, studs)
+//   [6..9]  sw, sh, sl       (raw size: width studs, height plates, length studs)
+//   [9]     facing           (0..5: +Z, +X, -Z, -X, +Y, -Y)
+//   [10]    kind             (0..31 universal LEGO brick family matching catalog_sdf.blood!)
+//   [11]    color_id         (0..17 palette; 14=glow_cyan, 15=glow_ember, 16=glow_lime, 17=glow_white)
+//   [12]    override_role    (-1 = auto-imagine, 0..23 = explicit player choice in Creative mode)
+//   [13]    param0           (gear teeth / hole count / arch span)
+//   [14]    density_x100     (material density * 100)
+//   [15]    flags            (bit 0 = mounted on moving joint/turntable/hinge,
+//                             bit 1 = elevated/rooftop,
+//                             bits 8..11 = optional legacy PARTS hint 0..11)
+//
+// Universal 32 LEGO brick families (`kind = 0..31`, synced with catalog_sdf.blood):
+//   0=brick, 1=plate, 2=tile, 3=slope, 4=inverted_slope, 5=curved_slope, 6=wedge, 7=arch,
+//   8=round_brick, 9=round_plate, 10=cone, 11=dome, 12=corner_l, 13=technic_brick,
+//   14=technic_liftarm, 15=technic_axle, 16=technic_pin, 17=technic_gear, 18=hinge,
+//   19=turntable, 20=ball_joint, 21=bracket_snot, 22=jumper_plate, 23=window_frame,
+//   24=canopy, 25=wheel, 26=tire, 27=clip_bar, 28=panel, 29=grille, 30=dish, 31=baseplate
+//
+// ZERO heap allocations in all hot paths. Supports 1..4096 bricks cleanly.
+
+pub const IMAGINE_PART_STRIDE: u64 = 16u64
+pub const IMAGINE_MAX_PARTS: u64 = 4096u64
+pub const IMAGINE_SUMMARY_LEN: u64 = 32u64
+
+// 24 Rich Imagined Roles (role_id = 0..23)
+pub const ROLE_HULL: i32 = 0
+pub const ROLE_ARMOR: i32 = 1
+pub const ROLE_SEAT: i32 = 2
+pub const ROLE_CANOPY: i32 = 3
+pub const ROLE_CANNON: i32 = 4
+pub const ROLE_RAM: i32 = 5
+pub const ROLE_DRILL: i32 = 6
+pub const ROLE_THRUSTER: i32 = 7
+pub const ROLE_HOVER: i32 = 8
+pub const ROLE_WING: i32 = 9
+pub const ROLE_WHEEL: i32 = 10
+pub const ROLE_SAIL: i32 = 11
+pub const ROLE_FUEL: i32 = 12
+pub const ROLE_LIFESUPPORT: i32 = 13
+pub const ROLE_REACTOR: i32 = 14
+pub const ROLE_SHIELD: i32 = 15
+pub const ROLE_BEACON: i32 = 16
+pub const ROLE_SENSOR: i32 = 17
+pub const ROLE_CARGO: i32 = 18
+pub const ROLE_HYPERDRIVE: i32 = 19
+pub const ROLE_TURRET: i32 = 20
+pub const ROLE_HABITAT: i32 = 21
+pub const ROLE_HANGAR: i32 = 22
+pub const ROLE_FOUNDRY: i32 = 23
+
+// 16 Reason Codes (reason_code = 0..15)
+pub const REASON_PLAYER_CHOSEN: i32 = 0
+pub const REASON_SHAPE_ARCHETYPE: i32 = 1
+pub const REASON_FRONT_WEAPON: i32 = 2
+pub const REASON_REAR_THRUSTER: i32 = 3
+pub const REASON_CORE_REACTOR: i32 = 4
+pub const REASON_ROOFTOP_TURRET: i32 = 5
+pub const REASON_GLOW_ENERGY: i32 = 6
+pub const REASON_MICRO_BOOST: i32 = 7
+pub const REASON_JOINT_TURRET: i32 = 8
+pub const REASON_CITY_HABITAT: i32 = 9
+pub const REASON_STARSHIP_WARP: i32 = 10
+pub const REASON_FORTRESS_DEFENSE: i32 = 11
+pub const REASON_TECHNIC_DRIVE: i32 = 12
+pub const REASON_AERO_WING: i32 = 13
+pub const REASON_COCKPIT_COMMAND: i32 = 14
+pub const REASON_CARGO_FOUNDRY: i32 = 15
+
+// 32 Procedural Sub-Classes (packed into bits 8..15 of out_roles[i * 2 + 1])
+pub const SUB_STANDARD: i32 = 0
+pub const SUB_MICRO_BLASTER: i32 = 1
+pub const SUB_PULSE_GUN: i32 = 2
+pub const SUB_AUTOCANNON: i32 = 3
+pub const SUB_ROCKET_LAUNCHER: i32 = 4
+pub const SUB_PLASMA_RAILGUN: i32 = 5
+pub const SUB_BEAM_LASER: i32 = 6
+pub const SUB_ROTARY_TURRET: i32 = 7
+pub const SUB_SIEGE_MORTAR: i32 = 8
+pub const SUB_TORPEDO_TUBE: i32 = 9
+pub const SUB_ORBITAL_BATTERY: i32 = 10
+pub const SUB_V8_DRIVE: i32 = 11
+pub const SUB_AFTERBURNER: i32 = 12
+pub const SUB_ROTOR_PROP: i32 = 13
+pub const SUB_ION_THRUSTER: i32 = 14
+pub const SUB_WARP_DRIVE: i32 = 15
+pub const SUB_HYDRO_SAIL: i32 = 16
+pub const SUB_ANTIGRAV_REPULSOR: i32 = 17
+pub const SUB_ENERGY_DOME: i32 = 18
+pub const SUB_PERSONAL_SHIELD: i32 = 19
+pub const SUB_FUSION_CORE: i32 = 20
+pub const SUB_SOLAR_ARRAY: i32 = 21
+pub const SUB_TECHNIC_GEARBOX: i32 = 22
+pub const SUB_PLASMA_DRILL: i32 = 23
+pub const SUB_HYPER_RADAR: i32 = 24
+pub const SUB_BRIDGE_COCKPIT: i32 = 25
+pub const SUB_MICRO_COCKPIT: i32 = 26
+pub const SUB_SKY_TOWER: i32 = 27
+pub const SUB_STARPORT_PAD: i32 = 28
+pub const SUB_AUTO_FOUNDRY: i32 = 29
+pub const SUB_FORTRESS_BASTION: i32 = 30
+pub const SUB_RAM_PROW: i32 = 31
+
+// World context bit flags
+pub const CTX_SPACE: u32 = 1u32
+pub const CTX_WATER: u32 = 2u32
+pub const CTX_GROUND: u32 = 4u32
+pub const CTX_UNDERGROUND: u32 = 8u32
+pub const CTX_CREATIVE: u32 = 16u32
+
+// Optional legacy Everbrick PARTS hints packed in (flags >> 8) & 15
+priv const LHINT_NONE: i32 = 0
+priv const LHINT_SEAT: i32 = 1
+priv const LHINT_NOZZLE: i32 = 2
+priv const LHINT_TUBE: i32 = 3
+priv const LHINT_TANK: i32 = 4
+priv const LHINT_SCREW: i32 = 5
+priv const LHINT_ROTOR: i32 = 6
+priv const LHINT_WING: i32 = 7
+priv const LHINT_LAMP: i32 = 8
+priv const LHINT_CRATE: i32 = 9
+priv const LHINT_BLADE: i32 = 10
+priv const LHINT_SAIL: i32 = 11
+
+@inline(always)
+priv fn im_min_f64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+@inline(always)
+priv fn im_max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+@inline(always)
+priv fn im_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+@inline(always)
+priv fn im_abs_f64(v: f64) -> f64 { if v < 0.0 { -v } else { v } }
+@inline(always)
+priv fn im_min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+@inline(always)
+priv fn im_max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+@inline(always)
+priv fn im_is_glow(c: i32) -> bool { c >= 14 && c <= 17 }
+@inline(always)
+priv fn im_is_warm(c: i32) -> bool { c == 0 || c == 1 || c == 2 || c == 15 }
+@inline(always)
+priv fn im_is_cool(c: i32) -> bool { c == 4 || c == 5 || c == 14 }
+@inline(always)
+priv fn im_is_metal(c: i32) -> bool { c == 9 || c == 10 }
+@inline(always)
+priv fn im_is_dark(c: i32) -> bool { c == 11 }
+@inline(always)
+priv fn im_legacy_hint(flags: i32) -> i32 { (flags >> 8) & 15 }
+
+/// Return true if two brick boxes touch or sit within 1 stud / 1 plate of clutch contact.
+@inline(always)
+priv fn im_boxes_near(
+    ax: i32, ay: i32, az: i32, adx: i32, ady: i32, adz: i32,
+    bx: i32, by: i32, bz: i32, bdx: i32, bdy: i32, bdz: i32,
+) -> bool {
+    let ox: i32 = im_min_i32(ax + adx, bx + bdx) - im_max_i32(ax, bx)
+    if ox < -1 { return false }
+    let oz: i32 = im_min_i32(az + adz, bz + bdz) - im_max_i32(az, bz)
+    if oz < -1 { return false }
+    let oy: i32 = im_min_i32(ay + ady, by + bdy) - im_max_i32(ay, by)
+    if oy < -2 { return false }
+    let touch_axes: i32 = (if ox >= 0 { 1 } else { 0 }) + (if oy >= 0 { 1 } else { 0 }) + (if oz >= 0 { 1 } else { 0 })
+    let pos_axes: i32 = (if ox > 0 { 1 } else { 0 }) + (if oy > 0 { 1 } else { 0 }) + (if oz > 0 { 1 } else { 0 })
+    touch_axes == 3 && pos_axes >= 1
+}
+
+/// Deterministic 24-bit signature mixing geometry, family, color, neighbors, scale and archetype
+/// so billions of brick combinations yield unique yet stable continuous variation.
+@overflow(wrap)
+@inline(always)
+priv fn im_combo_hash(
+    kind: i32,
+    color_id: i32,
+    sw: i32,
+    sh: i32,
+    sl: i32,
+    facing: i32,
+    param0: i32,
+    nmask: u32,
+    scale_tier: u32,
+    archetype: u32,
+) -> u32 {
+    let h: u32 = (kind.cast_unsigned() * 2654435761u32)
+        ^ (color_id.cast_unsigned() * 2246822519u32)
+        ^ ((sw * 31 + sh * 17 + sl * 13).cast_unsigned() * 3266489917u32)
+        ^ ((facing * 97 + param0 * 7).cast_unsigned() * 668265263u32)
+        ^ (nmask * 374761393u32)
+        ^ ((scale_tier * 131u32 + archetype * 19u32) * 1274126177u32)
+    let h2: u32 = (h ^ (h >> 15u32)) * 2246822519u32
+    (h2 ^ (h2 >> 13u32)) & 0x00FFFFFFu32
+}
+
+/// Neighbor summary bitmask for part `i`:
+///   bit 0 (1):    near seat/canopy (kind 24 or hint seat)
+///   bit 1 (2):    near cone/nozzle (kind 10 or hint nozzle)
+///   bit 2 (4):    near glowing brick (color_id 14..17)
+///   bit 3 (8):    near dome/orb core (kind 11)
+///   bit 4 (16):   near round canister/tank (kind 8 or hint tank)
+///   bit 5 (32):   near gear/axle (kind 15 or 17)
+///   bit 6 (64):   near hinge/turntable/ball_joint (kind 18, 19, 20 or flag bit 0)
+///   bit 7 (128):  near wedge/wing (kind 6 or hint wing)
+///   bit 8 (256):  near arch/window_frame (kind 7 or 23)
+///   bit 9 (512):  near barrel/bar/cone/tube (kind 10, 15, 27 or hint tube)
+///   bit 10 (1024): has brick directly behind along -facing
+///   bit 11 (2048): attached to at least one neighbor
+///   bit 12 (4096): near grille/crate (kind 29 or hint crate)
+///   bit 13 (8192): near wheel/tire (kind 25 or 26)
+@derive(Copy, Eq)
+priv struct NeighborInfo {
+    pub mask: u32
+    pub touches: u32
+    pub aligned_len: f64
+}
+
+priv fn scan_neighbors(parts: [i32], n: u64, i: u64) -> NeighborInfo {
+    let ab: u64 = i * IMAGINE_PART_STRIDE
+    let ax: i32 = parts[ab]
+    let ay: i32 = parts[ab + 1u64]
+    let az: i32 = parts[ab + 2u64]
+    let adx: i32 = parts[ab + 3u64]
+    let ady: i32 = parts[ab + 4u64]
+    let adz: i32 = parts[ab + 5u64]
+    let af: i32 = parts[ab + 9u64]
+    let aflags: i32 = parts[ab + 15u64]
+
+    let mask: u32 = if (aflags & 1) != 0 { 64u32 } else { 0u32 }
+    let touches: u32 = 0u32
+    let aligned: f64 = if af == 1 || af == 3 { adx.to_f64() } else if af > 3 { ady.to_f64() * PLATE_H } else { adz.to_f64() }
+
+    // Bound scan stride on massive 1000+ brick cities so runtime stays sub-millisecond
+    let step: u64 = if n > 1024u64 { 2u64 } else { 1u64 }
+    let j: u64 = 0u64
+    while j < n {
+        if j != i {
+            let bb: u64 = j * IMAGINE_PART_STRIDE
+            let bx: i32 = parts[bb]
+            let bdx: i32 = parts[bb + 3u64]
+            if bx <= ax + adx + 1 && bx + bdx + 1 >= ax {
+                let bz: i32 = parts[bb + 2u64]
+                let bdz: i32 = parts[bb + 5u64]
+                if bz <= az + adz + 1 && bz + bdz + 1 >= az {
+                    let by: i32 = parts[bb + 1u64]
+                    let bdy: i32 = parts[bb + 4u64]
+                    if im_boxes_near(ax, ay, az, adx, ady, adz, bx, by, bz, bdx, bdy, bdz) {
+                        touches += 1u32
+                        mask = mask | 2048u32
+                        let bk: i32 = parts[bb + 10u64]
+                        let bc: i32 = parts[bb + 11u64]
+                        let bf: i32 = parts[bb + 9u64]
+                        let bh: i32 = im_legacy_hint(parts[bb + 15u64])
+
+                        if bk == 24 || bh == LHINT_SEAT { mask = mask | 1u32 }
+                        if bk == 10 || bh == LHINT_NOZZLE { mask = mask | 2u32 }
+                        if im_is_glow(bc) { mask = mask | 4u32 }
+                        if bk == 11 { mask = mask | 8u32 }
+                        if bk == 8 || bh == LHINT_TANK { mask = mask | 16u32 }
+                        if bk == 15 || bk == 17 { mask = mask | 32u32 }
+                        if bk == 18 || bk == 19 || bk == 20 { mask = mask | 64u32 }
+                        if bk == 6 || bh == LHINT_WING { mask = mask | 128u32 }
+                        if bk == 7 || bk == 23 { mask = mask | 256u32 }
+                        if bk == 10 || bk == 15 || bk == 27 || bh == LHINT_TUBE { mask = mask | 512u32 }
+                        if bk == 29 || bh == LHINT_CRATE { mask = mask | 4096u32 }
+                        if bk == 25 || bk == 26 { mask = mask | 8192u32 }
+
+                        // Continuous aligned barrel / rail / thruster chain along `af`
+                        if bf == af && (bk == 8 || bk == 10 || bk == 15 || bk == 27 || bh == LHINT_TUBE || bh == LHINT_NOZZLE) {
+                            let blen: f64 = if bf == 1 || bf == 3 { bdx.to_f64() } else if bf > 3 { bdy.to_f64() * PLATE_H } else { bdz.to_f64() }
+                            aligned += blen * 0.75
+                        }
+                        // Brick directly behind along -facing (mount / receiver)
+                        if (af == 0 && bz + bdz <= az + 1)
+                            || (af == 2 && bz >= az + adz - 1)
+                            || (af == 1 && bx + bdx <= ax + 1)
+                            || (af == 3 && bx >= ax + adx - 1)
+                        {
+                            mask = mask | 1024u32
+                        }
+                    }
+                }
+            }
+        }
+        j += step
+    }
+    NeighborInfo { mask: mask, touches: touches, aligned_len: aligned }
+}
+
+/// Whole-build context summary computed in Pass 0 & Pass 1.
+@derive(Eq)
+priv struct BuildContext {
+    pub scale_tier: u32
+    pub archetype: u32
+    pub imag_mult: f64
+    pub mass: f64
+    pub vol: f64
+    pub com_x: f64
+    pub com_y: f64
+    pub com_z: f64
+    pub min_x: f64
+    pub max_x: f64
+    pub min_y: f64
+    pub max_y: f64
+    pub min_z: f64
+    pub max_z: f64
+    pub span_x: f64
+    pub span_y: f64
+    pub span_z: f64
+    pub has_flight: bool
+    pub has_wheels: bool
+}
+
+priv fn analyze_build_context(parts: [i32], n: u64, intent: u32, world_ctx: u32) -> BuildContext {
+    let min_x: f64 = 1.0e9
+    let max_x: f64 = -1.0e9
+    let min_y: f64 = 1.0e9
+    let max_y: f64 = -1.0e9
+    let min_z: f64 = 1.0e9
+    let max_z: f64 = -1.0e9
+
+    let mass: f64 = 0.0
+    let vol: f64 = 0.0
+    let com_x: f64 = 0.0
+    let com_y: f64 = 0.0
+    let com_z: f64 = 0.0
+
+    let cnt_wheel: u32 = 0u32
+    let cnt_wing: u32 = 0u32
+    let cnt_rotor: u32 = 0u32
+    let cnt_sail: u32 = 0u32
+    let cnt_nozzle: u32 = 0u32
+    let cnt_seat: u32 = 0u32
+    let cnt_arch_frame: u32 = 0u32
+    let cnt_armor: u32 = 0u32
+    let cnt_gear: u32 = 0u32
+    let cnt_technic_mech: u32 = 0u32
+    let cnt_dome_dish: u32 = 0u32
+    let cnt_glow: u32 = 0u32
+    let cnt_weapon_shape: u32 = 0u32
+    let cnt_baseplate: u32 = 0u32
+    let kind_mask: u32 = 0u32
+
+    for i in 0u64..n {
+        let b: u64 = i * IMAGINE_PART_STRIDE
+        let x: f64 = parts[b].to_f64()
+        let y: f64 = parts[b + 1u64].to_f64() * PLATE_H
+        let z: f64 = parts[b + 2u64].to_f64()
+        let dx: f64 = im_max_f64(1.0, parts[b + 3u64].to_f64())
+        let dy: f64 = im_max_f64(PLATE_H, parts[b + 4u64].to_f64() * PLATE_H)
+        let dz: f64 = im_max_f64(1.0, parts[b + 5u64].to_f64())
+        let sw: f64 = im_max_f64(1.0, parts[b + 6u64].to_f64())
+        let sh: f64 = im_max_f64(1.0, parts[b + 7u64].to_f64())
+        let sl: f64 = im_max_f64(1.0, parts[b + 8u64].to_f64())
+        let facing: i32 = parts[b + 9u64]
+        let kind: i32 = parts[b + 10u64]
+        let col: i32 = parts[b + 11u64]
+        let den_c: i32 = parts[b + 14u64]
+        let hint: i32 = im_legacy_hint(parts[b + 15u64])
+
+        if x < min_x { min_x = x }
+        if x + dx > max_x { max_x = x + dx }
+        if y < min_y { min_y = y }
+        if y + dy > max_y { max_y = y + dy }
+        if z < min_z { min_z = z }
+        if z + dz > max_z { max_z = z + dz }
+
+        let v: f64 = sw * sh * sl / 3.0
+        let den: f64 = if den_c > 0 { den_c.to_f64() * 0.01 } else { 0.45 }
+        let m: f64 = im_max_f64(0.15, v * den)
+        mass += m
+        vol += v
+        com_x += (x + dx * 0.5) * m
+        com_y += (y + dy * 0.5) * m
+        com_z += (z + dz * 0.5) * m
+
+        if kind >= 0 && kind < 32 {
+            kind_mask = kind_mask | (1u32 << kind.to_u32())
+        }
+        if im_is_glow(col) { cnt_glow += 1u32 }
+
+        if hint == LHINT_SEAT { cnt_seat += 1u32 }
+        else if hint == LHINT_NOZZLE { cnt_nozzle += 1u32 }
+        else if hint == LHINT_ROTOR { cnt_rotor += 1u32 }
+        else if hint == LHINT_WING { cnt_wing += 1u32 }
+        else if hint == LHINT_SAIL { cnt_sail += 1u32 }
+        else if hint == LHINT_TUBE || hint == LHINT_BLADE || hint == LHINT_SCREW { cnt_weapon_shape += 1u32 }
+
+        match kind {
+            25 | 26 => { cnt_wheel += 1u32 }
+            6 => { cnt_wing += 1u32 }
+            10 => {
+                if facing == 2 || facing == 5 { cnt_nozzle += 1u32 } else { cnt_weapon_shape += 1u32 }
+            }
+            24 => { cnt_seat += 1u32 }
+            7 | 23 => { cnt_arch_frame += 1u32 }
+            28 | 12 => { cnt_armor += 1u32 }
+            17 => { cnt_gear += 1u32 }
+            14 | 15 | 16 | 18 | 19 | 20 => { cnt_technic_mech += 1u32 }
+            11 | 30 => { cnt_dome_dish += 1u32 }
+            27 => { cnt_weapon_shape += 1u32 }
+            31 => { cnt_baseplate += 1u32 }
+            _ => {}
+        }
+    }
+
+    if mass < 0.5 { mass = 0.5 }
+    com_x /= mass
+    com_y /= mass
+    com_z /= mass
+
+    let span_x: f64 = im_max_f64(1.0, max_x - min_x)
+    let span_y: f64 = im_max_f64(PLATE_H, max_y - min_y)
+    let span_z: f64 = im_max_f64(1.0, max_z - min_z)
+    let max_dim: f64 = im_max_f64(span_x, im_max_f64(span_y, span_z))
+    let footprint: f64 = span_x * span_z
+
+    let is_space: bool = (world_ctx & CTX_SPACE) != 0u32
+    let is_water: bool = (world_ctx & CTX_WATER) != 0u32
+    let is_ground: bool = (world_ctx & CTX_GROUND) != 0u32
+    let has_flight: bool = cnt_nozzle > 0u32 || cnt_wing > 0u32 || cnt_rotor > 0u32 || is_space
+    let has_wheels: bool = cnt_wheel >= 2u32
+
+    // Determine 6-tier Build Scale (0=Micro, 1=Gear/Drone, 2=Vehicle, 3=Capital Starship, 4=Fortress Base, 5=Living City)
+    let scale_tier: u32 = 2u32
+    if n >= 160u64 || footprint >= 900.0 || (n >= 80u64 && cnt_arch_frame >= 6u32) || (intent == 5u32 && (n >= 24u64 || footprint >= 144.0)) {
+        scale_tier = 5u32
+    } else if (intent == 4u32 && n >= 12u64) || (n >= 45u64 && !has_wheels && cnt_wing == 0u32 && (cnt_arch_frame + cnt_armor + cnt_baseplate >= 4u32 || (is_ground && cnt_nozzle == 0u32 && cnt_rotor == 0u32))) {
+        scale_tier = 4u32
+    } else if (intent == 1u32 && (n >= 24u64 || max_dim >= 14.0)) || ((n >= 40u64 || max_dim >= 18.0) && (has_flight || is_space || cnt_dome_dish >= 2u32) && !has_wheels) {
+        scale_tier = 3u32
+    } else if (n <= 12u64 && max_dim <= 9.5 && vol <= 36.0) || (intent == 2u32 && n <= 16u64 && max_dim <= 12.0) {
+        scale_tier = 0u32
+    } else if (n <= 20u64 && cnt_seat == 0u32 && max_dim <= 11.5 && vol <= 52.0) || (intent == 2u32 && n <= 28u64) {
+        scale_tier = 1u32
+    } else {
+        scale_tier = 2u32
+    }
+
+    // Determine 10-class Build Archetype (0..9)
+    let archetype: u32 = 2u32
+    if scale_tier == 5u32 || intent == 5u32 {
+        archetype = 8u32
+    } else if scale_tier == 4u32 || intent == 4u32 {
+        archetype = 7u32
+    } else if scale_tier == 3u32 {
+        archetype = 6u32
+    } else if intent == 6u32 || (cnt_gear >= 1u32 && cnt_gear + cnt_technic_mech >= 3u32 && scale_tier <= 2u32) {
+        archetype = 9u32
+    } else if scale_tier == 0u32 && (intent == 0u32 || intent == 2u32) {
+        if cnt_seat == 0u32 && cnt_weapon_shape >= 1u32 && cnt_nozzle == 0u32 && cnt_wheel == 0u32 {
+            archetype = 1u32
+        } else {
+            archetype = 0u32
+        }
+    } else if scale_tier == 1u32 && intent != 1u32 && intent != 3u32 {
+        archetype = 1u32
+    } else if intent == 1u32 || (is_space && (cnt_nozzle > 0u32 || cnt_wing > 0u32 || cnt_glow > 0u32)) {
+        archetype = 5u32
+    } else if intent == 3u32 {
+        archetype = 2u32
+    } else if cnt_sail >= 1u32 || (is_water && !has_wheels && cnt_wing == 0u32 && cnt_rotor == 0u32) {
+        archetype = 4u32
+    } else if cnt_wing >= 1u32 || cnt_rotor >= 1u32 || (intent == 7u32 && cnt_nozzle >= 1u32 && !has_wheels) {
+        archetype = if is_space { 5u32 } else { 3u32 }
+    } else if has_wheels {
+        archetype = 2u32
+    } else if cnt_nozzle >= 1u32 {
+        archetype = 5u32
+    } else {
+        archetype = if scale_tier == 0u32 { 0u32 } else { 2u32 }
+    }
+
+    // Count distinct brick families used for expressiveness bonus
+    let distinct_kinds: u32 = 0u32
+    let km: u32 = kind_mask
+    for bit in 0u32..32u32 {
+        if ((km >> bit) & 1u32) != 0u32 { distinct_kinds += 1u32 }
+    }
+    let express_bonus: f64 = im_min_f64(0.30, (distinct_kinds.to_f64() * 0.03) + (if cnt_glow > 0u32 { 0.12 } else { 0.0 }))
+
+    // Imagination Resonance Multiplier (1.0 .. 3.5)
+    // Micro builds (1..12 parts) receive 1.8x .. 3.2x base resonance + expressiveness up to 3.5x!
+    let imag_mult: f64 = 1.0
+    if scale_tier == 0u32 {
+        let nf: f64 = n.to_f64()
+        let micro_t: f64 = im_clamp_f64((12.0 - nf) / 11.0, 0.0, 1.0)
+        imag_mult = 1.8 + 1.4 * micro_t + express_bonus
+        if intent == 2u32 { imag_mult += 0.15 }
+    } else if scale_tier == 1u32 {
+        let nf: f64 = n.to_f64()
+        let gear_t: f64 = im_clamp_f64((20.0 - nf) / 14.0, 0.0, 1.0)
+        imag_mult = 1.35 + 0.45 * gear_t + express_bonus * 0.6
+    } else if scale_tier == 2u32 {
+        imag_mult = 1.05 + express_bonus * 0.8
+    } else if scale_tier == 3u32 {
+        imag_mult = 1.12 + express_bonus * 0.9
+    } else if scale_tier == 4u32 {
+        imag_mult = 1.15 + express_bonus * 0.8
+    } else {
+        imag_mult = 1.20 + express_bonus * 0.9
+    }
+    imag_mult = im_clamp_f64(imag_mult, 1.0, 3.5)
+
+    BuildContext {
+        scale_tier: scale_tier,
+        archetype: archetype,
+        imag_mult: imag_mult,
+        mass: mass,
+        vol: vol,
+        com_x: com_x,
+        com_y: com_y,
+        com_z: com_z,
+        min_x: min_x,
+        max_x: max_x,
+        min_y: min_y,
+        max_y: max_y,
+        min_z: min_z,
+        max_z: max_z,
+        span_x: span_x,
+        span_y: span_y,
+        span_z: span_z,
+        has_flight: has_flight,
+        has_wheels: has_wheels,
+    }
+}
+
+/// Infer a single brick's imagined role, reason code, and procedural sub-class.
+@derive(Copy, Eq)
+priv struct RoleDecision {
+    pub role: i32
+    pub reason: i32
+    pub sub_class: i32
+}
+
+priv fn decide_part_role(
+    parts: [i32],
+    i: u64,
+    ctx: BuildContext,
+    ni: NeighborInfo,
+    intent: u32,
+    world_ctx: u32,
+) -> RoleDecision {
+    let b: u64 = i * IMAGINE_PART_STRIDE
+    let x: f64 = parts[b].to_f64()
+    let y: f64 = parts[b + 1u64].to_f64() * PLATE_H
+    let z: f64 = parts[b + 2u64].to_f64()
+    let dx: i32 = parts[b + 3u64]
+    let dy: i32 = parts[b + 4u64]
+    let dz: i32 = parts[b + 5u64]
+    let sw: f64 = im_max_f64(1.0, parts[b + 6u64].to_f64())
+    let sh: f64 = im_max_f64(1.0, parts[b + 7u64].to_f64())
+    let sl: f64 = im_max_f64(1.0, parts[b + 8u64].to_f64())
+    let facing: i32 = parts[b + 9u64]
+    let kind: i32 = parts[b + 10u64]
+    let col: i32 = parts[b + 11u64]
+    let ov_role: i32 = parts[b + 12u64]
+    let flags: i32 = parts[b + 15u64]
+    let hint: i32 = im_legacy_hint(flags)
+
+    let cx: f64 = x + im_max_f64(1.0, dx.to_f64()) * 0.5
+    let cy: f64 = y + im_max_f64(PLATE_H, dy.to_f64() * PLATE_H) * 0.5
+    let cz: f64 = z + im_max_f64(1.0, dz.to_f64()) * 0.5
+    let nz: f64 = im_clamp_f64((cz - ctx.min_z) / im_max_f64(0.5, ctx.span_z), 0.0, 1.0)
+    let ny: f64 = im_clamp_f64((cy - ctx.min_y) / im_max_f64(0.4, ctx.span_y), 0.0, 1.0)
+    let mid_x: f64 = (ctx.min_x + ctx.max_x) * 0.5
+    let nx_off: f64 = im_clamp_f64(im_abs_f64(cx - mid_x) / im_max_f64(0.5, ctx.span_x * 0.5), 0.0, 1.0)
+    let vol: f64 = sw * sh * sl / 3.0
+
+    let creative: bool = (world_ctx & CTX_CREATIVE) != 0u32
+    let is_space: bool = (world_ctx & CTX_SPACE) != 0u32
+    let is_water: bool = (world_ctx & CTX_WATER) != 0u32
+    let glow: bool = im_is_glow(col)
+    let glow_cyan: bool = col == 14
+    let glow_ember: bool = col == 15
+    let glow_lime: bool = col == 16
+    let glow_white: bool = col == 17
+    let warm: bool = im_is_warm(col)
+    let cool: bool = im_is_cool(col)
+    let metal: bool = im_is_metal(col)
+    let dark: bool = im_is_dark(col)
+
+    let on_joint: bool = (flags & 1) != 0 || (ni.mask & 64u32) != 0u32
+    let rooftop: bool = (flags & 2) != 0 || ny > 0.72
+    let near_seat: bool = (ni.mask & 1u32) != 0u32
+    let near_nozzle: bool = (ni.mask & 2u32) != 0u32
+    let near_glow: bool = (ni.mask & 4u32) != 0u32
+    let near_dome: bool = (ni.mask & 8u32) != 0u32
+    let near_tank: bool = (ni.mask & 16u32) != 0u32
+    let near_gear: bool = (ni.mask & 32u32) != 0u32
+    let near_arch: bool = (ni.mask & 256u32) != 0u32
+    let near_barrel: bool = (ni.mask & 512u32) != 0u32
+    let near_foundry_part: bool = (ni.mask & 4096u32) != 0u32
+    let near_wheel: bool = (ni.mask & 8192u32) != 0u32
+
+    let role: i32 = ROLE_HULL
+    let reason: i32 = REASON_SHAPE_ARCHETYPE
+
+    // Game Mode Gate:
+    // Creative Mode ((world_ctx & 16) != 0) honors explicit player override (0..23).
+    // Survival Mode ((world_ctx & 16) == 0) IGNORES override_role completely!
+    if creative && ov_role >= 0 && ov_role <= 23 {
+        role = ov_role
+        reason = REASON_PLAYER_CHOSEN
+    } else if hint != LHINT_NONE {
+        // Explicit legacy Everbrick PARTS hints for backward compatibility with original kits
+        match hint {
+            1 => {
+                // seat
+                role = ROLE_SEAT
+                reason = REASON_COCKPIT_COMMAND
+            }
+            2 => {
+                // bell nozzle
+                if facing == 5 {
+                    role = ROLE_HOVER
+                    reason = REASON_REAR_THRUSTER
+                } else if facing == 0 && nz > 0.65 && (warm || glow || intent == 3u32 || intent == 4u32) {
+                    role = ROLE_CANNON
+                    reason = REASON_FRONT_WEAPON
+                } else if (ctx.scale_tier == 3u32 || intent == 1u32 || is_space) && (glow_cyan || near_dome) && nz < 0.42 {
+                    role = ROLE_HYPERDRIVE
+                    reason = REASON_STARSHIP_WARP
+                } else {
+                    role = ROLE_THRUSTER
+                    reason = REASON_REAR_THRUSTER
+                }
+            }
+            3 => {
+                // tube
+                if facing == 2 && nz < 0.35 && (warm || glow_ember || near_nozzle) {
+                    role = ROLE_THRUSTER
+                    reason = REASON_REAR_THRUSTER
+                } else if on_joint {
+                    role = ROLE_CANNON
+                    reason = REASON_JOINT_TURRET
+                } else if rooftop && ctx.scale_tier >= 4u32 {
+                    role = ROLE_CANNON
+                    reason = REASON_ROOFTOP_TURRET
+                } else if facing == 0 || nz > 0.50 || intent == 3u32 || intent == 4u32 {
+                    role = ROLE_CANNON
+                    reason = REASON_FRONT_WEAPON
+                } else if near_tank {
+                    role = ROLE_FUEL
+                    reason = REASON_SHAPE_ARCHETYPE
+                } else {
+                    role = ROLE_CANNON
+                    reason = REASON_SHAPE_ARCHETYPE
+                }
+            }
+            4 => {
+                // canister / tank
+                if near_seat || cool {
+                    role = ROLE_LIFESUPPORT
+                    reason = REASON_COCKPIT_COMMAND
+                } else if (glow_cyan || glow_lime || near_dome) && (ctx.scale_tier == 3u32 || intent == 1u32 || is_space) {
+                    role = ROLE_HYPERDRIVE
+                    reason = REASON_STARSHIP_WARP
+                } else if glow {
+                    role = ROLE_REACTOR
+                    reason = REASON_GLOW_ENERGY
+                } else if facing == 0 && nz > 0.68 && near_barrel {
+                    role = ROLE_CANNON
+                    reason = REASON_FRONT_WEAPON
+                } else {
+                    role = ROLE_FUEL
+                    reason = REASON_SHAPE_ARCHETYPE
+                }
+            }
+            5 => {
+                // screw / spiral drill
+                role = ROLE_DRILL
+                reason = if nz > 0.65 && facing == 0 { REASON_FRONT_WEAPON } else { REASON_SHAPE_ARCHETYPE }
+            }
+            6 => {
+                // rotor / propeller
+                role = ROLE_HOVER
+                reason = REASON_AERO_WING
+            }
+            7 => {
+                // wing
+                role = ROLE_WING
+                reason = REASON_AERO_WING
+            }
+            8 => {
+                // lamp stud
+                if nz > 0.66 && (glow_ember || glow_lime || warm || ctx.scale_tier <= 1u32 || intent == 1u32 || intent == 3u32) {
+                    role = ROLE_CANNON
+                    reason = if ctx.scale_tier == 0u32 { REASON_MICRO_BOOST } else { REASON_FRONT_WEAPON }
+                } else if nz < 0.30 && (glow_cyan || glow_ember) && (ctx.scale_tier <= 1u32 || intent == 1u32) {
+                    role = ROLE_THRUSTER
+                    reason = if ctx.scale_tier == 0u32 { REASON_MICRO_BOOST } else { REASON_REAR_THRUSTER }
+                } else if glow_cyan && nx_off < 0.45 && ny > 0.3 && ctx.scale_tier == 0u32 {
+                    role = ROLE_REACTOR
+                    reason = REASON_MICRO_BOOST
+                } else {
+                    role = ROLE_BEACON
+                    reason = if glow { REASON_GLOW_ENERGY } else { REASON_SHAPE_ARCHETYPE }
+                }
+            }
+            9 => {
+                // crate
+                if ctx.scale_tier >= 4u32 && (near_gear || near_foundry_part) {
+                    role = ROLE_FOUNDRY
+                    reason = REASON_CARGO_FOUNDRY
+                } else {
+                    role = ROLE_CARGO
+                    reason = REASON_CARGO_FOUNDRY
+                }
+            }
+            10 => {
+                // blade
+                role = ROLE_RAM
+                reason = if nz > 0.6 { REASON_FRONT_WEAPON } else { REASON_SHAPE_ARCHETYPE }
+            }
+            11 => {
+                // sail
+                role = ROLE_SAIL
+                reason = if is_space || ctx.scale_tier == 3u32 || intent == 1u32 || cool || glow {
+                    REASON_STARSHIP_WARP
+                } else {
+                    REASON_SHAPE_ARCHETYPE
+                }
+            }
+            _ => {
+                role = ROLE_HULL
+                reason = REASON_SHAPE_ARCHETYPE
+            }
+        }
+    } else {
+        // Pure Universal 32-Family LEGO Context Engine (catalog_sdf.blood kind = 0..31)
+        match kind {
+            // 24: canopy / windscreen
+            24 => {
+                if ctx.scale_tier >= 4u32 && !near_seat && ny > 0.25 {
+                    role = ROLE_HABITAT
+                    reason = REASON_CITY_HABITAT
+                } else {
+                    role = ROLE_CANOPY
+                    reason = REASON_COCKPIT_COMMAND
+                }
+            }
+            // 25: wheel, 26: tire
+            25 | 26 => {
+                role = ROLE_WHEEL
+                reason = if near_gear { REASON_TECHNIC_DRIVE } else { REASON_SHAPE_ARCHETYPE }
+            }
+            // 6: wedge (wings, delta fins, ram prow)
+            6 => {
+                if nz > 0.78 && nx_off < 0.35 && (metal || dark || intent == 3u32) {
+                    role = ROLE_RAM
+                    reason = REASON_FRONT_WEAPON
+                } else {
+                    role = ROLE_WING
+                    reason = REASON_AERO_WING
+                }
+            }
+            // 18: hinge, 19: turntable, 20: ball_joint
+            18 | 19 | 20 => {
+                role = ROLE_TURRET
+                reason = REASON_JOINT_TURRET
+            }
+            // 17: technic_gear
+            17 => {
+                if ctx.scale_tier >= 4u32 && near_foundry_part {
+                    role = ROLE_FOUNDRY
+                    reason = REASON_CARGO_FOUNDRY
+                } else if on_joint && !near_wheel {
+                    role = ROLE_TURRET
+                    reason = REASON_JOINT_TURRET
+                } else {
+                    role = ROLE_REACTOR
+                    reason = REASON_TECHNIC_DRIVE
+                }
+            }
+            // 15: technic_axle
+            15 => {
+                if on_joint {
+                    role = ROLE_CANNON
+                    reason = REASON_JOINT_TURRET
+                } else if (facing == 0 || facing == 1 || facing == 3) && nz > 0.60 && (glow || near_glow || near_dome || intent == 3u32 || intent == 1u32) {
+                    role = ROLE_CANNON
+                    reason = REASON_FRONT_WEAPON
+                } else if near_gear || near_wheel || intent == 6u32 {
+                    role = ROLE_TURRET
+                    reason = REASON_TECHNIC_DRIVE
+                } else {
+                    role = ROLE_HULL
+                    reason = REASON_SHAPE_ARCHETYPE
+                }
+            }
+            // 16: technic_pin
+            16 => {
+                if nz > 0.72 && facing == 0 && (ctx.scale_tier <= 1u32 || glow || on_joint) {
+                    role = ROLE_CANNON
+                    reason = if ctx.scale_tier == 0u32 { REASON_MICRO_BOOST } else { REASON_FRONT_WEAPON }
+                } else {
+                    role = ROLE_TURRET
+                    reason = REASON_TECHNIC_DRIVE
+                }
+            }
+            // 13: technic_brick, 14: technic_liftarm
+            13 | 14 => {
+                if on_joint {
+                    role = ROLE_TURRET
+                    reason = REASON_JOINT_TURRET
+                } else if near_gear || intent == 6u32 {
+                    role = ROLE_ARMOR
+                    reason = REASON_TECHNIC_DRIVE
+                } else {
+                    role = ROLE_HULL
+                    reason = REASON_SHAPE_ARCHETYPE
+                }
+            }
+            // 21: bracket_snot
+            21 => {
+                if on_joint || near_barrel {
+                    role = ROLE_TURRET
+                    reason = REASON_JOINT_TURRET
+                } else {
+                    role = ROLE_ARMOR
+                    reason = REASON_SHAPE_ARCHETYPE
+                }
+            }
+            // 22: jumper_plate (precision cockpit / micro controller)
+            22 => {
+                if near_seat || (nx_off < 0.35 && ny > 0.35 && ctx.scale_tier <= 2u32 && !glow) {
+                    role = ROLE_SEAT
+                    reason = REASON_COCKPIT_COMMAND
+                } else if glow {
+                    role = ROLE_BEACON
+                    reason = REASON_GLOW_ENERGY
+                } else {
+                    role = ROLE_HULL
+                    reason = REASON_SHAPE_ARCHETYPE
+                }
+            }
+            // 27: clip_bar (laser barrel / rifle / antenna / blade)
+            27 => {
+                if on_joint {
+                    role = ROLE_CANNON
+                    reason = REASON_JOINT_TURRET
+                } else if (rooftop || facing == 4) && !glow && ctx.scale_tier >= 3u32 {
+                    role = ROLE_SENSOR
+                    reason = REASON_ROOFTOP_TURRET
+                } else if glow || nz > 0.55 || facing == 0 || intent == 3u32 || ctx.scale_tier <= 1u32 {
+                    role = ROLE_CANNON
+                    reason = if ctx.scale_tier == 0u32 { REASON_MICRO_BOOST } else if glow { REASON_GLOW_ENERGY } else { REASON_FRONT_WEAPON }
+                } else {
+                    role = ROLE_SENSOR
+                    reason = REASON_SHAPE_ARCHETYPE
+                }
+            }
+            // 10: cone (thruster bell / rocket pod / drill / aerodynamic nose)
+            10 => {
+                if facing == 5 {
+                    role = ROLE_HOVER
+                    reason = REASON_REAR_THRUSTER
+                } else if facing == 2 || nz < 0.32 {
+                    if (ctx.scale_tier == 3u32 || intent == 1u32 || is_space) && (glow_cyan || near_dome) {
+                        role = ROLE_HYPERDRIVE
+                        reason = REASON_STARSHIP_WARP
+                    } else {
+                        role = ROLE_THRUSTER
+                        reason = REASON_REAR_THRUSTER
+                    }
+                } else if on_joint {
+                    role = ROLE_CANNON
+                    reason = REASON_JOINT_TURRET
+                } else if facing == 0 && nz > 0.62 && (metal || dark) && (world_ctx & CTX_UNDERGROUND) != 0u32 {
+                    role = ROLE_DRILL
+                    reason = REASON_FRONT_WEAPON
+                } else if facing == 0 && (nz > 0.55 || ((near_tank || near_barrel || intent == 3u32) && nz > 0.38)) && (warm || glow || near_barrel || near_tank || intent == 3u32 || ctx.scale_tier <= 1u32) {
+                    role = ROLE_CANNON
+                    reason = if ctx.scale_tier == 0u32 { REASON_MICRO_BOOST } else { REASON_FRONT_WEAPON }
+                } else {
+                    role = ROLE_WING
+                    reason = REASON_AERO_WING
+                }
+            }
+            // 11: dome (hyperdrive core / shield emitter / fusion reactor / micro cannon)
+            11 => {
+                if (ctx.scale_tier == 3u32 || intent == 1u32 || is_space) && (glow_cyan || glow_white) && !rooftop && nz < 0.80 {
+                    role = ROLE_HYPERDRIVE
+                    reason = REASON_STARSHIP_WARP
+                } else if glow_cyan || col == 6 || col == 4 || (rooftop && ctx.scale_tier >= 4u32) {
+                    role = ROLE_SHIELD
+                    reason = if ctx.scale_tier >= 4u32 { REASON_FORTRESS_DEFENSE } else { REASON_GLOW_ENERGY }
+                } else if ctx.scale_tier == 0u32 && nz > 0.65 {
+                    role = ROLE_CANNON
+                    reason = REASON_MICRO_BOOST
+                } else {
+                    role = ROLE_REACTOR
+                    reason = REASON_CORE_REACTOR
+                }
+            }
+            // 30: dish (radar / shield projector / beam cannon)
+            30 => {
+                if glow_cyan || col == 6 {
+                    role = ROLE_SHIELD
+                    reason = REASON_GLOW_ENERGY
+                } else if facing == 0 && nz > 0.62 && (glow_ember || glow_lime || intent == 3u32) {
+                    role = ROLE_CANNON
+                    reason = REASON_FRONT_WEAPON
+                } else {
+                    role = ROLE_SENSOR
+                    reason = if rooftop { REASON_ROOFTOP_TURRET } else { REASON_SHAPE_ARCHETYPE }
+                }
+            }
+            // 8: round_brick (barrel / thruster / fuel tank / O2 canister / reactor core)
+            8 => {
+                if on_joint {
+                    role = ROLE_CANNON
+                    reason = REASON_JOINT_TURRET
+                } else if glow_cyan && (ctx.scale_tier == 3u32 || intent == 1u32) {
+                    role = ROLE_HYPERDRIVE
+                    reason = REASON_STARSHIP_WARP
+                } else if nz > 0.62 && (facing == 0 || glow || near_barrel || intent == 3u32) {
+                    role = ROLE_CANNON
+                    reason = if ctx.scale_tier == 0u32 { REASON_MICRO_BOOST } else { REASON_FRONT_WEAPON }
+                } else if nz < 0.30 && (facing == 2 || glow_ember || warm || ctx.scale_tier <= 1u32 || intent == 1u32) {
+                    role = ROLE_THRUSTER
+                    reason = REASON_REAR_THRUSTER
+                } else if near_seat || cool {
+                    role = ROLE_LIFESUPPORT
+                    reason = REASON_COCKPIT_COMMAND
+                } else if glow {
+                    role = ROLE_REACTOR
+                    reason = REASON_GLOW_ENERGY
+                } else if warm {
+                    role = ROLE_FUEL
+                    reason = REASON_SHAPE_ARCHETYPE
+                } else if ctx.scale_tier >= 4u32 && ny > 0.55 {
+                    role = ROLE_HABITAT
+                    reason = REASON_CITY_HABITAT
+                } else {
+                    role = ROLE_FUEL
+                    reason = REASON_SHAPE_ARCHETYPE
+                }
+            }
+            // 9: round_plate (1x1 glowing stud laser! micro thruster! hover repulsor! beacon!)
+            9 => {
+                if nz > 0.66 && (glow || warm || ctx.scale_tier <= 1u32 || intent == 1u32 || intent == 3u32) {
+                    role = ROLE_CANNON
+                    reason = if ctx.scale_tier == 0u32 { REASON_MICRO_BOOST } else if glow { REASON_GLOW_ENERGY } else { REASON_FRONT_WEAPON }
+                } else if nz < 0.30 && (glow_cyan || glow_ember || ctx.scale_tier <= 1u32 || intent == 1u32) {
+                    role = ROLE_THRUSTER
+                    reason = if ctx.scale_tier == 0u32 { REASON_MICRO_BOOST } else { REASON_REAR_THRUSTER }
+                } else if ny < 0.25 && (glow || ctx.has_flight) {
+                    role = ROLE_HOVER
+                    reason = REASON_GLOW_ENERGY
+                } else if glow_cyan && nx_off < 0.45 && ctx.scale_tier == 0u32 {
+                    role = ROLE_REACTOR
+                    reason = REASON_MICRO_BOOST
+                } else if glow {
+                    role = ROLE_BEACON
+                    reason = REASON_GLOW_ENERGY
+                } else {
+                    role = ROLE_HULL
+                    reason = REASON_SHAPE_ARCHETYPE
+                }
+            }
+            // 29: grille (foundry furnace / hover vent / radiator / rear exhaust)
+            29 => {
+                if ctx.scale_tier >= 4u32 || intent == 4u32 || intent == 5u32 {
+                    role = ROLE_FOUNDRY
+                    reason = REASON_CARGO_FOUNDRY
+                } else if ny < 0.35 && (glow || ctx.has_flight) {
+                    role = ROLE_HOVER
+                    reason = REASON_AERO_WING
+                } else if nz < 0.35 {
+                    role = ROLE_THRUSTER
+                    reason = REASON_REAR_THRUSTER
+                } else {
+                    role = ROLE_REACTOR
+                    reason = REASON_CORE_REACTOR
+                }
+            }
+            // 28: panel (armor / fortress wall / solar wing / sail)
+            28 => {
+                if (is_space || ctx.scale_tier == 3u32 || intent == 1u32) && (cool || glow) && nx_off > 0.45 {
+                    role = ROLE_SAIL
+                    reason = REASON_STARSHIP_WARP
+                } else if is_water && ny > 0.5 && dy >= 6 {
+                    role = ROLE_SAIL
+                    reason = REASON_SHAPE_ARCHETYPE
+                } else {
+                    role = ROLE_ARMOR
+                    reason = if ctx.scale_tier >= 4u32 { REASON_FORTRESS_DEFENSE } else { REASON_SHAPE_ARCHETYPE }
+                }
+            }
+            // 7: arch, 23: window_frame
+            7 | 23 => {
+                if ctx.scale_tier == 5u32 || intent == 5u32 {
+                    role = ROLE_HABITAT
+                    reason = REASON_CITY_HABITAT
+                } else if ctx.scale_tier == 4u32 || intent == 4u32 {
+                    if kind == 7 && ny < 0.35 && dx >= 4 {
+                        role = ROLE_HANGAR
+                        reason = REASON_FORTRESS_DEFENSE
+                    } else {
+                        role = ROLE_HABITAT
+                        reason = REASON_FORTRESS_DEFENSE
+                    }
+                } else if ctx.scale_tier == 3u32 && kind == 7 {
+                    role = ROLE_HANGAR
+                    reason = REASON_STARSHIP_WARP
+                } else {
+                    role = ROLE_ARMOR
+                    reason = REASON_SHAPE_ARCHETYPE
+                }
+            }
+            // 3: slope, 4: inverted_slope, 5: curved_slope
+            3 | 4 | 5 => {
+                if nx_off > 0.55 && ctx.scale_tier <= 3u32 && (ctx.has_flight || intent == 1u32 || intent == 7u32) {
+                    role = ROLE_WING
+                    reason = REASON_AERO_WING
+                } else if nz > 0.78 && (metal || dark || intent == 3u32) {
+                    role = ROLE_RAM
+                    reason = REASON_FRONT_WEAPON
+                } else if ctx.scale_tier >= 4u32 && ny > 0.6 {
+                    role = ROLE_HABITAT
+                    reason = REASON_CITY_HABITAT
+                } else if metal || dark {
+                    role = ROLE_ARMOR
+                    reason = REASON_SHAPE_ARCHETYPE
+                } else {
+                    role = ROLE_HULL
+                    reason = REASON_SHAPE_ARCHETYPE
+                }
+            }
+            // 31: baseplate (launchpad / hangar deck / city plaza)
+            31 => {
+                if ctx.scale_tier >= 3u32 || intent == 4u32 || intent == 5u32 {
+                    role = ROLE_HANGAR
+                    reason = if ctx.scale_tier == 3u32 { REASON_STARSHIP_WARP } else { REASON_CITY_HABITAT }
+                } else {
+                    role = ROLE_HULL
+                    reason = REASON_SHAPE_ARCHETYPE
+                }
+            }
+            // 1: plate, 2: tile
+            1 | 2 => {
+                if (ctx.scale_tier >= 3u32 || intent == 4u32 || intent == 5u32) && dy <= 2 && ((dx >= 4 && dz >= 4 && ny > 0.45) || (dx >= 6 && dz >= 6)) {
+                    role = ROLE_HANGAR
+                    reason = if ctx.scale_tier == 3u32 { REASON_STARSHIP_WARP } else { REASON_CITY_HABITAT }
+                } else if glow && nz > 0.68 && ctx.scale_tier <= 1u32 {
+                    role = ROLE_CANNON
+                    reason = REASON_MICRO_BOOST
+                } else if glow && ny < 0.25 && ctx.scale_tier <= 2u32 {
+                    role = ROLE_HOVER
+                    reason = REASON_GLOW_ENERGY
+                } else if glow {
+                    role = ROLE_BEACON
+                    reason = REASON_GLOW_ENERGY
+                } else if nx_off > 0.6 && dy == 1 && (ctx.has_flight || intent == 1u32 || intent == 7u32) {
+                    role = ROLE_WING
+                    reason = REASON_AERO_WING
+                } else {
+                    role = ROLE_HULL
+                    reason = REASON_SHAPE_ARCHETYPE
+                }
+            }
+            // 12: corner_l
+            12 => {
+                if ctx.scale_tier >= 4u32 {
+                    role = ROLE_ARMOR
+                    reason = REASON_FORTRESS_DEFENSE
+                } else {
+                    role = ROLE_HULL
+                    reason = REASON_SHAPE_ARCHETYPE
+                }
+            }
+            // 0: standard brick & fallback
+            _ => {
+                if glow_cyan && nx_off < 0.45 && nz >= 0.25 && nz <= 0.75 {
+                    role = ROLE_REACTOR
+                    reason = REASON_GLOW_ENERGY
+                } else if glow_ember && nz < 0.25 {
+                    role = ROLE_THRUSTER
+                    reason = REASON_REAR_THRUSTER
+                } else if glow && nz > 0.72 {
+                    role = ROLE_CANNON
+                    reason = if ctx.scale_tier == 0u32 { REASON_MICRO_BOOST } else { REASON_GLOW_ENERGY }
+                } else if glow {
+                    role = ROLE_SHIELD
+                    reason = REASON_GLOW_ENERGY
+                } else if ctx.scale_tier == 5u32 || (ctx.scale_tier == 4u32 && ny > 0.35 && near_arch) {
+                    role = ROLE_HABITAT
+                    reason = REASON_CITY_HABITAT
+                } else if ctx.scale_tier == 4u32 && (nx_off > 0.65 || nz > 0.75 || nz < 0.25) {
+                    role = ROLE_ARMOR
+                    reason = REASON_FORTRESS_DEFENSE
+                } else if metal || dark {
+                    role = ROLE_ARMOR
+                    reason = REASON_SHAPE_ARCHETYPE
+                } else {
+                    role = ROLE_HULL
+                    reason = REASON_SHAPE_ARCHETYPE
+                }
+            }
+        }
+    }
+
+    let sub_class: i32 = resolve_subclass(
+        role, kind, hint, col, vol, sl, facing, ny, ctx.scale_tier, ctx.archetype,
+        ni.mask, ni.aligned_len, flags, world_ctx, intent,
+    )
+    RoleDecision { role: role, reason: reason, sub_class: sub_class }
+}
+
+priv fn resolve_subclass(
+    role: i32,
+    kind: i32,
+    hint: i32,
+    col: i32,
+    vol: f64,
+    sl: f64,
+    facing: i32,
+    ny: f64,
+    scale_tier: u32,
+    archetype: u32,
+    nmask: u32,
+    aligned_len: f64,
+    flags: i32,
+    world_ctx: u32,
+    intent: u32,
+) -> i32 {
+    let glow: bool = im_is_glow(col)
+    let glow_cyan: bool = col == 14
+    let glow_ember: bool = col == 15
+    let warm: bool = im_is_warm(col)
+    let cool: bool = im_is_cool(col)
+    let on_joint: bool = (flags & 1) != 0 || (nmask & 64u32) != 0u32
+    let rooftop: bool = (flags & 2) != 0 || ny > 0.68
+    let is_space: bool = (world_ctx & CTX_SPACE) != 0u32
+    let is_water: bool = (world_ctx & CTX_WATER) != 0u32
+
+    match role {
+        4 => {
+            // 10 distinct procedural weapon sub-classes!
+            if on_joint {
+                SUB_ROTARY_TURRET
+            } else if scale_tier >= 3u32 && (vol >= 4.0 || rooftop) {
+                SUB_ORBITAL_BATTERY
+            } else if archetype == 4u32 || is_water {
+                SUB_TORPEDO_TUBE
+            } else if facing == 4 || (rooftop && (archetype == 2u32 || archetype == 7u32) && vol >= 2.5) {
+                SUB_SIEGE_MORTAR
+            } else if (kind == 15 || kind == 27 || kind == 8 || hint == LHINT_TUBE) && (aligned_len >= 4.0 || sl >= 4.0) && (glow_cyan || (nmask & 12u32) != 0u32) {
+                SUB_PLASMA_RAILGUN
+            } else if (kind == 10 || kind == 8 || hint == LHINT_TUBE || hint == LHINT_TANK) && (warm || glow_ember || (nmask & 16u32) != 0u32) {
+                SUB_ROCKET_LAUNCHER
+            } else if glow || kind == 9 || kind == 30 || kind == 11 || hint == LHINT_LAMP {
+                SUB_BEAM_LASER
+            } else if scale_tier == 0u32 || vol < 1.5 {
+                SUB_MICRO_BLASTER
+            } else if vol >= 6.0 || aligned_len >= 5.0 {
+                SUB_AUTOCANNON
+            } else {
+                SUB_PULSE_GUN
+            }
+        }
+        7 => {
+            if glow_cyan || (nmask & 8u32) != 0u32 || is_space || scale_tier == 3u32 {
+                SUB_ION_THRUSTER
+            } else if archetype == 4u32 || is_water {
+                SUB_HYDRO_SAIL
+            } else {
+                SUB_AFTERBURNER
+            }
+        }
+        8 => { if hint == LHINT_ROTOR { SUB_ROTOR_PROP } else { SUB_ANTIGRAV_REPULSOR } }
+        10 => { SUB_V8_DRIVE }
+        11 => { if is_space || scale_tier == 3u32 || intent == 1u32 || cool || glow { SUB_SOLAR_ARRAY } else { SUB_HYDRO_SAIL } }
+        19 => { SUB_WARP_DRIVE }
+        15 => { if scale_tier >= 3u32 || vol >= 4.0 { SUB_ENERGY_DOME } else { SUB_PERSONAL_SHIELD } }
+        14 => { if kind == 17 || (nmask & 32u32) != 0u32 { SUB_TECHNIC_GEARBOX } else { SUB_FUSION_CORE } }
+        20 => { if kind == 15 || kind == 16 || kind == 17 { SUB_TECHNIC_GEARBOX } else { SUB_ROTARY_TURRET } }
+        6 => { SUB_PLASMA_DRILL }
+        17 => { SUB_HYPER_RADAR }
+        2 | 3 => { if scale_tier >= 3u32 { SUB_BRIDGE_COCKPIT } else { SUB_MICRO_COCKPIT } }
+        21 => { SUB_SKY_TOWER }
+        22 => { SUB_STARPORT_PAD }
+        23 => { SUB_AUTO_FOUNDRY }
+        1 => { if scale_tier >= 4u32 { SUB_FORTRESS_BASTION } else { SUB_STANDARD } }
+        5 => { SUB_RAM_PROW }
+        _ => { SUB_STANDARD }
+    }
+}
+
+/// Compute per-part effective power multiplier from role, sub-class, geometry, neighbors & micro boost.
+@inline(always)
+priv fn compute_part_power(
+    vol: f64,
+    param0: i32,
+    col: i32,
+    reason: i32,
+    sub_class: i32,
+    ni: NeighborInfo,
+    imag_mult: f64,
+    combo_hash: u32,
+) -> f64 {
+    let base: f64 = 1.0 + std.f64.sqrt(vol) * 1.45 + vol * 0.35
+    let choice_mult: f64 = if reason == REASON_PLAYER_CHOSEN { 1.25 } else { 1.0 }
+    let glow_mult: f64 = if im_is_glow(col) { 1.22 } else { 1.0 }
+    let neighbor_mult: f64 = 1.0 + im_min_f64(0.65, ni.touches.to_f64() * 0.07 + im_max_f64(0.0, ni.aligned_len - 1.0) * 0.05)
+    let param_mult: f64 = 1.0 + im_min_f64(0.35, im_max_f64(0.0, param0.to_f64()) * 0.012)
+    let sub_mult: f64 = match sub_class {
+        5 | 10 | 15 | 18 => 1.32
+        3 | 4 | 7 | 8 | 14 | 20 => 1.20
+        1 | 6 | 9 | 12 | 17 | 22 | 23 | 29 => 1.12
+        _ => 1.0
+    }
+    // Subtle +/-6% deterministic procedural flavor from the 24-bit combo hash
+    let flavor: f64 = 0.94 + ((combo_hash & 255u32).to_f64() / 255.0) * 0.12
+    base * imag_mult * choice_mult * glow_mult * neighbor_mult * param_mult * sub_mult * flavor
+}
+
+/// Core implementation of the Child's Imagination & Multi-Scale Property Engine.
+/// Zero heap allocations. Supports 1..4096 bricks.
+pub fn imagine_assembly_impl(
+    parts: [i32],
+    count: u32,
+    intent: u32,
+    world_ctx: u32,
+    mut out_roles: [i32],
+    mut out_powers: [f64],
+    mut out_summary: [f64],
+) -> u32 {
+    let n: u64 = count.to_u64()
+    if n == 0u64 || n > IMAGINE_MAX_PARTS { return 0u32 }
+    if parts.len() < n * IMAGINE_PART_STRIDE { return 0u32 }
+    if out_roles.len() < n * 2u64 { return 0u32 }
+    if out_powers.len() < n { return 0u32 }
+    if out_summary.len() < IMAGINE_SUMMARY_LEN { return 0u32 }
+
+    // Pass 0 & Pass 1: Bounds, mass, volume, scale tier, archetype, imagination multiplier
+    let ctx: BuildContext = analyze_build_context(parts, n, intent, world_ctx)
+
+    // Pass 2: Role + Reason + Sub-Class assignment & per-part power calculation
+    let role_counts: [u32; 24] = [0u32; 24]
+    let override_count: u32 = 0u32
+
+    let thrust: f64 = 0.0
+    let lift: f64 = 0.0
+    let wing_lift: f64 = 0.0
+    let firepower_dps: f64 = 0.0
+    let shield_capacity: f64 = 0.0
+    let power_grid_mw: f64 = 0.0
+    let warp_rating: f64 = 0.0
+    let o2_life_support: f64 = 0.0
+    let fuel_capacity: f64 = 0.0
+    let drill_power: f64 = 0.0
+    let sensor_range: f64 = 0.0
+    let cargo_capacity: f64 = 0.0
+    let crew_housing: f64 = 0.0
+    let hangar_slots: f64 = 0.0
+    let foundry_rate: f64 = 0.0
+    let mechanical_torque: f64 = 0.0
+    let structural_integrity: f64 = 0.0
+    let armor_rating: f64 = 0.0
+
+    for i in 0u64..n {
+        let b: u64 = i * IMAGINE_PART_STRIDE
+        let sw: f64 = im_max_f64(1.0, parts[b + 6u64].to_f64())
+        let sh: f64 = im_max_f64(1.0, parts[b + 7u64].to_f64())
+        let sl: f64 = im_max_f64(1.0, parts[b + 8u64].to_f64())
+        let vol: f64 = sw * sh * sl / 3.0
+        let facing: i32 = parts[b + 9u64]
+        let kind: i32 = parts[b + 10u64]
+        let col: i32 = parts[b + 11u64]
+        let param0: i32 = parts[b + 13u64]
+        let hint: i32 = im_legacy_hint(parts[b + 15u64])
+
+        let ni: NeighborInfo = scan_neighbors(parts, n, i)
+        let dec: RoleDecision = decide_part_role(parts, i, ctx, ni, intent, world_ctx)
+        let chash: u32 = im_combo_hash(
+            kind, col, parts[b + 6u64], parts[b + 7u64], parts[b + 8u64],
+            facing, param0, ni.mask, ctx.scale_tier, ctx.archetype,
+        )
+        let pwr: f64 = compute_part_power(vol, param0, col, dec.reason, dec.sub_class, ni, ctx.imag_mult, chash)
+
+        out_roles[i * 2u64] = dec.role
+        // Low 8 bits = reason_code (0..15), bits 8..15 = sub_class (0..31)
+        out_roles[i * 2u64 + 1u64] = (dec.reason & 255) | ((dec.sub_class & 255) << 8)
+        out_powers[i] = pwr
+
+        if dec.role >= 0 && dec.role < 24 {
+            role_counts[dec.role.to_u64()] += 1u32
+        }
+        if dec.reason == REASON_PLAYER_CHOSEN {
+            override_count += 1u32
+        }
+
+        // Baseline structural contribution from every attached brick
+        structural_integrity += (8.0 + vol * 4.5) * (1.0 + im_min_f64(0.5, ni.touches.to_f64() * 0.1))
+
+        // Technic gears (17), axles (15), hinges/turntables/ball joints (18,19,20) always add torque
+        if kind == 17 {
+            let teeth: f64 = if param0 > 0 { param0.to_f64() } else { sw * 8.0 }
+            mechanical_torque += (18.0 + teeth * 2.4) * ctx.imag_mult
+        } else if kind == 15 || kind == 18 || kind == 19 || kind == 20 {
+            mechanical_torque += (10.0 + sl * 3.0) * ctx.imag_mult
+        }
+
+        match dec.role {
+            0 => { structural_integrity += vol * 6.0 }
+            1 => {
+                armor_rating += (14.0 + vol * 10.5) * ctx.imag_mult
+                structural_integrity += vol * 12.0
+            }
+            2 => {
+                crew_housing += if ctx.scale_tier >= 3u32 { 2.0 } else { 1.0 }
+                sensor_range += 18.0 * ctx.imag_mult
+            }
+            3 => {
+                armor_rating += 6.0 + vol * 3.0
+                o2_life_support += vol * 10.0
+            }
+            4 => {
+                let dps_base: f64 = 12.0 * pwr
+                let sub_dps: f64 = match dec.sub_class {
+                    10 => 2.2
+                    5 => 1.75
+                    8 => 1.65
+                    3 => 1.55
+                    4 => 1.45
+                    7 => 1.35
+                    6 => 1.25
+                    9 => 1.40
+                    1 => 1.15
+                    _ => 1.0
+                }
+                firepower_dps += dps_base * sub_dps
+            }
+            5 => {
+                firepower_dps += 6.5 * pwr
+                armor_rating += vol * 8.0
+            }
+            6 => { drill_power += 14.0 * pwr }
+            7 => {
+                let force: f64 = (145.0 * vol + 120.0) * ctx.imag_mult * (if dec.reason == REASON_PLAYER_CHOSEN { 1.2 } else { 1.0 })
+                if facing == 5 { lift += force } else { thrust += force }
+            }
+            8 => {
+                let hforce: f64 = if hint == LHINT_ROTOR { (sw * sl * 58.0 + 90.0) * ctx.imag_mult } else { (130.0 * vol + 110.0) * ctx.imag_mult }
+                lift += hforce
+            }
+            9 => { wing_lift += (sw * sl * 48.0 + 40.0) * ctx.imag_mult }
+            10 => {
+                thrust += (68.0 * vol + 45.0) * ctx.imag_mult
+                mechanical_torque += (22.0 + vol * 10.0) * ctx.imag_mult
+            }
+            11 => {
+                if dec.sub_class == SUB_SOLAR_ARRAY {
+                    power_grid_mw += (4.5 + sw * sh * 0.45) * ctx.imag_mult
+                    thrust += (22.0 + sw * sh * 2.5) * ctx.imag_mult
+                } else {
+                    thrust += (35.0 + sw * sh * 6.5) * ctx.imag_mult
+                }
+            }
+            12 => {
+                fuel_capacity += (24.0 + vol * 18.0) * ctx.imag_mult
+                power_grid_mw += (1.5 + vol * 0.8) * ctx.imag_mult
+            }
+            13 => {
+                o2_life_support += (35.0 + vol * 32.0) * ctx.imag_mult
+                crew_housing += if ctx.scale_tier >= 3u32 { 1.0 } else { 0.0 }
+            }
+            14 => {
+                power_grid_mw += (10.0 + vol * 8.5) * ctx.imag_mult * (if im_is_glow(col) { 1.3 } else { 1.0 })
+                if dec.sub_class == SUB_TECHNIC_GEARBOX {
+                    mechanical_torque += 35.0 * ctx.imag_mult
+                }
+            }
+            15 => {
+                shield_capacity += (32.0 + vol * 24.0) * ctx.imag_mult * (if dec.sub_class == SUB_ENERGY_DOME { 1.5 } else { 1.0 })
+            }
+            16 => { sensor_range += (24.0 + vol * 8.0) * ctx.imag_mult }
+            17 => { sensor_range += (65.0 + vol * 26.0) * ctx.imag_mult }
+            18 => { cargo_capacity += (18.0 + vol * 15.0) * ctx.imag_mult }
+            19 => {
+                warp_rating += (1.6 + std.f64.sqrt(vol) * 0.9) * ctx.imag_mult
+                power_grid_mw += 8.0 * ctx.imag_mult
+                thrust += 90.0 * ctx.imag_mult
+            }
+            20 => {
+                mechanical_torque += (26.0 + vol * 12.0) * ctx.imag_mult
+                firepower_dps += 4.0 * pwr
+            }
+            21 => {
+                crew_housing += im_max_f64(1.0, vol * 0.85) * (if ctx.scale_tier == 5u32 { 1.5 } else { 1.0 })
+                o2_life_support += vol * 8.0
+            }
+            22 => {
+                let area: f64 = im_max_f64(1.0, parts[b + 3u64].to_f64() * parts[b + 5u64].to_f64())
+                hangar_slots += im_max_f64(1.0, area / 16.0)
+            }
+            23 => {
+                foundry_rate += (3.5 + vol * 2.2) * ctx.imag_mult
+                cargo_capacity += vol * 6.0
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 3: Synergy Combos (0..100) for complementary brick assemblies!
+    let synergy: f64 = 0.0
+    let distinct_roles: u32 = 0u32
+    for r in 0u64..24u64 {
+        if role_counts[r] > 0u32 { distinct_roles += 1u32 }
+    }
+    synergy += im_min_f64(24.0, distinct_roles.to_f64() * 3.0)
+    if role_counts[14] > 0u32 && role_counts[15] > 0u32 { synergy += 14.0 }
+    if role_counts[20] > 0u32 && role_counts[4] > 0u32 { synergy += 14.0 }
+    if role_counts[2] > 0u32 && role_counts[19] > 0u32 { synergy += 14.0 }
+    if role_counts[10] > 0u32 && (role_counts[14] > 0u32 || role_counts[20] > 0u32) { synergy += 12.0 }
+    if role_counts[21] > 0u32 && role_counts[23] > 0u32 { synergy += 14.0 }
+    if role_counts[12] > 0u32 && role_counts[7] > 0u32 { synergy += 10.0 }
+    if role_counts[17] > 0u32 && role_counts[4] > 0u32 { synergy += 10.0 }
+    if role_counts[2] > 0u32 && role_counts[3] > 0u32 { synergy += 8.0 }
+    if role_counts[9] > 0u32 && (role_counts[7] > 0u32 || role_counts[8] > 0u32) { synergy += 10.0 }
+    if role_counts[22] > 0u32 && role_counts[14] > 0u32 { synergy += 10.0 }
+    synergy = im_clamp_f64(synergy, 0.0, 100.0)
+
+    // Power Grid & Synergy Amplification
+    let power_boost: f64 = 1.0 + im_min_f64(0.85, power_grid_mw * 0.012) + synergy * 0.0025
+    thrust *= power_boost
+    firepower_dps *= power_boost
+    shield_capacity *= power_boost
+    warp_rating *= 1.0 + im_min_f64(0.60, power_grid_mw * 0.01)
+    foundry_rate *= 1.0 + im_min_f64(0.75, power_grid_mw * 0.015)
+
+    // Shield dome radius scales with shield capacity & structure scale tier
+    let shield_dome_radius: f64 = 0.0
+    if shield_capacity > 0.0 {
+        let tier_rad: f64 = match ctx.scale_tier {
+            0u32 => 2.5
+            1u32 => 3.5
+            2u32 => 6.0
+            3u32 => 16.0
+            4u32 => 22.0
+            _ => 34.0
+        }
+        shield_dome_radius = tier_rad + std.f64.sqrt(shield_capacity) * 0.95 + im_max_f64(ctx.span_x, ctx.span_z) * 0.45
+    }
+
+    // Write full 32-element multi-scale assembly summary
+    out_summary[0] = ctx.scale_tier.to_f64()
+    out_summary[1] = ctx.imag_mult
+    out_summary[2] = ctx.mass
+    out_summary[3] = ctx.vol
+    out_summary[4] = ctx.com_x
+    out_summary[5] = ctx.com_y
+    out_summary[6] = ctx.com_z
+    out_summary[7] = thrust
+    out_summary[8] = lift
+    out_summary[9] = wing_lift
+    out_summary[10] = firepower_dps
+    out_summary[11] = shield_capacity
+    out_summary[12] = shield_dome_radius
+    out_summary[13] = power_grid_mw
+    out_summary[14] = warp_rating
+    out_summary[15] = o2_life_support
+    out_summary[16] = fuel_capacity
+    out_summary[17] = drill_power
+    out_summary[18] = sensor_range
+    out_summary[19] = cargo_capacity
+    out_summary[20] = crew_housing
+    out_summary[21] = hangar_slots
+    out_summary[22] = foundry_rate
+    out_summary[23] = mechanical_torque
+    out_summary[24] = structural_integrity
+    out_summary[25] = armor_rating
+    out_summary[26] = override_count.to_f64()
+    out_summary[27] = synergy
+    out_summary[28] = ctx.archetype.to_f64()
+    out_summary[29] = ctx.span_x
+    out_summary[30] = ctx.span_y
+    out_summary[31] = ctx.span_z
+    1u32
+}
+
+/// Exported WASM ABI: evaluate the complete Child's Imagination & Multi-Scale Property Engine.
+@export("eb_imagine_assembly")
+pub fn eb_imagine_assembly(
+    parts: [i32],
+    count: u32,
+    intent: u32,
+    world_ctx: u32,
+    mut out_roles: [i32],
+    mut out_powers: [f64],
+    mut out_summary: [f64],
+) -> u32 {
+    imagine_assembly_impl(parts, count, intent, world_ctx, mut out_roles, mut out_powers, mut out_summary)
+}
+
+/// Compute detailed continuous procedural stats (damage, fire rate, projectile speed,
+/// blast radius, barrel length, neighbor synergy, micro boost, 24-bit combo hash) for
+/// a single brick `idx` inside `parts[0..count]`.
+/// Writes 12 f64 values into `out_detail[0..12]`:
+///   [0]  role_id (0..23)
+///   [1]  reason_code (0..15)
+///   [2]  sub_class_id (0..31)
+///   [3]  effective_power
+///   [4]  primary_output (damage per shot / thrust N / shield HP / MW)
+///   [5]  rate_or_regen (fire rate Hz / shield regen / foundry rate)
+///   [6]  speed_or_range (projectile m/s / sensor m / dome radius m)
+///   [7]  aoe_or_radius (blast radius / shield radius / drill bore)
+///   [8]  aligned_cluster_len (barrel/rail/thruster length in studs)
+///   [9]  neighbor_synergy_mult (1.0 .. 1.65)
+///   [10] micro_boost_mult (1.0 .. 3.5)
+///   [11] combo_seed_hash (24-bit deterministic signature)
+pub fn imagine_part_detail_impl(
+    parts: [i32],
+    count: u32,
+    idx: u32,
+    intent: u32,
+    world_ctx: u32,
+    mut out_detail: [f64],
+) -> u32 {
+    let n: u64 = count.to_u64()
+    let i: u64 = idx.to_u64()
+    if n == 0u64 || n > IMAGINE_MAX_PARTS || i >= n { return 0u32 }
+    if parts.len() < n * IMAGINE_PART_STRIDE || out_detail.len() < 12u64 { return 0u32 }
+
+    let ctx: BuildContext = analyze_build_context(parts, n, intent, world_ctx)
+    let ni: NeighborInfo = scan_neighbors(parts, n, i)
+    let dec: RoleDecision = decide_part_role(parts, i, ctx, ni, intent, world_ctx)
+
+    let b: u64 = i * IMAGINE_PART_STRIDE
+    let sw: f64 = im_max_f64(1.0, parts[b + 6u64].to_f64())
+    let sh: f64 = im_max_f64(1.0, parts[b + 7u64].to_f64())
+    let sl: f64 = im_max_f64(1.0, parts[b + 8u64].to_f64())
+    let vol: f64 = sw * sh * sl / 3.0
+    let facing: i32 = parts[b + 9u64]
+    let kind: i32 = parts[b + 10u64]
+    let col: i32 = parts[b + 11u64]
+    let param0: i32 = parts[b + 13u64]
+
+    let chash: u32 = im_combo_hash(
+        kind, col, parts[b + 6u64], parts[b + 7u64], parts[b + 8u64],
+        facing, param0, ni.mask, ctx.scale_tier, ctx.archetype,
+    )
+    let pwr: f64 = compute_part_power(vol, param0, col, dec.reason, dec.sub_class, ni, ctx.imag_mult, chash)
+    let neighbor_mult: f64 = 1.0 + im_min_f64(0.65, ni.touches.to_f64() * 0.07 + im_max_f64(0.0, ni.aligned_len - 1.0) * 0.05)
+
+    // Continuous procedural tuning knobs from combo hash (unique feel per brick combination!)
+    let tune_a: f64 = 0.88 + ((chash & 63u32).to_f64() / 63.0) * 0.24
+    let tune_b: f64 = 0.88 + (((chash >> 6u32) & 63u32).to_f64() / 63.0) * 0.24
+
+    let primary_out: f64 = 10.0 * pwr
+    let rate_hz: f64 = 1.0
+    let speed_range: f64 = 60.0
+    let aoe: f64 = 0.5
+
+    match dec.sub_class {
+        1 => {
+            primary_out = 7.5 * pwr * tune_a
+            rate_hz = 4.6 * tune_b
+            speed_range = 115.0 + ni.aligned_len * 8.0
+            aoe = 0.6
+        }
+        2 => {
+            primary_out = 10.0 * pwr * tune_a
+            rate_hz = 3.2 * tune_b
+            speed_range = 105.0 + ni.aligned_len * 6.0
+            aoe = 0.8
+        }
+        3 => {
+            primary_out = 20.0 * pwr * tune_a
+            rate_hz = 2.4 * tune_b
+            speed_range = 130.0 + ni.aligned_len * 10.0
+            aoe = 1.6
+        }
+        4 => {
+            primary_out = 34.0 * pwr * tune_a
+            rate_hz = 0.95 * tune_b
+            speed_range = 75.0 + vol * 3.0
+            aoe = 4.2 + std.f64.sqrt(vol) * 0.8
+        }
+        5 => {
+            primary_out = 46.0 * pwr * tune_a
+            rate_hz = 0.85 * tune_b
+            speed_range = 240.0 + ni.aligned_len * 22.0
+            aoe = 1.8
+        }
+        6 => {
+            primary_out = 13.0 * pwr * tune_a
+            rate_hz = 6.0 * tune_b
+            speed_range = 280.0
+            aoe = 0.75
+        }
+        7 => {
+            primary_out = 14.0 * pwr * tune_a
+            rate_hz = 5.2 * tune_b
+            speed_range = 145.0 + ni.aligned_len * 7.0
+            aoe = 2.4
+        }
+        8 => {
+            primary_out = 55.0 * pwr * tune_a
+            rate_hz = 0.55 * tune_b
+            speed_range = 62.0 + vol * 2.5
+            aoe = 6.5 + std.f64.sqrt(vol)
+        }
+        9 => {
+            primary_out = 40.0 * pwr * tune_a
+            rate_hz = 0.75 * tune_b
+            speed_range = 52.0 + ni.aligned_len * 4.0
+            aoe = 5.0
+        }
+        10 => {
+            primary_out = 78.0 * pwr * tune_a
+            rate_hz = 0.70 * tune_b
+            speed_range = 320.0 + ni.aligned_len * 15.0
+            aoe = 5.5 + std.f64.sqrt(vol)
+        }
+        11 => {
+            primary_out = (70.0 * vol + 50.0) * ctx.imag_mult * tune_a
+            rate_hz = 4.0 * tune_b
+            speed_range = 42.0 + vol * 4.0
+            aoe = sw
+        }
+        12 => {
+            primary_out = (165.0 * vol + 130.0) * ctx.imag_mult * tune_a
+            rate_hz = 1.5 * tune_b
+            speed_range = 120.0
+            aoe = 2.2
+        }
+        13 => {
+            primary_out = (sw * sl * 62.0 + 95.0) * ctx.imag_mult * tune_a
+            rate_hz = 8.0 * tune_b
+            speed_range = 70.0
+            aoe = im_max_f64(sw, sl) * 0.5
+        }
+        14 => {
+            primary_out = (180.0 * vol + 140.0) * ctx.imag_mult * tune_a
+            rate_hz = 2.2 * tune_b
+            speed_range = 190.0
+            aoe = 1.4
+        }
+        15 => {
+            primary_out = (2.0 + std.f64.sqrt(vol)) * ctx.imag_mult * tune_a
+            rate_hz = 0.35 * tune_b
+            speed_range = 900.0 * ctx.imag_mult
+            aoe = 12.0
+        }
+        16 => {
+            primary_out = (50.0 + sw * sh * 7.0) * ctx.imag_mult * tune_a
+            rate_hz = 1.2 * tune_b
+            speed_range = 55.0
+            aoe = 2.0
+        }
+        17 => {
+            primary_out = (145.0 * vol + 120.0) * ctx.imag_mult * tune_a
+            rate_hz = 3.0 * tune_b
+            speed_range = 35.0
+            aoe = 3.2
+        }
+        18 | 19 => {
+            primary_out = (36.0 + vol * 26.0) * ctx.imag_mult * tune_a
+            rate_hz = (2.4 + vol * 0.6) * tune_b
+            speed_range = if dec.sub_class == SUB_ENERGY_DOME { 18.0 + std.f64.sqrt(vol) * 5.0 } else { 5.0 + std.f64.sqrt(vol) * 1.5 }
+            aoe = speed_range
+        }
+        20 | 21 => {
+            primary_out = (10.0 + vol * 8.5) * ctx.imag_mult * tune_a
+            rate_hz = 2.0 * tune_b
+            speed_range = 24.0
+            aoe = 4.0
+        }
+        23 => {
+            primary_out = 16.0 * pwr * tune_a
+            rate_hz = 6.5 * tune_b
+            speed_range = 4.5 + sl
+            aoe = im_max_f64(1.2, sw * 0.8)
+        }
+        24 => {
+            primary_out = 12.0 * pwr
+            rate_hz = 1.5 * tune_b
+            speed_range = (70.0 + vol * 28.0) * ctx.imag_mult * tune_a
+            aoe = speed_range
+        }
+        _ => {
+            primary_out = 10.0 * pwr * tune_a
+            rate_hz = 1.0 * tune_b
+            speed_range = 20.0 + vol * 3.0
+            aoe = im_max_f64(1.0, std.f64.sqrt(vol))
+        }
+    }
+
+    out_detail[0] = dec.role.to_f64()
+    out_detail[1] = dec.reason.to_f64()
+    out_detail[2] = dec.sub_class.to_f64()
+    out_detail[3] = pwr
+    out_detail[4] = primary_out
+    out_detail[5] = rate_hz
+    out_detail[6] = speed_range
+    out_detail[7] = aoe
+    out_detail[8] = ni.aligned_len
+    out_detail[9] = neighbor_mult
+    out_detail[10] = ctx.imag_mult
+    out_detail[11] = chash.to_f64()
+    1u32
+}
+
+@export("eb_imagine_part_detail")
+pub fn eb_imagine_part_detail(
+    parts: [i32],
+    count: u32,
+    idx: u32,
+    intent: u32,
+    world_ctx: u32,
+    mut out_detail: [f64],
+) -> u32 {
+    imagine_part_detail_impl(parts, count, idx, intent, world_ctx, mut out_detail)
+}
+
+// ============================================================================
+// Pure Blood Unit Tests for the Imagination & Multi-Scale Property Engine
+// ============================================================================
+
+test "micro pocket starship receives imagination resonance boost and weapon/thruster context" {
+    // 4-brick micro-starship using catalog_sdf.blood kind IDs:
+    // 0: plate(1) hull, 1: canopy(24), 2: rear cone(10) facing -Z(2), 3: front glow_ember round_plate(9)
+    let parts: [i32; 64] = [
+        0, 0, 0, 2, 1, 4, 2, 1, 4, 0, 1, 9, -1, 0, 50, 0,
+        0, 1, 1, 2, 4, 2, 2, 4, 2, 0, 24, 14, -1, 0, 30, 0,
+        0, 1, -1, 1, 3, 1, 1, 3, 1, 2, 10, 15, -1, 0, 50, 0,
+        0, 1, 4, 1, 1, 1, 1, 1, 1, 0, 9, 15, -1, 0, 20, 0,
+    ]
+    let roles: [i32; 8] = [0; 8]
+    let powers: [f64; 4] = [0.0; 4]
+    let summary: [f64; 32] = [0.0; 32]
+
+    // Survival mode (bit 4 = 0)
+    assert imagine_assembly_impl(parts, 4u32, 0u32, CTX_SPACE, mut roles, mut powers, mut summary) == 1u32
+    assert summary[0] == 0.0
+    assert summary[1] >= 2.5
+    assert roles[2] == ROLE_CANOPY
+    assert roles[4] == ROLE_THRUSTER
+    assert roles[6] == ROLE_CANNON
+    assert (roles[7] & 255) == REASON_MICRO_BOOST
+    assert summary[10] > 30.0
+    assert summary[7] > 400.0
+}
+
+test "survival mode ignores override_role while creative mode honors player choice" {
+    // Plain 2x3x2 brick(0) with override_role = ROLE_HYPERDRIVE (19)
+    let parts: [i32; 16] = [
+        0, 0, 0, 2, 3, 2, 2, 3, 2, 0, 0, 0, 19, 0, 50, 0,
+    ]
+    let roles_surv: [i32; 2] = [0; 2]
+    let powers_surv: [f64; 1] = [0.0; 1]
+    let sum_surv: [f64; 32] = [0.0; 32]
+
+    // Survival: CTX_GROUND (no CTX_CREATIVE) -> MUST ignore override_role=19 and infer ROLE_HULL (0)
+    assert imagine_assembly_impl(parts, 1u32, 0u32, CTX_GROUND, mut roles_surv, mut powers_surv, mut sum_surv) == 1u32
+    assert roles_surv[0] == ROLE_HULL
+    assert sum_surv[26] == 0.0
+    assert sum_surv[14] == 0.0
+
+    // Creative: CTX_GROUND | CTX_CREATIVE -> MUST honor override_role=19 (Hyperdrive!)
+    let roles_cre: [i32; 2] = [0; 2]
+    let powers_cre: [f64; 1] = [0.0; 1]
+    let sum_cre: [f64; 32] = [0.0; 32]
+    assert imagine_assembly_impl(parts, 1u32, 0u32, CTX_GROUND | CTX_CREATIVE, mut roles_cre, mut powers_cre, mut sum_cre) == 1u32
+    assert roles_cre[0] == ROLE_HYPERDRIVE
+    assert (roles_cre[1] & 255) == REASON_PLAYER_CHOSEN
+    assert ((roles_cre[1] >> 8) & 255) == SUB_WARP_DRIVE
+    assert sum_cre[26] == 1.0
+    assert sum_cre[14] > 4.0
+    assert powers_cre[0] > powers_surv[0]
+}
+
+test "procedural weapon subclasses distinguish plasma railgun vs rocket launcher vs rotary turret" {
+    // Using catalog_sdf.blood kinds:
+    // Part 0: dome(11) glow_cyan core; Part 1: long technic_axle(15) len 6 next to dome -> Plasma Railgun (5)
+    // Part 2: warm round_brick(8) fuel canister; Part 3: warm cone(10) facing +Z next to canister -> Rocket Launcher (4)
+    // Part 4: turntable(19); Part 5: clip_bar(27) mounted on turntable (flag bit 0) -> Flak / Rotary Turret (7)
+    let parts: [i32; 96] = [
+        0, 0, 0, 2, 5, 2, 2, 5, 2, 0, 11, 14, -1, 0, 50, 0,
+        0, 1, 2, 1, 2, 6, 1, 2, 6, 0, 15, 14, -1, 0, 24, 0,
+        4, 0, 0, 2, 5, 3, 2, 5, 3, 0, 8, 1, -1, 0, 40, 0,
+        4, 1, 3, 1, 3, 3, 1, 3, 3, 0, 10, 1, -1, 0, 50, 0,
+        8, 0, 0, 2, 3, 2, 2, 3, 2, 0, 19, 9, -1, 0, 50, 0,
+        8, 3, 0, 1, 3, 3, 1, 3, 3, 0, 27, 10, -1, 0, 50, 1,
+    ]
+    let roles: [i32; 12] = [0; 12]
+    let powers: [f64; 6] = [0.0; 6]
+    let summary: [f64; 32] = [0.0; 32]
+    assert imagine_assembly_impl(parts, 6u32, 3u32, CTX_GROUND, mut roles, mut powers, mut summary) == 1u32
+
+    assert roles[2] == ROLE_CANNON
+    assert ((roles[3] >> 8) & 255) == SUB_PLASMA_RAILGUN
+    assert roles[6] == ROLE_CANNON
+    assert ((roles[7] >> 8) & 255) == SUB_ROCKET_LAUNCHER
+    assert roles[10] == ROLE_CANNON
+    assert ((roles[11] >> 8) & 255) == SUB_ROTARY_TURRET
+
+    let det_rail: [f64; 12] = [0.0; 12]
+    let det_rkt: [f64; 12] = [0.0; 12]
+    assert imagine_part_detail_impl(parts, 6u32, 1u32, 3u32, CTX_GROUND, mut det_rail) == 1u32
+    assert imagine_part_detail_impl(parts, 6u32, 3u32, 3u32, CTX_GROUND, mut det_rkt) == 1u32
+    // Plasma Railgun has much higher projectile velocity; Rocket Launcher has much bigger blast AoE
+    assert det_rail[6] > det_rkt[6]
+    assert det_rkt[7] > det_rail[7]
+}
+
+test "living city multi-scale stats with arches, windows, shield dome, launchpad and foundry" {
+    // 24-brick city complex with intent=5 (Living City):
+    // arches(7), window_frames(23), shield dome(11), rooftop launchpad plate(1), foundry grille(29), technic_gear(17)
+    let parts: Vec<i32> = Vec.filled(24u64 * 16u64, 0)
+    for i in 0u64..24u64 {
+        let b: u64 = i * 16u64
+        let gx: i32 = (i % 6u64).to_i32() * 4
+        let gz: i32 = (i / 6u64).to_i32() * 4
+        parts[b] = gx
+        parts[b + 1u64] = if i == 20u64 || i == 21u64 { 9 } else { 0 }
+        parts[b + 2u64] = gz
+        parts[b + 3u64] = 4
+        parts[b + 4u64] = if i == 20u64 { 1 } else { 6 }
+        parts[b + 5u64] = 4
+        parts[b + 6u64] = 4
+        parts[b + 7u64] = if i == 20u64 { 1 } else { 6 }
+        parts[b + 8u64] = 4
+        parts[b + 9u64] = 0
+        let kind: i32 = if i == 20u64 { 1 } else if i == 21u64 { 11 } else if i == 22u64 { 29 } else if i == 23u64 { 17 } else if (i % 2u64) == 0u64 { 7 } else { 23 }
+        let col: i32 = if i == 21u64 { 14 } else { 8 }
+        parts[b + 10u64] = kind
+        parts[b + 11u64] = col
+        parts[b + 12u64] = -1
+        parts[b + 13u64] = if i == 23u64 { 24 } else { 4 }
+        parts[b + 14u64] = 45
+        parts[b + 15u64] = if i == 21u64 { 2 } else { 0 }
+    }
+    let roles: [i32; 48] = [0; 48]
+    let powers: [f64; 24] = [0.0; 24]
+    let summary: [f64; 32] = [0.0; 32]
+    assert imagine_assembly_impl(parts.view_of(), 24u32, 5u32, CTX_GROUND, mut roles, mut powers, mut summary) == 1u32
+    assert summary[0] == 5.0
+    assert summary[28] == 8.0
+    assert summary[11] > 0.0
+    assert summary[12] > 35.0
+    assert summary[20] > 10.0
+    assert summary[21] >= 1.0
+    assert summary[22] > 0.0
+    assert summary[27] > 20.0
+}
+
+test "capital starship warp drive, orbital battery and exported ABI wrappers" {
+    // 26-part Capital Starship (intent=1, CTX_SPACE):
+    // bridge canopy(24), cyan hyperdrive dome(11), rooftop cannon clip_bar(27), rear cone thrusters(10), solar panels(28), hangar deck plate(1)
+    let parts: Vec<i32> = Vec.filled(26u64 * 16u64, 0)
+    for i in 0u64..26u64 {
+        let b: u64 = i * 16u64
+        parts[b] = ((i % 5u64).to_i32() - 2) * 3
+        parts[b + 1u64] = if i == 22u64 || i == 23u64 { 9 } else { 0 }
+        parts[b + 2u64] = (i / 5u64).to_i32() * 4
+        parts[b + 3u64] = if i == 24u64 { 6 } else { 3 }
+        parts[b + 4u64] = if i == 24u64 { 1 } else { 3 }
+        parts[b + 5u64] = if i == 24u64 { 6 } else { 4 }
+        parts[b + 6u64] = parts[b + 3u64]
+        parts[b + 7u64] = parts[b + 4u64]
+        parts[b + 8u64] = parts[b + 5u64]
+        parts[b + 9u64] = if i == 0u64 || i == 1u64 { 2 } else { 0 }
+        let kind: i32 = if i == 0u64 || i == 1u64 { 10 }
+            else if i == 21u64 { 11 }
+            else if i == 22u64 { 27 }
+            else if i == 23u64 { 24 }
+            else if i == 24u64 { 1 }
+            else if i == 25u64 { 28 }
+            else { 0 }
+        let col: i32 = if i == 21u64 { 14 } else if i == 22u64 { 15 } else if i == 25u64 { 14 } else { 9 }
+        parts[b + 10u64] = kind
+        parts[b + 11u64] = col
+        parts[b + 12u64] = -1
+        parts[b + 13u64] = 0
+        parts[b + 14u64] = 45
+        parts[b + 15u64] = if i == 22u64 { 2 } else { 0 }
+    }
+    let roles: [i32; 52] = [0; 52]
+    let powers: [f64; 26] = [0.0; 26]
+    let summary: [f64; 32] = [0.0; 32]
+    assert eb_imagine_assembly(parts.view_of(), 26u32, 1u32, CTX_SPACE, mut roles, mut powers, mut summary) == 1u32
+    assert summary[0] == 3.0
+    assert summary[28] == 6.0
+    assert roles[42] == ROLE_HYPERDRIVE
+    assert summary[14] > 2.0
+    assert roles[44] == ROLE_CANNON
+    assert ((roles[45] >> 8) & 255) == SUB_ORBITAL_BATTERY
+    assert summary[21] >= 1.0
+
+    let det: [f64; 12] = [0.0; 12]
+    assert eb_imagine_part_detail(parts.view_of(), 26u32, 22u32, 1u32, CTX_SPACE, mut det) == 1u32
+    assert det[0] == 4.0
+    assert det[2] == 10.0
+    assert det[4] > 100.0
+}

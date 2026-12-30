@@ -1,0 +1,785 @@
+namespace everbrick_mp
+
+pub struct Room {
+    code: str,
+    created_ms: u64,
+    last_active_ms: u64,
+    seq: u64,
+    version: u64,
+    players: Vec<PlayerState>,
+    // Monotonic seq-ordered brick delta ring buffer (capped at MAX_BRICK_LOG = 16,384)
+    brick_log: Vec<BrickDelta>,
+    brick_head: u64,
+    brick_count: u64,
+    // Latest brick delta per "x,y,z" coordinate so late joiners receive an exact deduplicated snapshot!
+    brick_latest: Map<str, BrickDelta>,
+    // Monotonic seq-ordered shared world events ring buffer (capped at MAX_EVENT_LOG = 2,048)
+    event_log: Vec<WorldEvent>,
+    event_head: u64,
+    event_count: u64,
+}
+
+pub struct RoomManager {
+    rooms: Vec<Room>,
+    started_ms: u64,
+    next_player_seq: u64,
+    code_nonce: u64,
+    total_bricks: u64,
+    total_events: u64,
+    total_requests: u64,
+    rejected_frames: u64,
+}
+
+priv fn room_new(code: str, now_ms: u64) -> Room {
+    Room {
+        code: code.clone(),
+        created_ms: now_ms,
+        last_active_ms: now_ms,
+        seq: 0,
+        version: 1,
+        players: [],
+        brick_log: [],
+        brick_head: 0,
+        brick_count: 0,
+        brick_latest: Map.new(),
+        event_log: [],
+        event_head: 0,
+        event_count: 0,
+    }
+}
+
+priv fn room_push_brick(mut room: Room, b: BrickInput, pid: str, who: u64) -> bool {
+    if !is_valid_brick_coords(b.x, b.y, b.z, b.id) {
+        return false
+    }
+    // Compact legacy edits can omit either stamp component. Check the effective
+    // stamp against the same unsigned range as Replica.accept and engine.newer.
+    let clock = if b.clock > 0 { b.clock } else { room.seq + 1 }
+    let owner = if b.owner > 0 { b.owner } else { who }
+    if clock >= 4294967294 || owner == 0 || owner > 0xFFFFFFFF {
+        return false
+    }
+    let coord_key = "${b.x},${b.y},${b.z}"
+    if room.brick_latest.get_view(coord_key) is .Some(prior) {
+        // Match Replica.accept even when two tabs share a clock and owner.
+        if clock < prior.clock
+            || (clock == prior.clock && owner < prior.owner)
+            || (clock == prior.clock && owner == prior.owner && b.id <= prior.id)
+        {
+            return false
+        }
+    }
+
+    // Only winning writes consume sequence numbers. Keep id 0 in both stores
+    // so stale placements cannot resurrect deleted bricks after the ring wraps.
+    room.seq += 1
+    let delta = BrickDelta {
+        seq: room.seq,
+        x: b.x,
+        y: b.y,
+        z: b.z,
+        id: b.id,
+        clock: clock,
+        owner: owner,
+        by: pid.clone(),
+    }
+    room.brick_latest.insert(move coord_key, delta.clone())
+
+    if room.brick_log.len() < MAX_BRICK_LOG {
+        room.brick_log.push(move delta)
+        room.brick_count = room.brick_log.len()
+    } else {
+        // Overwrite oldest slot in circular ring buffer
+        let slot = room.brick_head
+        room.brick_log[slot] = move delta
+        room.brick_head = (slot + 1) % MAX_BRICK_LOG
+        room.brick_count = MAX_BRICK_LOG
+    }
+    true
+}
+
+priv fn room_push_event(mut room: Room, move ev: WorldEvent) {
+    if room.event_log.len() < MAX_EVENT_LOG {
+        room.event_log.push(move ev)
+        room.event_count = room.event_log.len()
+    } else {
+        let slot = room.event_head
+        room.event_log[slot] = move ev
+        room.event_head = (slot + 1) % MAX_EVENT_LOG
+        room.event_count = MAX_EVENT_LOG
+    }
+}
+
+priv fn room_oldest_brick_seq(room: Room) -> u64 {
+    if room.brick_count == 0 {
+        return 0
+    }
+    if room.brick_log.len() < MAX_BRICK_LOG {
+        return room.brick_log[0].seq
+    }
+    room.brick_log[room.brick_head].seq
+}
+
+priv fn room_collect_bricks_since(room: Room, since_seq: u64) -> (Vec<BrickDelta>, bool) {
+    let out: Vec<BrickDelta> = []
+    if room.brick_count == 0 {
+        return (move out, since_seq == 0)
+    }
+    let oldest_seq = room_oldest_brick_seq(room)
+    // Full snapshot for late joiners (since_seq == 0) or peers that fell behind the ring buffer
+    if since_seq == 0 || (since_seq + 1 < oldest_seq) {
+        let keys = room.brick_latest.keys_view()
+        for k in keys {
+            if room.brick_latest.lookup(k) is .Some(b) {
+                out.push(move b)
+            }
+        }
+        return (move out, true)
+    }
+    // Incremental ordered delta scan from oldest -> newest in ring buffer
+    let total = room.brick_log.len()
+    let start = if total < MAX_BRICK_LOG { 0 } else { room.brick_head }
+    for step in 0..total {
+        let idx = (start + step) % total
+        let b = room.brick_log[idx]
+        if b.seq > since_seq {
+            out.push(b.clone())
+        }
+    }
+    (move out, false)
+}
+
+priv fn room_collect_events_since(room: Room, since_seq: u64) -> Vec<WorldEvent> {
+    let out: Vec<WorldEvent> = []
+    let total = room.event_log.len()
+    if total == 0 {
+        return out
+    }
+    let start = if total < MAX_EVENT_LOG { 0 } else { room.event_head }
+    // For late joiners (since_seq == 0), replay recent events (up to last 128) so blasts/rigs appear cleanly!
+    let skip = if since_seq == 0 && total > 128 { total - 128 } else { 0 }
+    for step in skip..total {
+        let idx = (start + step) % total
+        let ev = room.event_log[idx]
+        if ev.seq > since_seq {
+            out.push(ev.clone())
+        }
+    }
+    out
+}
+
+priv fn room_find_player(room: Room, player_id: str) -> Option<u64> {
+    for i in 0..room.players.len() {
+        if room.players[i].player_id == player_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn room_reap_stale(mut room: Room, now_ms: u64) -> u64 {
+    let kept: Vec<PlayerState> = []
+    let removed: u64 = 0
+    for p in room.players {
+        let age = if now_ms >= p.last_seen_ms { now_ms - p.last_seen_ms } else { 0 }
+        if age > PEER_STALE_MS {
+            removed += 1
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    if removed > 0 {
+        room.players = move kept
+        room.version += 1
+    }
+    removed
+}
+
+priv fn is_valid_brick_coords(x: i64, y: i64, z: i64, id: u64) -> bool {
+    x >= -500000 && x <= 500000
+        && z >= -500000 && z <= 500000
+        && y >= 0 && y <= MAX_BRICK_Y
+        && id <= MAX_BRICK_ID
+}
+
+priv fn code_alphabet_char(idx: u64) -> u8 {
+    // 32 unambiguous uppercase alphanumeric chars (no 0/O/1/I)
+    let alpha = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    alpha.byte(idx % 32)
+}
+
+pub fn RoomManager.new(now_ms: u64) -> RoomManager {
+    let rooms: Vec<Room> = []
+    rooms.push(room_new(DEFAULT_ROOM, now_ms))
+    RoomManager {
+        rooms: move rooms,
+        started_ms: now_ms,
+        next_player_seq: 1,
+        code_nonce: (now_ms ^ 0x5A3C91E7) | 1,
+        total_bricks: 0,
+        total_events: 0,
+        total_requests: 0,
+        rejected_frames: 0,
+    }
+}
+
+priv fn find_room_idx(mgr: RoomManager, code: str) -> Option<u64> {
+    for i in 0..mgr.rooms.len() {
+        if mgr.rooms[i].code == code {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ensure_room(mut mgr: RoomManager, raw_code: str, now_ms: u64) -> Result<u64, str> {
+    let code = sanitize_room_code(raw_code)
+    if find_room_idx(mgr, code) is .Some(idx) {
+        return .Ok(idx)
+    }
+    // Evict an idle empty non-MAIN room if at capacity
+    if mgr.rooms.len() >= MAX_ROOMS {
+        let evict_idx: Option<u64> = .None
+        for i in 0..mgr.rooms.len() {
+            let r = mgr.rooms[i]
+            let idle = if now_ms >= r.last_active_ms { now_ms - r.last_active_ms } else { 0 }
+            if r.code != DEFAULT_ROOM && r.players.is_empty() && idle > ROOM_IDLE_EVICT_MS {
+                evict_idx = .Some(i)
+                break
+            }
+        }
+        match evict_idx {
+            .Some(ei) => {
+                mgr.rooms[ei] = room_new(code, now_ms)
+                return .Ok(ei)
+            },
+            .None => return .Err("RoomLimitReached"),
+        }
+    }
+    let idx = mgr.rooms.len()
+    mgr.rooms.push(room_new(code, now_ms))
+    .Ok(idx)
+}
+
+@overflow(wrap)
+priv fn mix_code_nonce(prev: u64, salt: u64) -> u64 {
+    (prev * 6364136223846793005 + 1442695040888963407) ^ salt
+}
+
+pub fn RoomManager.create_private_room(mut mgr: RoomManager, now_ms: u64) -> Result<CreateRoomResp, str> {
+    mgr.total_requests += 1
+    let attempt: u64 = 0
+    while attempt < 32 {
+        mgr.code_nonce = mix_code_nonce(mgr.code_nonce, now_ms + attempt * 997)
+        let n = mgr.code_nonce
+        let b = std.bytes.Bytes.with_capacity(4)
+        b.push_byte(code_alphabet_char((n >> 5) & 31))
+        b.push_byte(code_alphabet_char((n >> 13) & 31))
+        b.push_byte(code_alphabet_char((n >> 21) & 31))
+        b.push_byte(code_alphabet_char((n >> 29) & 31))
+        let code = b.to_str() catch { std.Malformed { .. } => "BRK2" }
+        if code != DEFAULT_ROOM && find_room_idx(mgr, code).is_none() {
+            match ensure_room(mut mgr, code, now_ms) {
+                .Ok(_) => {
+                    return .Ok(CreateRoomResp {
+                        ok: true,
+                        room: code.clone(),
+                        join_query: "?room=$code",
+                        max_players: MAX_PLAYERS_PER_ROOM,
+                    })
+                },
+                .Err(e) => return .Err(e),
+            }
+        }
+        attempt += 1
+    }
+    .Err("RoomCodeExhausted")
+}
+
+pub fn RoomManager.join_room(mut mgr: RoomManager, input: JoinInput, now_ms: u64) -> Result<DeltaResp, str> {
+    mgr.total_requests += 1
+    let r_idx = match ensure_room(mut mgr, input.room, now_ms) {
+        .Ok(idx) => idx,
+        .Err(e) => return .Err(e),
+    }
+
+    // Reap stale peers before checking 32-player cap
+    let _ = room_reap_stale(mut mgr.rooms[r_idx], now_ms)
+
+    let pid = if !input.player_id.is_empty() {
+        input.player_id.clone()
+    } else {
+        let n = mgr.next_player_seq
+        mgr.next_player_seq += 1
+        "p-$n"
+    }
+    let who = if input.who > 0 {
+        input.who
+    } else {
+        let n = mgr.next_player_seq
+        mgr.next_player_seq += 1
+        (n * 2654435761) & 0xFFFFFFFF
+    }
+    let final_who = if who == 0 { 1 } else { who }
+
+    let existing = room_find_player(mgr.rooms[r_idx], pid)
+    match existing {
+        .Some(p_idx) => {
+            mgr.rooms[r_idx].players[p_idx].name = input.name.clone()
+            mgr.rooms[r_idx].players[p_idx].wardrobe_preset = input.wardrobe_preset.clone()
+            mgr.rooms[r_idx].players[p_idx].face_id = input.face_id
+            mgr.rooms[r_idx].players[p_idx].torso_id = input.torso_id
+            mgr.rooms[r_idx].players[p_idx].hat_id = input.hat_id
+            mgr.rooms[r_idx].players[p_idx].gear_id = input.gear_id
+            mgr.rooms[r_idx].players[p_idx].skin_hex = input.skin_hex
+            mgr.rooms[r_idx].players[p_idx].top_hex = input.top_hex
+            mgr.rooms[r_idx].players[p_idx].low_hex = input.low_hex
+            mgr.rooms[r_idx].players[p_idx].hat_hex = input.hat_hex
+            mgr.rooms[r_idx].players[p_idx].equipped_item_id = input.equipped_item_id.clone()
+            mgr.rooms[r_idx].players[p_idx].last_seen_ms = now_ms
+            mgr.rooms[r_idx].version += 1
+        },
+        .None => {
+            if mgr.rooms[r_idx].players.len() >= MAX_PLAYERS_PER_ROOM {
+                return .Err("RoomFull")
+            }
+            let p = PlayerState {
+                player_id: pid.clone(),
+                who: final_who,
+                name: input.name.clone(),
+                x: 24.5,
+                y: 34.0,
+                z: 20.5,
+                vx: 0.0,
+                vy: 0.0,
+                vz: 0.0,
+                yaw: 0.0,
+                pitch: 0.0,
+                anim_state: "idle",
+                wardrobe_preset: input.wardrobe_preset.clone(),
+                face_id: input.face_id,
+                torso_id: input.torso_id,
+                hat_id: input.hat_id,
+                gear_id: input.gear_id,
+                skin_hex: input.skin_hex,
+                top_hex: input.top_hex,
+                low_hex: input.low_hex,
+                hat_hex: input.hat_hex,
+                equipped_item_id: input.equipped_item_id.clone(),
+                rig_id: "",
+                last_seen_ms: now_ms,
+                updated_seq: mgr.rooms[r_idx].seq,
+            }
+            mgr.rooms[r_idx].players.push(move p)
+            mgr.rooms[r_idx].version += 1
+        },
+    }
+    mgr.rooms[r_idx].last_active_ms = now_ms
+
+    let (bricks, full_sync) = room_collect_bricks_since(mgr.rooms[r_idx], 0)
+    let events = room_collect_events_since(mgr.rooms[r_idx], 0)
+    let players_copy: Vec<PlayerState> = []
+    for pl in mgr.rooms[r_idx].players {
+        players_copy.push(pl.clone())
+    }
+
+    .Ok(DeltaResp {
+        ok: true,
+        kind: "welcome",
+        room: mgr.rooms[r_idx].code.clone(),
+        player_id: move pid,
+        who: final_who,
+        seq: mgr.rooms[r_idx].seq,
+        server_ms: now_ms,
+        full_sync: full_sync,
+        players: move players_copy,
+        bricks: move bricks,
+        events: move events,
+    })
+}
+
+pub fn RoomManager.apply_sync(mut mgr: RoomManager, input: SyncInput, now_ms: u64) -> Result<DeltaResp, str> {
+    mgr.total_requests += 1
+    let r_idx = match ensure_room(mut mgr, input.room, now_ms) {
+        .Ok(idx) => idx,
+        .Err(e) => return .Err(e),
+    }
+
+    let _ = room_reap_stale(mut mgr.rooms[r_idx], now_ms)
+
+    let pid = if !input.player_id.is_empty() {
+        input.player_id.clone()
+    } else {
+        let n = mgr.next_player_seq
+        mgr.next_player_seq += 1
+        "p-$n"
+    }
+
+    if input.leave {
+        let _ = mgr.leave_room(mgr.rooms[r_idx].code.clone(), pid.clone(), now_ms)
+        return .Ok(DeltaResp {
+            ok: true,
+            kind: "left",
+            room: mgr.rooms[r_idx].code.clone(),
+            player_id: move pid,
+            who: input.who,
+            seq: mgr.rooms[r_idx].seq,
+            server_ms: now_ms,
+            full_sync: false,
+            players: [],
+            bricks: [],
+            events: [],
+        })
+    }
+
+    let changed = false
+    let final_who = if input.who > 0 { input.who } else { 1 }
+    let p_idx_opt = room_find_player(mgr.rooms[r_idx], pid)
+    let p_idx: u64 = match p_idx_opt {
+        .Some(idx) => {
+            final_who = mgr.rooms[r_idx].players[idx].who
+            idx
+        },
+        .None => {
+            if mgr.rooms[r_idx].players.len() >= MAX_PLAYERS_PER_ROOM {
+                return .Err("RoomFull")
+            }
+            let assigned_who = if input.who > 0 {
+                input.who
+            } else {
+                let n = mgr.next_player_seq
+                mgr.next_player_seq += 1
+                let w = (n * 2654435761) & 0xFFFFFFFF
+                if w == 0 { 1 } else { w }
+            }
+            final_who = assigned_who
+            let idx = mgr.rooms[r_idx].players.len()
+            let p_name = if input.name.is_empty() { "Builder" } else { input.name.clone() }
+            mgr.rooms[r_idx].players.push(PlayerState {
+                player_id: pid.clone(),
+                who: assigned_who,
+                name: move p_name,
+                x: if input.has_pose { input.x } else { 24.5 },
+                y: if input.has_pose { input.y } else { 34.0 },
+                z: if input.has_pose { input.z } else { 20.5 },
+                vx: input.vx,
+                vy: input.vy,
+                vz: input.vz,
+                yaw: input.yaw,
+                pitch: input.pitch,
+                anim_state: input.anim_state.clone(),
+                wardrobe_preset: if input.wardrobe_preset.is_empty() { "builder" } else { input.wardrobe_preset.clone() },
+                face_id: input.face_id,
+                torso_id: input.torso_id,
+                hat_id: if input.has_wardrobe { input.hat_id } else { 1 },
+                gear_id: if input.has_wardrobe { input.gear_id } else { 2 },
+                skin_hex: if input.skin_hex > 0 { input.skin_hex } else { 0xf7c92a },
+                top_hex: if input.top_hex > 0 { input.top_hex } else { 0x2358b8 },
+                low_hex: if input.low_hex > 0 { input.low_hex } else { 0x1f3c7a },
+                hat_hex: if input.hat_hex > 0 { input.hat_hex } else { 0xf6b91c },
+                equipped_item_id: if input.equipped_item_id.is_empty() { "hammer" } else { input.equipped_item_id.clone() },
+                rig_id: input.rig_id.clone(),
+                last_seen_ms: now_ms,
+                updated_seq: mgr.rooms[r_idx].seq,
+            })
+            changed = true
+            idx
+        },
+    }
+
+    mgr.rooms[r_idx].players[p_idx].last_seen_ms = now_ms
+    if !input.name.is_empty() && mgr.rooms[r_idx].players[p_idx].name != input.name {
+        mgr.rooms[r_idx].players[p_idx].name = input.name.clone()
+        changed = true
+    }
+    if input.has_pose {
+        mgr.rooms[r_idx].players[p_idx].x = input.x
+        mgr.rooms[r_idx].players[p_idx].y = input.y
+        mgr.rooms[r_idx].players[p_idx].z = input.z
+        mgr.rooms[r_idx].players[p_idx].vx = input.vx
+        mgr.rooms[r_idx].players[p_idx].vy = input.vy
+        mgr.rooms[r_idx].players[p_idx].vz = input.vz
+        mgr.rooms[r_idx].players[p_idx].yaw = input.yaw
+        mgr.rooms[r_idx].players[p_idx].pitch = input.pitch
+        mgr.rooms[r_idx].players[p_idx].anim_state = input.anim_state.clone()
+        mgr.rooms[r_idx].players[p_idx].rig_id = input.rig_id.clone()
+        changed = true
+    }
+    if input.has_wardrobe {
+        if !input.wardrobe_preset.is_empty() {
+            mgr.rooms[r_idx].players[p_idx].wardrobe_preset = input.wardrobe_preset.clone()
+        }
+        mgr.rooms[r_idx].players[p_idx].face_id = input.face_id
+        mgr.rooms[r_idx].players[p_idx].torso_id = input.torso_id
+        mgr.rooms[r_idx].players[p_idx].hat_id = input.hat_id
+        mgr.rooms[r_idx].players[p_idx].gear_id = input.gear_id
+        if input.skin_hex > 0 { mgr.rooms[r_idx].players[p_idx].skin_hex = input.skin_hex }
+        if input.top_hex > 0 { mgr.rooms[r_idx].players[p_idx].top_hex = input.top_hex }
+        if input.low_hex > 0 { mgr.rooms[r_idx].players[p_idx].low_hex = input.low_hex }
+        if input.hat_hex > 0 { mgr.rooms[r_idx].players[p_idx].hat_hex = input.hat_hex }
+        changed = true
+    }
+    if !input.equipped_item_id.is_empty()
+        && mgr.rooms[r_idx].players[p_idx].equipped_item_id != input.equipped_item_id
+    {
+        mgr.rooms[r_idx].players[p_idx].equipped_item_id = input.equipped_item_id.clone()
+        changed = true
+    }
+
+    // Apply incoming validated brick deltas with monotonic room seq
+    for b in input.bricks {
+        if room_push_brick(mut mgr.rooms[r_idx], b, pid, final_who) {
+            mgr.total_bricks += 1
+            changed = true
+        }
+    }
+
+    // Apply incoming validated shared world events with monotonic room seq
+    let sender_name = mgr.rooms[r_idx].players[p_idx].name.clone()
+    for ev in input.events {
+        if is_valid_event_kind(ev.kind) {
+            mgr.rooms[r_idx].seq += 1
+            let s = mgr.rooms[r_idx].seq
+            let ev_name = if ev.name.is_empty() { sender_name.clone() } else { ev.name.clone() }
+            let we = WorldEvent {
+                seq: s,
+                kind: ev.kind.clone(),
+                by: pid.clone(),
+                name: move ev_name,
+                rig_id: ev.rig_id.clone(),
+                x: ev.x,
+                y: ev.y,
+                z: ev.z,
+                vx: ev.vx,
+                vy: ev.vy,
+                vz: ev.vz,
+                yaw: ev.yaw,
+                pitch: ev.pitch,
+                radius: ev.radius,
+                power: ev.power,
+                payload: ev.payload.clone(),
+                ts_ms: now_ms,
+            }
+            room_push_event(mut mgr.rooms[r_idx], move we)
+            mgr.total_events += 1
+            changed = true
+        }
+    }
+
+    if changed {
+        mgr.rooms[r_idx].version += 1
+        mgr.rooms[r_idx].players[p_idx].updated_seq = mgr.rooms[r_idx].seq
+    }
+    mgr.rooms[r_idx].last_active_ms = now_ms
+
+    let (bricks, full_sync) = room_collect_bricks_since(mgr.rooms[r_idx], input.since_seq)
+    let events = room_collect_events_since(mgr.rooms[r_idx], input.since_seq)
+    let players_copy: Vec<PlayerState> = []
+    for pl in mgr.rooms[r_idx].players {
+        players_copy.push(pl.clone())
+    }
+
+    .Ok(DeltaResp {
+        ok: true,
+        kind: "delta",
+        room: mgr.rooms[r_idx].code.clone(),
+        player_id: move pid,
+        who: final_who,
+        seq: mgr.rooms[r_idx].seq,
+        server_ms: now_ms,
+        full_sync: full_sync,
+        players: move players_copy,
+        bricks: move bricks,
+        events: move events,
+    })
+}
+
+pub fn RoomManager.leave_room(mut mgr: RoomManager, raw_room: str, player_id: str, now_ms: u64) -> bool {
+    let code = sanitize_room_code(raw_room)
+    let r_idx = match find_room_idx(mgr, code) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let kept: Vec<PlayerState> = []
+    let found = false
+    for p in mgr.rooms[r_idx].players {
+        if p.player_id == player_id {
+            found = true
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    if found {
+        mgr.rooms[r_idx].players = move kept
+        mgr.rooms[r_idx].version += 1
+        mgr.rooms[r_idx].last_active_ms = now_ms
+    }
+    found
+}
+
+/// Non-mutating room version check + delta build for WebSocket fan-out!
+/// Returns .None if nothing in `room_code` changed since `last_version`.
+pub fn RoomManager.ws_delta_if_dirty(
+    mgr: RoomManager,
+    room_code: str,
+    player_id: str,
+    who: u64,
+    since_seq: u64,
+    last_version: u64,
+    now_ms: u64,
+) -> Option<(u64, u64, str)> {
+    let r_idx = match find_room_idx(mgr, room_code) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let room = mgr.rooms[r_idx]
+    if room.version == last_version && room.seq == since_seq {
+        return .None
+    }
+    let (bricks, full_sync) = room_collect_bricks_since(room, since_seq)
+    let events = room_collect_events_since(room, since_seq)
+    let players_copy: Vec<PlayerState> = []
+    for pl in room.players {
+        players_copy.push(pl.clone())
+    }
+    let resp = DeltaResp {
+        ok: true,
+        kind: "delta",
+        room: room.code.clone(),
+        player_id: player_id.clone(),
+        who: who,
+        seq: room.seq,
+        server_ms: now_ms,
+        full_sync: full_sync,
+        players: move players_copy,
+        bricks: move bricks,
+        events: move events,
+    }
+    .Some((room.seq, room.version, std.json.encode(resp)))
+}
+
+pub fn RoomManager.room_version(mgr: RoomManager, room_code: str) -> u64 {
+    match find_room_idx(mgr, room_code) {
+        .Some(i) => mgr.rooms[i].version,
+        .None => 0,
+    }
+}
+
+pub fn RoomManager.reap_all_stale(mut mgr: RoomManager, now_ms: u64) -> u64 {
+    let total_removed: u64 = 0
+    for i in 0..mgr.rooms.len() {
+        total_removed += room_reap_stale(mut mgr.rooms[i], now_ms)
+    }
+    total_removed
+}
+
+pub fn RoomManager.record_rejected_frame(mut mgr: RoomManager) {
+    mgr.rejected_frames += 1
+}
+
+pub fn RoomManager.list_rooms(mut mgr: RoomManager, now_ms: u64) -> RoomsResp {
+    mgr.total_requests += 1
+    let _ = mgr.reap_all_stale(now_ms)
+    let out: Vec<RoomSummary> = []
+    for r in mgr.rooms {
+        out.push(RoomSummary {
+            room: r.code.clone(),
+            players: r.players.len(),
+            max_players: MAX_PLAYERS_PER_ROOM,
+            seq: r.seq,
+            bricks: r.brick_latest.len(),
+            events: r.event_count,
+            created_ms: r.created_ms,
+            last_active_ms: r.last_active_ms,
+        })
+    }
+    RoomsResp {
+        ok: true,
+        default_room: DEFAULT_ROOM,
+        rooms: move out,
+    }
+}
+
+pub fn RoomManager.health_snapshot(mgr: RoomManager, port: u16, ws_conns: u64, now_ms: u64) -> HealthResp {
+    let total_players: u64 = 0
+    for r in mgr.rooms {
+        total_players += r.players.len()
+    }
+    let uptime = if now_ms >= mgr.started_ms { now_ms - mgr.started_ms } else { 0 }
+    HealthResp {
+        ok: true,
+        service: "everbrick-multiplayer",
+        engine: ENGINE_TAG,
+        version: SERVER_VERSION,
+        port: port,
+        default_room: DEFAULT_ROOM,
+        rooms: mgr.rooms.len(),
+        players: total_players,
+        ws_connections: ws_conns,
+        max_rooms: MAX_ROOMS,
+        max_players_per_room: MAX_PLAYERS_PER_ROOM,
+        max_frame_bytes: MAX_FRAME_BYTES,
+        uptime_ms: uptime,
+        total_bricks: mgr.total_bricks,
+        total_events: mgr.total_events,
+        total_requests: mgr.total_requests,
+        rejected_frames: mgr.rejected_frames,
+    }
+}
+
+test "brick_replica_order_filters_replays_in_ring_and_late_join" {
+    let mgr = RoomManager.new(1000)
+    let sync = default_sync_input()
+    sync.player_id = "builder"
+    sync.bricks.push(BrickInput { x: -1, y: 34, z: 16, id: 8, clock: 10, owner: 1 })
+    assert(mgr.apply_sync(sync, 1000).is_ok())
+
+    sync.since_seq = 1
+    sync.bricks.clear()
+    sync.bricks.push(BrickInput { x: -1, y: 34, z: 16, id: 9, clock: 9, owner: 3 })
+    sync.bricks.push(BrickInput { x: -1, y: 34, z: 16, id: 2, clock: 10, owner: 2 })
+    sync.bricks.push(BrickInput { x: -1, y: 34, z: 16, id: 9, clock: 10, owner: 1 })
+    sync.bricks.push(BrickInput { x: -1, y: 34, z: 16, id: 4, clock: 10, owner: 2 })
+    sync.bricks.push(BrickInput { x: -1, y: 34, z: 16, id: 3, clock: 10, owner: 2 })
+    sync.bricks.push(BrickInput { x: -1, y: 34, z: 16, id: 0, clock: 11, owner: 1 })
+    sync.bricks.push(BrickInput { x: -1, y: 34, z: 16, id: 9, clock: 10, owner: 3 })
+    let delta = match mgr.apply_sync(sync, 1100) {
+        .Ok(d) => d,
+        .Err(_) => { assert(false); return },
+    }
+    assert(!delta.full_sync && delta.seq == 4 && delta.bricks.len() == 3)
+    assert(delta.bricks[0].seq == 2 && delta.bricks[0].id == 2)
+    assert(delta.bricks[1].seq == 3 && delta.bricks[1].id == 4)
+    assert(delta.bricks[2].seq == 4 && delta.bricks[2].id == 0)
+
+    let version = mgr.room_version(DEFAULT_ROOM)
+    sync.since_seq = delta.seq
+    let replay = match mgr.apply_sync(sync, 1200) {
+        .Ok(d) => d,
+        .Err(_) => { assert(false); return },
+    }
+    assert(replay.seq == 4 && replay.bricks.is_empty())
+    assert(mgr.total_bricks == 4 && mgr.room_version(DEFAULT_ROOM) == version)
+
+    let late = match mgr.join_room(default_join_input(), 1300) {
+        .Ok(d) => d,
+        .Err(_) => { assert(false); return },
+    }
+    assert(late.full_sync && late.bricks.len() == 1)
+    assert(late.bricks[0].id == 0 && late.bricks[0].seq == 4)
+    assert(late.bricks[0].clock == 11 && late.bricks[0].owner == 1)
+}
+
+test "brick_stamp_bounds_and_legacy_defaults" {
+    let room = room_new(DEFAULT_ROOM, 1000)
+    let b = BrickInput { x: 5, y: 12, z: 1, id: 7, clock: 4294967294, owner: 1 }
+    assert(!room_push_brick(mut room, b, "a", 7))
+    b.clock = 1
+    b.owner = 4294967296
+    assert(!room_push_brick(mut room, b, "a", 7))
+    assert(room.seq == 0 && room.brick_count == 0 && room.brick_latest.len() == 0)
+    b.clock = 0
+    b.owner = 0
+    assert(room_push_brick(mut room, b, "a", 7))
+    assert(room.brick_log[0].clock == 1 && room.brick_log[0].owner == 7)
+}
