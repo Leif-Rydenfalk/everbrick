@@ -2,6 +2,9 @@ Package {
     name: "everbrick_gpu"
     version: "0.1.0"
     entry: "everbrick_gpu.main"
+    deps: [
+        Dep { name: "everbrick", source: .Path { path: "../engine" } }
+    ]
     ffi: Ffi {
         symbols: [
             "vk*",
