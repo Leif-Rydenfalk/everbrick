@@ -2881,13 +2881,14 @@ priv fn urb_emit_boulevard_garden(
 priv fn urb_emit_boulevard_vehicle(
     mut ctx: UrbEmitCtx, state: [f64], mut instances: [f32], mut scratch: [f64], i: u64, lod0_cap: u32,
 ) {
-    let sets: [u32; 7] = [URB_OMR_CAR_6526, URB_OMR_POLICE_7236, URB_OMR_CITY_BUS_3405,
+    let sets: [u32; 7] = [URB_OMR_CAR_6521, URB_OMR_POLICE_7236, URB_OMR_CITY_BUS_3405,
                           URB_OMR_FIRE_TRUCK_6480, URB_OMR_RED_DEVIL_6509, URB_OMR_AMBULANCE_4431, URB_OMR_CAR_6527]
-    let lanes: [u64; 7] = [0u64, 2u64, 3u64, 1u64, 3u64, 0u64, 0u64]
-    let zs: [f64; 7] = [-17.0, 12.0, 110.0, 76.0, 47.0, 40.5, 112.5]
+    let scales: [f64; 7] = [1.0, 1.0, 0.72, 0.65, 1.0, 0.65, 1.0]
+    let lanes: [u64; 7] = [0u64, 3u64, 3u64, 1u64, 2u64, 0u64, 0u64]
+    let zs: [f64; 7] = [-18.5, 46.0, 111.5, 77.5, 9.5, 39.0, 114.5]
     let yaw: f64 = if lanes[i] < 2u64 { std.f64.PI } else { 0.0 }
     urb_flush_omr_set(mut ctx, state, mut instances, mut scratch, sets[i], urb_boulevard_lane_x(lanes[i]),
-                      44.4, zs[i], yaw, 1.0, URB_LOD_1TO1, URB_FLAG_ANIMATED, lod0_cap)
+                      44.4, zs[i], yaw, scales[i], URB_LOD_1TO1, URB_FLAG_ANIMATED, lod0_cap)
 }
 
 @budget(max_heap_allocs: 0)
